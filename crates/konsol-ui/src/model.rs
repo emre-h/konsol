@@ -1,6 +1,8 @@
 //! View-model passed from the application to the pure renderer.
 
-use konsol_core::{ActivityEvent, Focus, Side, Task, TaskStatus, Tone, TranscriptEntry, Widget};
+use konsol_core::{
+    ActivityEvent, AgentColor, Focus, Side, Task, TaskStatus, Tone, TranscriptEntry, Widget,
+};
 use konsol_term::TerminalHandle;
 use ratatui::layout::Rect;
 
@@ -125,13 +127,14 @@ pub struct OrchestrationAgentCard<'a> {
     pub worktree: bool,
     pub worktree_branch: Option<&'a str>,
     pub runtime_label: &'a str,
+    pub color: AgentColor,
     pub status: Option<TaskStatus>,
     pub tab_id: Option<&'a str>,
     pub bytes_read: u64,
     pub note: Option<&'a str>,
     pub selected: bool,
     /// Focused interactive cell on the selected row:
-    /// 0=Role, 1=Model, 2=Effort, 3=Worktree, 4=Mode/Runtime, 5=Start/Open, 6=Remove.
+    /// 0=Role, 1=Model, 2=Effort, 3=Worktree, 4=Mode/Runtime, 5=Color, 6=Start/Open, 7=Remove.
     pub focused_field: Option<usize>,
 }
 
@@ -157,6 +160,7 @@ pub struct CommsAgentSummary {
     pub target_index: usize,
     pub label: String,
     pub tone: Tone,
+    pub color: AgentColor,
     pub running: bool,
     pub sent: usize,
     pub received: usize,
@@ -168,8 +172,10 @@ pub struct CommsMessageView {
     pub at: String,
     pub from_label: String,
     pub from_tone: Tone,
+    pub from_color: AgentColor,
     pub to_label: String,
     pub to_tone: Tone,
+    pub to_color: AgentColor,
     pub text: String,
     pub read: bool,
     pub is_broadcast: bool,
@@ -324,6 +330,10 @@ pub enum OverlayModel<'a> {
         custom_value: &'a str,
     },
     OrchEffortPicker {
+        agent_label: &'a str,
+        selected: usize,
+    },
+    OrchColorPicker {
         agent_label: &'a str,
         selected: usize,
     },

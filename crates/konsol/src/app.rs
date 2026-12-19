@@ -11,8 +11,8 @@ use konsol_acp::{
     AcpEvent, AcpHandle, AcpMcpServer, AcpPermissionOutcome, AcpSpawnRequest,
 };
 use konsol_core::{
-    ActionSpec, ActivityEvent, AgentAssignment, AgentMessage, AppCommand, Button, CommandError,
-    EffortLevel, Focus, Orchestration, Panel, PermissionDecision, PermissionOption,
+    ActionSpec, ActivityEvent, AgentAssignment, AgentColor, AgentMessage, AppCommand, Button,
+    CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision, PermissionOption,
     PermissionPolicy, PermissionRequestRecord, PermissionStatus, RuntimeKind, Side, TabSpec, Task,
     TaskSpec, TaskStatus, Tone, TranscriptEntry, TranscriptKind, VerificationResult, Widget,
     WidgetBody, WorktreeRecord, clamp_text, display_path, expand_tilde,
@@ -63,6 +63,10 @@ pub enum AppSignal {
         id: String,
         ok: bool,
         message: String,
+    },
+    ShellCwdUpdated {
+        tab_id: String,
+        cwd: PathBuf,
     },
     ModelsDiscovered {
         agent: String,
@@ -155,6 +159,9 @@ pub struct Tab {
     pub id: String,
     pub title: String,
     pub custom_title: bool,
+    /// True when an interactive agent/program inside this shell tab set a non-generic
+    /// OSC 0/2 session title (takes precedence over automatic folder-name sync).
+    pub agent_title_active: bool,
     pub workspace: PathBuf,
     pub workspace_display: String,
     pub terminal: TerminalSlot,
@@ -239,6 +246,11 @@ pub enum Overlay {
         custom_value: String,
     },
     OrchEffortPicker {
+        orch_id: String,
+        agent_id: String,
+        selected: usize,
+    },
+    OrchColorPicker {
         orch_id: String,
         agent_id: String,
         selected: usize,
@@ -340,6 +352,11 @@ enum OverlayAction {
         agent_id: String,
         effort: EffortLevel,
     },
+    SetOrchColor {
+        orch_id: String,
+        agent_id: String,
+        color: AgentColor,
+    },
     SaveOrchGoal {
         orch_id: String,
         goal: String,
@@ -403,6 +420,8 @@ pub struct App {
     pub plugins: Vec<PluginEntry>,
     pub selection: Option<TextSelection>,
     pub selecting_mouse: bool,
+    #[cfg_attr(test, allow(dead_code))]
+    pub last_cwd_poll: Instant,
     pub needs_draw: bool,
     pub should_quit: bool,
     pub pending_commands: Vec<AppCommand>,
@@ -468,6 +487,7 @@ impl App {
             plugins: default_plugins(),
             selection: None,
             selecting_mouse: false,
+            last_cwd_poll: Instant::now(),
             needs_draw: true,
             should_quit: false,
             pending_commands: Vec::new(),
@@ -1066,7 +1086,7 @@ impl App {
                     args: Vec::new(),
                     label: "shell".to_string(),
                     agent: Some("shell".to_string()),
-                    title: title_override.unwrap_or_else(|| "shell".to_string()),
+                    title: title_override.unwrap_or_else(|| folder_title_for_cwd(&cwd)),
                     startup_delay_ms: 0,
                     cwd,
                     runtime: RuntimeKind::Pty,
@@ -1088,8 +1108,8 @@ impl App {
             }
         };
         let title = title_override.unwrap_or_else(|| {
-            if agent_name == "shell" {
-                "shell".to_string()
+            if agent_name == "shell" || preset.is_shell_like() {
+                folder_title_for_cwd(&cwd)
             } else {
                 agent_name.to_string()
             }
@@ -1422,6 +1442,7 @@ impl App {
             id: tab_id.clone(),
             title: title.clone(),
             custom_title: false,
+            agent_title_active: false,
             workspace: launch.cwd.clone(),
             workspace_display: display_path(&launch.cwd),
             terminal: TerminalSlot {
@@ -2176,6 +2197,11 @@ impl App {
                             Tone::Danger,
                         );
                     }
+                }
+            }
+            AppSignal::ShellCwdUpdated { tab_id, cwd } => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.apply_tab_cwd(idx, cwd);
                 }
             }
             AppSignal::ModelsDiscovered {
@@ -3200,21 +3226,79 @@ impl App {
         }
     }
 
+    fn unique_tab_title(&self, exclude_idx: usize, base: &str) -> String {
+        let mut candidate = base.to_string();
+        let mut n = 1usize;
+        while self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != exclude_idx && t.title == candidate)
+        {
+            n += 1;
+            candidate = format!("{base} {n}");
+        }
+        candidate
+    }
+
+    pub(crate) fn apply_tab_cwd(&mut self, idx: usize, cwd: PathBuf) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let cwd_changed = tab.workspace != cwd;
+        let is_user_shell = tab.terminal.task_id.is_none() && tab.terminal.handle.is_some();
+        let custom_title = tab.custom_title;
+        let agent_title_active = tab.agent_title_active;
+        if cwd_changed {
+            let disp = display_path(&cwd);
+            let tab_mut = &mut self.tabs[idx];
+            tab_mut.workspace = cwd.clone();
+            tab_mut.workspace_display = disp;
+            if is_user_shell {
+                tab_mut.agent_title_active = false;
+            }
+            self.needs_draw = true;
+        }
+        if is_user_shell && !custom_title && (!agent_title_active || cwd_changed) {
+            let base = folder_title_for_cwd(&cwd);
+            let next_title = self.unique_tab_title(idx, &base);
+            if self.tabs[idx].title != next_title {
+                self.tabs[idx].title = next_title;
+                self.needs_draw = true;
+            }
+        }
+    }
+
     pub fn handle_terminal_event(&mut self, event: TerminalEvent) {
         match event {
             TerminalEvent::Output { .. } => {}
+            TerminalEvent::CwdChanged { terminal_id, cwd } => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.terminal.id == terminal_id) {
+                    self.apply_tab_cwd(idx, cwd);
+                }
+            }
             TerminalEvent::TitleChanged { terminal_id, title } => {
-                if let Some(tab) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| t.terminal.id == terminal_id)
-                    && !tab.custom_title
-                    && tab.terminal.task_id.is_none()
-                {
-                    let clean = clamp_text(title.trim(), 80);
-                    if !clean.is_empty() && tab.title != clean {
-                        tab.title = clean;
-                        self.needs_draw = true;
+                if let Some(idx) = self.tabs.iter().position(|t| t.terminal.id == terminal_id) {
+                    let tab = &self.tabs[idx];
+                    if !tab.custom_title && tab.terminal.task_id.is_none() {
+                        let clean = clamp_text(title.trim(), 80);
+                        if clean.is_empty() || is_generic_shell_title(&clean, &tab.workspace) {
+                            let base = folder_title_for_cwd(&tab.workspace);
+                            let next_title = self.unique_tab_title(idx, &base);
+                            let tab_mut = &mut self.tabs[idx];
+                            tab_mut.agent_title_active = false;
+                            if tab_mut.title != next_title {
+                                tab_mut.title = next_title;
+                                self.needs_draw = true;
+                            }
+                        } else {
+                            let tab_mut = &mut self.tabs[idx];
+                            tab_mut.agent_title_active = true;
+                            if tab_mut.title != clean {
+                                tab_mut.title = clean;
+                                self.needs_draw = true;
+                            }
+                        }
                     }
                 }
             }
@@ -3479,6 +3563,26 @@ impl App {
         }
         if self.state_dirty {
             self.persist_state_now(None, None);
+        }
+        #[cfg(not(test))]
+        if self.last_cwd_poll.elapsed() >= Duration::from_millis(1500) {
+            self.last_cwd_poll = Instant::now();
+            for tab in &self.tabs {
+                if tab.terminal.task_id.is_none()
+                    && !tab.custom_title
+                    && let Some(handle) = &tab.terminal.handle
+                    && handle.is_alive()
+                    && let Some(pid) = handle.pid()
+                {
+                    let tab_id = tab.id.clone();
+                    let tx = self.signal_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Some(cwd) = konsol_term::process_cwd(pid) {
+                            let _ = tx.send(AppSignal::ShellCwdUpdated { tab_id, cwd });
+                        }
+                    });
+                }
+            }
         }
         changed
     }
@@ -4414,6 +4518,33 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::OrchColorPicker {
+                orch_id,
+                agent_id,
+                selected,
+            } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < AgentColor::ALL.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    let color = AgentColor::ALL
+                        .get(*selected)
+                        .copied()
+                        .unwrap_or(AgentColor::Auto);
+                    action = Some(OverlayAction::SetOrchColor {
+                        orch_id: orch_id.clone(),
+                        agent_id: agent_id.clone(),
+                        color,
+                    });
+                }
+                _ => {}
+            },
             Overlay::OrchEditGoal { orch_id, value } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -4598,6 +4729,14 @@ impl App {
             }) => {
                 self.overlay = None;
                 self.apply_orch_effort(&orch_id, &agent_id, effort);
+            }
+            Some(OverlayAction::SetOrchColor {
+                orch_id,
+                agent_id,
+                color,
+            }) => {
+                self.overlay = None;
+                self.apply_orch_color(&orch_id, &agent_id, color);
             }
             Some(OverlayAction::SaveOrchGoal { orch_id, goal }) => {
                 self.overlay = None;
@@ -5109,6 +5248,14 @@ impl App {
                     *selected = (*selected + 1).min(max_idx);
                 }
             }
+            Overlay::OrchColorPicker { selected, .. } => {
+                let max_idx = AgentColor::ALL.len().saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
             Overlay::Plugins { selected } => {
                 let max_idx = plugins_len.saturating_sub(1);
                 if up {
@@ -5305,6 +5452,15 @@ impl App {
             && let Some(effort) = EffortLevel::ALL.get(index).copied()
         {
             self.apply_orch_effort(&orch_id, &agent_id, effort);
+        } else if let Some(index) = token
+            .strip_prefix("@orch-color:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(Overlay::OrchColorPicker {
+                orch_id, agent_id, ..
+            }) = self.overlay.take()
+            && let Some(color) = AgentColor::ALL.get(index).copied()
+        {
+            self.apply_orch_color(&orch_id, &agent_id, color);
         }
     }
 
@@ -5532,6 +5688,16 @@ impl App {
                 selected,
             }) => json!({
                 "kind": "orch_effort_picker",
+                "orch_id": orch_id,
+                "agent_id": agent_id,
+                "selected": selected,
+            }),
+            Some(Overlay::OrchColorPicker {
+                orch_id,
+                agent_id,
+                selected,
+            }) => json!({
+                "kind": "orch_color_picker",
                 "orch_id": orch_id,
                 "agent_id": agent_id,
                 "selected": selected,
@@ -5928,6 +6094,9 @@ impl App {
             })
             | Some(Overlay::OrchEffortPicker {
                 orch_id, agent_id, ..
+            })
+            | Some(Overlay::OrchColorPicker {
+                orch_id, agent_id, ..
             }) => self
                 .orchestrations
                 .iter()
@@ -6095,6 +6264,12 @@ impl App {
                     selected: *selected,
                 })
             }
+            Some(Overlay::OrchColorPicker { selected, .. }) => {
+                Some(OverlayModel::OrchColorPicker {
+                    agent_label: overlay_label_owned.as_str(),
+                    selected: *selected,
+                })
+            }
             Some(Overlay::OrchEditGoal { value, .. }) => Some(OverlayModel::OrchEditGoal {
                 orch_name: overlay_label_owned.as_str(),
                 value: value.as_str(),
@@ -6208,6 +6383,9 @@ impl App {
                 }
                 Some(Overlay::OrchEffortPicker { .. }) => {
                     "↑↓ choose effort level · Enter select · Esc cancel"
+                }
+                Some(Overlay::OrchColorPicker { .. }) => {
+                    "↑↓/scroll choose agent color · Enter select · Esc cancel"
                 }
                 Some(Overlay::OrchEditGoal { .. }) => "Type goal · Enter save · Esc cancel",
                 Some(Overlay::ConfirmDeleteOrchestration { .. }) => {
@@ -6420,6 +6598,62 @@ fn filter_model_list<'a>(models: &'a [String], filter: &str) -> Vec<&'a str> {
         .filter(|m| m.to_ascii_lowercase().contains(&q))
         .map(String::as_str)
         .collect()
+}
+
+/// Derive a clean, short tab title from a directory path (`~` for home,
+/// otherwise the directory basename, or `/` for filesystem root).
+pub(crate) fn folder_title_for_cwd(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && path == home
+    {
+        return "~".to_string();
+    }
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return clamp_text(trimmed, 40);
+        }
+    }
+    let fallback = path.to_string_lossy();
+    if fallback.is_empty() {
+        "shell".to_string()
+    } else {
+        clamp_text(&fallback, 40)
+    }
+}
+
+/// Returns true if an OSC 0/2 title is a generic shell/path prompt title rather
+/// than an interactive agent/app session title (such as `"Claude Code - ..."`).
+pub(crate) fn is_generic_shell_title(title: &str, cwd: &Path) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    let base_cmd = low.split_whitespace().next().unwrap_or("");
+    let shell_name = base_cmd
+        .trim_start_matches('-')
+        .rsplit('/')
+        .next()
+        .unwrap_or(base_cmd);
+    if matches!(
+        shell_name,
+        "zsh" | "bash" | "fish" | "sh" | "dash" | "tcsh" | "csh" | "ksh" | "login" | "shell"
+    ) && !t.contains(' ')
+    {
+        return true;
+    }
+    if t.starts_with('~')
+        || t.starts_with('/')
+        || t.starts_with("./")
+        || t.starts_with("../")
+        || t.contains(":~")
+        || t.contains(":/")
+    {
+        return true;
+    }
+    let folder = folder_title_for_cwd(cwd);
+    t.eq_ignore_ascii_case(&folder)
 }
 
 /// Append CLI arguments for the selected `model` and `effort` level for known

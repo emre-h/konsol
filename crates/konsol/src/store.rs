@@ -416,6 +416,7 @@ mod tests {
                 effort: EffortLevel::High,
                 worktree: false,
                 runtime: RuntimeKind::Pty,
+                color: konsol_core::AgentColor::Auto,
                 task_id: None,
                 tab_id: Some("tab-9".into()),
                 added_at: "10:00:01".into(),

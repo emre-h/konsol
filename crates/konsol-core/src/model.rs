@@ -779,6 +779,109 @@ impl AgentAssignment {
     }
 }
 
+/// User-selectable color for an agent inside an Orchestration and its Agent Comms stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentColor {
+    #[default]
+    Auto,
+    Cyan,
+    Blue,
+    Green,
+    Yellow,
+    Orange,
+    Magenta,
+    Red,
+    Purple,
+    Teal,
+    White,
+}
+
+impl AgentColor {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Cyan,
+        Self::Blue,
+        Self::Green,
+        Self::Yellow,
+        Self::Orange,
+        Self::Magenta,
+        Self::Red,
+        Self::Purple,
+        Self::Teal,
+        Self::White,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Green => "green",
+            Self::Yellow => "yellow",
+            Self::Orange => "orange",
+            Self::Magenta => "magenta",
+            Self::Red => "red",
+            Self::Purple => "purple",
+            Self::Teal => "teal",
+            Self::White => "white",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cyan => "Cyan",
+            Self::Blue => "Blue",
+            Self::Green => "Green",
+            Self::Yellow => "Yellow",
+            Self::Orange => "Orange",
+            Self::Magenta => "Magenta",
+            Self::Red => "Red",
+            Self::Purple => "Purple",
+            Self::Teal => "Teal",
+            Self::White => "White",
+        }
+    }
+
+    /// Brand-aligned default color for known coding-agent presets.
+    pub fn default_for_agent(agent: &str) -> Self {
+        match agent.trim().to_ascii_lowercase().as_str() {
+            "claude" => Self::Orange,
+            "antigravity" | "agy" => Self::Purple,
+            "codex" => Self::Cyan,
+            "opencode" => Self::Green,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Resolve `Auto` to the agent's default color (if any), keeping explicit overrides intact.
+    pub fn resolve_for(self, agent: &str) -> Self {
+        if self == Self::Auto {
+            Self::default_for_agent(agent)
+        } else {
+            self
+        }
+    }
+
+    /// Vivid, readable dark-theme RGB tuple for custom agent colors (`None` for `Auto`).
+    pub fn rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::Auto => None,
+            Self::Cyan => Some((86, 212, 221)),
+            Self::Blue => Some((108, 168, 255)),
+            Self::Green => Some((115, 218, 140)),
+            Self::Yellow => Some((242, 208, 107)),
+            Self::Orange => Some((246, 157, 80)),
+            Self::Magenta => Some((236, 128, 216)),
+            Self::Red => Some((244, 118, 124)),
+            Self::Purple => Some((186, 148, 255)),
+            Self::Teal => Some((78, 205, 180)),
+            Self::White => Some((236, 240, 248)),
+        }
+    }
+}
+
 fn default_orch_runtime() -> RuntimeKind {
     RuntimeKind::Pty
 }
@@ -798,6 +901,8 @@ pub struct OrchestrationAgent {
     pub worktree: bool,
     #[serde(default = "default_orch_runtime")]
     pub runtime: RuntimeKind,
+    #[serde(default)]
+    pub color: AgentColor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

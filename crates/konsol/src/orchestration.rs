@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
-    AgentAssignment, AgentMessage, AppCommand, EffortLevel, Focus, Orchestration,
+    AgentAssignment, AgentColor, AgentMessage, AppCommand, EffortLevel, Focus, Orchestration,
     OrchestrationAgent, OrchestrationBinding, RuntimeKind, TaskSpec, TaskStatus, Tone,
     display_path,
 };
@@ -293,6 +293,7 @@ impl App {
             effort: EffortLevel::Default,
             worktree,
             runtime: RuntimeKind::Pty,
+            color: AgentColor::default_for_agent(agent_name),
             task_id: None,
             tab_id: None,
             added_at: clock_now(),
@@ -563,6 +564,44 @@ impl App {
         self.persist_state_now(
             Some("orchestration_effort_updated"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id, "effort": effort.as_str()})),
+        );
+    }
+
+    pub fn open_orch_color_picker(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let effective = member.color.resolve_for(&member.agent);
+        let selected = AgentColor::ALL
+            .iter()
+            .position(|c| *c == effective)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::OrchColorPicker {
+            orch_id: orch_id.to_string(),
+            agent_id: agent_id.to_string(),
+            selected,
+        });
+    }
+
+    pub fn apply_orch_color(&mut self, orch_id: &str, agent_id: &str, color: AgentColor) {
+        let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter_mut().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let agent_name = member.agent.clone();
+        member.color = color;
+        self.toast(
+            format!("{agent_name} → Color: {}", color.label()),
+            Tone::Info,
+        );
+        self.persist_state_now(
+            Some("orchestration_color_updated"),
+            Some(json!({"orch_id": orch_id, "agent_id": agent_id, "color": color.as_str()})),
         );
     }
 
@@ -998,7 +1037,7 @@ impl App {
             .get(&orch_id)
             .copied()
             .unwrap_or(0)
-            .min(6);
+            .min(7);
         let selected_agent_id = orch.agents.get(cur_sel).map(|a| a.id.clone());
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl {
@@ -1030,6 +1069,12 @@ impl App {
                     self.toggle_orch_runtime(&orch_id, &aid);
                 }
             }
+            KeyCode::Char('p') => {
+                if let Some(aid) = selected_agent_id {
+                    self.orch_selected_field.insert(orch_id.clone(), 5);
+                    self.open_orch_color_picker(&orch_id, &aid);
+                }
+            }
             KeyCode::Char('a') | KeyCode::Char('+') => self.open_orch_add_agent(&orch_id),
             KeyCode::Char('g') => {
                 let value = orch.goal.clone().unwrap_or_default();
@@ -1041,14 +1086,14 @@ impl App {
             KeyCode::Char('X') => self.request_delete_orchestration(&orch_id),
             // Clean 2D table navigation:
             // ↑/↓ (k/j) always switch agents (preserving focused column).
-            // ←/→ (h/l) and Tab/BackTab cycle the 7 interactive columns:
-            //   0=Role, 1=Model, 2=Effort, 3=Worktree, 4=Mode, 5=Start/Open, 6=Remove
+            // ←/→ (h/l) and Tab/BackTab cycle the 8 interactive columns:
+            //   0=Role, 1=Model, 2=Effort, 3=Worktree, 4=Mode, 5=Color, 6=Start/Open, 7=Remove
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if len > 0 => {
-                let next_field = (cur_field + 1) % 7;
+                let next_field = (cur_field + 1) % 8;
                 self.orch_selected_field.insert(orch_id, next_field);
             }
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') if len > 0 => {
-                let next_field = if cur_field == 0 { 6 } else { cur_field - 1 };
+                let next_field = if cur_field == 0 { 7 } else { cur_field - 1 };
                 self.orch_selected_field.insert(orch_id, next_field);
             }
             KeyCode::Down | KeyCode::Char('j') if len > 0 => {
@@ -1091,8 +1136,9 @@ impl App {
                         2 => self.open_orch_effort_picker(&orch_id, &aid),
                         3 => self.toggle_orch_worktree(&orch_id, &aid),
                         4 => self.toggle_orch_runtime(&orch_id, &aid),
-                        5 => self.start_or_open_orch_agent(&orch_id, &aid, true),
-                        6 => self.remove_orch_agent(&orch_id, &aid),
+                        5 => self.open_orch_color_picker(&orch_id, &aid),
+                        6 => self.start_or_open_orch_agent(&orch_id, &aid, true),
+                        7 => self.remove_orch_agent(&orch_id, &aid),
                         _ => self.start_or_open_orch_agent(&orch_id, &aid, true),
                     }
                 } else {
@@ -1409,9 +1455,14 @@ impl App {
                     self.orch_selected_field.insert(orch_id.clone(), 4);
                     self.toggle_orch_runtime(&orch_id, aid);
                     true
-                } else if let Some(aid) = token.strip_prefix("@oa:start:") {
+                } else if let Some(aid) = token.strip_prefix("@oa:color:") {
                     self.select_orch_agent_by_id(&orch_id, aid);
                     self.orch_selected_field.insert(orch_id.clone(), 5);
+                    self.open_orch_color_picker(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:start:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 6);
                     self.start_or_open_orch_agent(&orch_id, aid, true);
                     true
                 } else if let Some(aid) = token.strip_prefix("@oa:remove:") {
@@ -1486,15 +1537,15 @@ impl App {
         &self,
         orch: &Orchestration,
         raw: &str,
-    ) -> (String, Tone) {
+    ) -> (String, Tone, AgentColor) {
         if raw == "you" || raw == "user" {
-            return ("you".to_string(), Tone::Accent);
+            return ("you".to_string(), Tone::Accent, AgentColor::Auto);
         }
         if raw == "*" || raw == orch.id {
-            return ("* Team Broadcast".to_string(), Tone::Info);
+            return ("* Team Broadcast".to_string(), Tone::Info, AgentColor::Auto);
         }
         if raw == "orchestrator" {
-            return ("orchestrator".to_string(), Tone::Warning);
+            return ("orchestrator".to_string(), Tone::Warning, AgentColor::Auto);
         }
         if let Some(member) = orch
             .agents
@@ -1504,12 +1555,13 @@ impl App {
             return (
                 format!("{} · {}", member.agent, member.assignment.title()),
                 member.assignment.tone(),
+                member.color.resolve_for(&member.agent),
             );
         }
         if let Some(task) = self.tasks.iter().find(|t| t.id == raw) {
-            return (task.title.clone(), Tone::Info);
+            return (task.title.clone(), Tone::Info, AgentColor::Auto);
         }
-        (raw.to_string(), Tone::Neutral)
+        (raw.to_string(), Tone::Neutral, AgentColor::Auto)
     }
 
     /// Compute live stats and build the [`OrchestrationView`] for the active
@@ -1539,7 +1591,7 @@ impl App {
             .get(orch_id)
             .copied()
             .unwrap_or(0)
-            .min(6);
+            .min(7);
         let scroll = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
         let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
         *target_label_storage = if target_idx == 0 {
@@ -1625,6 +1677,7 @@ impl App {
                     .and_then(|t| t.worktree.as_ref())
                     .map(|w| w.branch.as_str()),
                 runtime_label,
+                color: member.color.resolve_for(&member.agent),
                 status,
                 tab_id: open_tab.map(|t| t.id.as_str()),
                 bytes_read,
@@ -1683,6 +1736,7 @@ impl App {
                     target_index: i + 1,
                     label: format!("{} · {}", member.agent, member.assignment.title()),
                     tone: member.assignment.tone(),
+                    color: member.color.resolve_for(&member.agent),
                     running,
                     sent,
                     received,
@@ -1693,16 +1747,18 @@ impl App {
         let comms: Vec<CommsMessageView> = orch_messages
             .into_iter()
             .map(|m| {
-                let (from_label, from_tone) = self.resolve_comms_party(orch, &m.from);
-                let (to_label, to_tone) = self.resolve_comms_party(orch, &m.to);
+                let (from_label, from_tone, from_color) = self.resolve_comms_party(orch, &m.from);
+                let (to_label, to_tone, to_color) = self.resolve_comms_party(orch, &m.to);
                 let is_from_user = m.from == "you" || m.from == "user";
                 let is_result = m.text.starts_with("Task result from ");
                 CommsMessageView {
                     at: m.at.clone(),
                     from_label,
                     from_tone,
+                    from_color,
                     to_label,
                     to_tone,
+                    to_color,
                     text: m.text.clone(),
                     read: m.read,
                     is_broadcast: m.to == "*" || m.to == orch.id,

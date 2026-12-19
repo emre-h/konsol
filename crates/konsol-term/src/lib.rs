@@ -26,6 +26,8 @@ pub enum TerminalEvent {
     Output { terminal_id: String },
     /// The child process updated the terminal window title via OSC 0 or OSC 2.
     TitleChanged { terminal_id: String, title: String },
+    /// The child process reported its current working directory via OSC 7.
+    CwdChanged { terminal_id: String, cwd: PathBuf },
     /// The child process requested copying text to the clipboard via OSC 52.
     ClipboardCopy { terminal_id: String, text: String },
     /// The child process exited.
@@ -43,6 +45,7 @@ struct TerminalCallbacks {
     terminal_id: String,
     events: UnboundedSender<TerminalEvent>,
     title: Option<String>,
+    cwd: Option<PathBuf>,
     pending_replies: Vec<Vec<u8>>,
 }
 
@@ -52,6 +55,7 @@ impl TerminalCallbacks {
             terminal_id,
             events,
             title: None,
+            cwd: None,
             pending_replies: Vec::new(),
         }
     }
@@ -210,6 +214,19 @@ impl Callbacks for TerminalCallbacks {
     }
 
     fn unhandled_osc(&mut self, _screen: &mut Screen, params: &[&[u8]]) {
+        // OSC 7: shell reports current working directory (`file://<host>/<path>`).
+        if params.len() >= 2 && params[0] == b"7" {
+            if let Some(cwd) = decode_osc7_path(params[1])
+                && self.cwd.as_ref() != Some(&cwd)
+            {
+                self.cwd = Some(cwd.clone());
+                let _ = self.events.send(TerminalEvent::CwdChanged {
+                    terminal_id: self.terminal_id.clone(),
+                    cwd,
+                });
+            }
+            return;
+        }
         // Answer OSC 10/11/12 color queries so TUIs (OpenCode, Claude Code, Codex,
         // bat, delta) accurately detect dark background without stalling.
         if params.len() == 2 && params[1] == b"?" {
@@ -226,6 +243,71 @@ impl Callbacks for TerminalCallbacks {
                 _ => {}
             }
         }
+    }
+}
+
+fn decode_osc7_path(raw: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let rest = text
+        .strip_prefix("file://")
+        .or_else(|| text.strip_prefix("FILE://"))?;
+    // Strip optional hostname up to the first '/'.
+    let slash_pos = rest.find('/')?;
+    let encoded_path = &rest[slash_pos..];
+    let bytes = encoded_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                decoded.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+/// Query the live current working directory of a running process by PID.
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(path) = line.strip_prefix('n')
+                && !path.is_empty()
+            {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -882,6 +964,11 @@ impl TerminalHandle {
         self.inner.child_pid
     }
 
+    /// Best-effort live working directory of the PTY's child shell process.
+    pub fn current_cwd(&self) -> Option<PathBuf> {
+        self.inner.child_pid.and_then(process_cwd)
+    }
+
     /// Terminate the child process and its entire PTY process group (shells,
     /// agents, and any subprocesses they spawned).
     pub fn kill(&self) {
@@ -1008,6 +1095,27 @@ mod tests {
             }
         }
         assert_eq!(copied.as_deref(), Some("hello konsol"));
+        handle.kill();
+    }
+
+    #[test]
+    fn osc7_cwd_change_emits_decoded_path() {
+        let (tx, mut rx) = unbounded_channel();
+        let req = SpawnRequest::new("term-test-6", "/bin/sh", std::env::temp_dir()).args([
+            "-c",
+            "printf '\\033]7;file://localhost/tmp/my%%20project\\007CWD_OK\\n'",
+        ]);
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        assert!(wait_until(Duration::from_secs(5), || {
+            handle.screen_text(false, 20).contains("CWD_OK")
+        }));
+        let mut saw_cwd: Option<PathBuf> = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let TerminalEvent::CwdChanged { cwd, .. } = ev {
+                saw_cwd = Some(cwd);
+            }
+        }
+        assert_eq!(saw_cwd, Some(PathBuf::from("/tmp/my project")));
         handle.kill();
     }
 }

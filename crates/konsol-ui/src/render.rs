@@ -1,11 +1,11 @@
 //! Top-level TUI renderer: turns a [`ScreenModel`] into ratatui calls and
 //! returns the [`UiHits`] needed for interaction.
 
-use konsol_core::{Side, Tone, TranscriptEntry, TranscriptKind};
+use konsol_core::{AgentColor, Side, Tone, TranscriptEntry, TranscriptKind};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
@@ -14,6 +14,10 @@ use crate::panel_lines::render_panel;
 use crate::terminal as term_view;
 use crate::text::{ellipsize, plain_line, str_width, wrap_plain};
 use crate::theme::Theme;
+
+fn agent_color_rgb(color: AgentColor) -> Option<Color> {
+    color.rgb().map(|(r, g, b)| Color::Rgb(r, g, b))
+}
 
 /// Render the whole screen and return interaction regions.
 pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
@@ -984,32 +988,34 @@ fn render_orchestration_screen(
     rows.push(empty_row());
 
     // --- Column Layout for Agent Table ---
-    // Fixed overhead: marker(2) + dot(2) + agent(agent_w) + gaps + effort(effort_w) + wt(wt_w) + mode(mode_w) + action(act_w) + remove(3)
-    let compact = content_w < 82;
-    let agent_w: usize = if compact { 10 } else { 13 };
+    // Fixed overhead: marker(2) + dot(2) + agent(agent_w) + gaps + effort(effort_w) + wt(wt_w) + mode(mode_w) + color(color_w) + action(act_w) + remove(3)
+    let compact = content_w < 88;
+    let agent_w: usize = if compact { 9 } else { 12 };
     let effort_w: usize = 8;
-    let wt_w: usize = if compact { 8 } else { 10 };
-    let mode_w: usize = 6;
+    let wt_w: usize = if compact { 7 } else { 9 };
+    let mode_w: usize = 5;
+    let color_w: usize = if compact { 7 } else { 9 };
     let act_w: usize = 7;
     let rm_w: usize = 3;
-    // 7 gaps of 1 space between columns + 4 leading cols ("▸ ● ")
-    let fixed_used = 4 + agent_w + effort_w + wt_w + mode_w + act_w + rm_w + 7;
+    // 8 gaps of 1 space between columns + 4 leading cols ("▸ ● ")
+    let fixed_used = 4 + agent_w + effort_w + wt_w + mode_w + color_w + act_w + rm_w + 8;
     let flex = content_w.saturating_sub(fixed_used).max(16);
-    let role_w = ((flex * 44) / 100).clamp(10, 22);
-    let model_w = flex.saturating_sub(role_w).max(10);
+    let role_w = ((flex * 44) / 100).clamp(9, 20);
+    let model_w = flex.saturating_sub(role_w).max(9);
 
     // Table header
     let hdr_style = Style::new().fg(theme.dim);
     rows.push((
         vec![HitSpan {
             text: format!(
-                "    {} {} {} {} {} {}",
+                "    {} {} {} {} {} {} {}",
                 fixed_col("AGENT", agent_w),
                 fixed_col("ROLE", role_w),
                 fixed_col("MODEL", model_w),
                 fixed_col("EFFORT", effort_w),
                 fixed_col("WORKTREE", wt_w),
                 fixed_col("MODE", mode_w),
+                fixed_col("COLOR", color_w),
             ),
             style: hdr_style,
             hit_id: None,
@@ -1139,13 +1145,30 @@ fn render_orchestration_screen(
                 Style::new().bg(cell_bg).fg(theme.info)
             };
 
-            // 5: Start / Open
+            // 5: Color
+            let custom_rgb = agent_color_rgb(card.color);
+            let color_raw = format!("● {}", card.color.label());
+            let color_text = fixed_col(&color_raw, color_w);
+            let color_style = if is_field(5) {
+                focus_style
+            } else {
+                Style::new()
+                    .bg(cell_bg)
+                    .fg(custom_rgb.unwrap_or(theme.muted))
+                    .add_modifier(if custom_rgb.is_some() {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    })
+            };
+
+            // 6: Start / Open
             let act_raw = if card.tab_id.is_some() {
                 " Open  "
             } else {
                 " Start "
             };
-            let act_style = if is_field(5) {
+            let act_style = if is_field(6) {
                 focus_style
             } else {
                 Style::new()
@@ -1158,8 +1181,8 @@ fn render_orchestration_screen(
                     .add_modifier(Modifier::BOLD)
             };
 
-            // 6: Remove ×
-            let rm_style = if is_field(6) {
+            // 7: Remove ×
+            let rm_style = if is_field(7) {
                 Style::new()
                     .bg(theme.danger)
                     .fg(theme.terminal_bg)
@@ -1172,7 +1195,7 @@ fn render_orchestration_screen(
                 })
             };
 
-            // Line 1: all 7 interactive cells, jitter-free fixed widths
+            // Line 1: all 8 interactive cells, jitter-free fixed widths
             let mut line1 = vec![
                 HitSpan {
                     text: marker.into(),
@@ -1194,7 +1217,7 @@ fn render_orchestration_screen(
                     text: fixed_col(card.agent, agent_w),
                     style: Style::new()
                         .bg(row_bg)
-                        .fg(theme.bright)
+                        .fg(custom_rgb.unwrap_or(theme.bright))
                         .add_modifier(Modifier::BOLD),
                     hit_id: Some(format!("@oa:select:{}", card.id)),
                 },
@@ -1227,6 +1250,12 @@ fn render_orchestration_screen(
                     text: mode_text,
                     style: mode_style,
                     hit_id: Some(format!("@oa:runtime:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: color_text,
+                    style: color_style,
+                    hit_id: Some(format!("@oa:color:{}", card.id)),
                 },
                 sep.clone(),
                 HitSpan {
@@ -1342,7 +1371,7 @@ fn render_orchestration_screen(
     if legend_h == 1 {
         let ly = area.bottom().saturating_sub(1);
         let legend = ellipsize(
-            "↑↓ agent · ←→/Tab field · Enter edit/open · a add · s/S start/stop · n rename · g goal · C comms",
+            "↑↓ agent · ←→/Tab field · Enter edit/open · p color · a add · s/S start/stop · n rename · C comms",
             content_w,
         );
         buf.set_line(
@@ -1397,15 +1426,16 @@ fn render_orchestration_comms_tab(
         });
         let dot = if ag.running { "●" } else { "○" };
         let short_name = ag.label.split(" · ").next().unwrap_or(&ag.label);
+        let pill_fg = agent_color_rgb(ag.color).unwrap_or_else(|| theme.tone(ag.tone));
         team_left.push(HitSpan {
             text: format!(" {dot} {short_name} "),
             style: if ag.is_selected_target {
                 Style::new()
-                    .bg(theme.accent)
+                    .bg(pill_fg)
                     .fg(theme.terminal_bg)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(theme.tone(ag.tone))
+                Style::new().fg(pill_fg)
             },
             hit_id: Some(format!("@orch:comms:target:{}", ag.target_index)),
         });
@@ -1504,7 +1534,13 @@ fn render_orchestration_comms_tab(
             if mi > 0 {
                 rows.push((Vec::new(), None));
             }
-            let accent_color = if msg.is_from_user {
+            let from_custom = agent_color_rgb(msg.from_color);
+            let to_custom = agent_color_rgb(msg.to_color);
+            let from_fg = from_custom.unwrap_or_else(|| theme.tone(msg.from_tone));
+            let to_fg = to_custom.unwrap_or_else(|| theme.tone(msg.to_tone));
+            let accent_color = if let Some(c) = from_custom {
+                c
+            } else if msg.is_from_user {
                 theme.accent
             } else if msg.is_result {
                 theme.success
@@ -1513,6 +1549,7 @@ fn render_orchestration_comms_tab(
             } else {
                 theme.tone(msg.from_tone)
             };
+            let body_fg = from_custom.unwrap_or(theme.terminal_fg);
             let tag = if msg.is_result {
                 Some(("handoff", theme.success))
             } else if msg.is_broadcast {
@@ -1536,9 +1573,7 @@ fn render_orchestration_comms_tab(
                 },
                 HitSpan {
                     text: msg.from_label.clone(),
-                    style: Style::new()
-                        .fg(theme.tone(msg.from_tone))
-                        .add_modifier(Modifier::BOLD),
+                    style: Style::new().fg(from_fg).add_modifier(Modifier::BOLD),
                     hit_id: None,
                 },
                 HitSpan {
@@ -1548,9 +1583,7 @@ fn render_orchestration_comms_tab(
                 },
                 HitSpan {
                     text: msg.to_label.clone(),
-                    style: Style::new()
-                        .fg(theme.tone(msg.to_tone))
-                        .add_modifier(Modifier::BOLD),
+                    style: Style::new().fg(to_fg).add_modifier(Modifier::BOLD),
                     hit_id: None,
                 },
             ];
@@ -1589,7 +1622,7 @@ fn render_orchestration_comms_tab(
                             },
                             HitSpan {
                                 text: line,
-                                style: Style::new().fg(theme.terminal_fg),
+                                style: Style::new().fg(body_fg),
                                 hit_id: None,
                             },
                         ],
@@ -2261,6 +2294,52 @@ fn render_overlay(
             ));
             ("Choose Effort Level", 74, lines)
         }
+        OverlayModel::OrchColorPicker {
+            agent_label,
+            selected,
+        } => {
+            let mut lines = Vec::new();
+            for (i, &c) in AgentColor::ALL.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let fg = agent_color_rgb(c).unwrap_or(theme.muted);
+                let swatch = if c == AgentColor::Auto { "──" } else { "██" };
+                let preview = if c == AgentColor::Auto {
+                    "Use default color for this agent"
+                } else {
+                    "Agent Comms messages appear in this color"
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        marker.to_string(),
+                        if is_sel {
+                            Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+                        } else {
+                            Style::new().fg(theme.dim)
+                        },
+                    ),
+                    Span::styled(format!("{swatch} "), Style::new().fg(fg)),
+                    Span::styled(
+                        format!("{:<10}", c.label()),
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(fg).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(format!("  {preview}"), Style::new().fg(fg)),
+                ]));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                format!("Color for {agent_label} · ↑↓/scroll choose · Enter select · Esc cancel"),
+                Style::new().fg(theme.dim),
+            ));
+            ("Choose Agent Color", 68, lines)
+        }
         OverlayModel::OrchEditGoal { orch_name, value } => {
             let lines = vec![
                 Line::from(vec![
@@ -2681,6 +2760,17 @@ fn render_overlay(
                     overlay_hits.push((
                         Rect::new(padded.x, padded.y + row, padded.width, 1),
                         format!("@orch-effort:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::OrchColorPicker { .. } => {
+            for i in 0..AgentColor::ALL.len() {
+                let row = i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@orch-color:{i}"),
                     ));
                 }
             }

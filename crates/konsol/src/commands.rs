@@ -3774,11 +3774,12 @@ mod tests {
         };
         let mut h = harness_with(cfg, std::env::temp_dir());
 
-        // "+ New shell" pseudo action opens a user shell tab (and activates it).
+        // "+ New shell" pseudo action opens a user shell tab named after its current directory.
         h.app.activate_ui_action("@new-shell");
         h.app.drain_pending().await;
         assert_eq!(h.app.tabs.len(), 2);
-        assert_eq!(h.app.tabs[1].title, "shell");
+        let expected_folder = crate::app::folder_title_for_cwd(&std::env::temp_dir());
+        assert_eq!(h.app.tabs[1].title, expected_folder);
         assert_eq!(h.app.active, 1, "new shell tab becomes active");
 
         // Wait briefly for the shell to finish startup, then send `exit` and retry once if still open under heavy CI load.
@@ -5522,8 +5523,42 @@ time.sleep(2)
         let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
 
         // 1. Terminal OSC title sync updates shell tab name automatically when not custom-renamed.
+        // 1. Dynamic folder-based shell title sync + agent session title precedence.
         let tab_id = h.app.tabs[0].id.clone();
         let term_id = h.app.tabs[0].terminal.id.clone();
+        // Changing directory via OSC 7 updates tab title to the new folder name automatically.
+        h.app.handle_terminal_event(TerminalEvent::CwdChanged {
+            terminal_id: term_id.clone(),
+            cwd: PathBuf::from("/tmp/spacecraft-lab"),
+        });
+        assert_eq!(h.app.tabs[0].title, "spacecraft-lab");
+        assert!(!h.app.tabs[0].agent_title_active);
+
+        // When an agent starts in the shell and emits an OSC 0/2 session title, that wins.
+        h.app.handle_terminal_event(TerminalEvent::TitleChanged {
+            terminal_id: term_id.clone(),
+            title: "Claude Code - spacecraft".into(),
+        });
+        assert_eq!(h.app.tabs[0].title, "Claude Code - spacecraft");
+        assert!(h.app.tabs[0].agent_title_active);
+        assert!(!h.app.tabs[0].custom_title);
+
+        // Background poll for the same CWD must NOT clobber the active agent session title.
+        h.app.handle_signal(crate::app::AppSignal::ShellCwdUpdated {
+            tab_id: tab_id.clone(),
+            cwd: PathBuf::from("/tmp/spacecraft-lab"),
+        });
+        assert_eq!(h.app.tabs[0].title, "Claude Code - spacecraft");
+
+        // When the agent exits and the shell emits a generic title ("zsh"), tab reverts to folder name.
+        h.app.handle_terminal_event(TerminalEvent::TitleChanged {
+            terminal_id: term_id.clone(),
+            title: "zsh".into(),
+        });
+        assert_eq!(h.app.tabs[0].title, "spacecraft-lab");
+        assert!(!h.app.tabs[0].agent_title_active);
+
+        // Re-apply agent title before right-click rename test below.
         h.app.handle_terminal_event(TerminalEvent::TitleChanged {
             terminal_id: term_id.clone(),
             title: "Claude Code - spacecraft".into(),
@@ -5568,10 +5603,14 @@ time.sleep(2)
         assert_eq!(h.app.tabs[0].title, "Backend Shell");
         assert!(h.app.tabs[0].custom_title);
 
-        // Subsequent terminal title changes must NOT overwrite user's custom rename.
+        // Subsequent terminal title or CWD changes must NOT overwrite user's custom rename.
         h.app.handle_terminal_event(TerminalEvent::TitleChanged {
-            terminal_id: term_id,
+            terminal_id: term_id.clone(),
             title: "zsh".into(),
+        });
+        h.app.handle_terminal_event(TerminalEvent::CwdChanged {
+            terminal_id: term_id,
+            cwd: PathBuf::from("/tmp/other-folder"),
         });
         assert_eq!(h.app.tabs[0].title, "Backend Shell");
 
@@ -6335,6 +6374,113 @@ time.sleep(2)
         assert!(
             sh_extracted.contains("COPY_SHELL_MARKER_99"),
             "shell selection extracted: {sh_extracted:?}"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn agent_color_picker_dialog_and_comms_coloring() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use konsol_core::AgentColor;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+
+        // Brand-aligned default colors per agent.
+        assert_eq!(AgentColor::default_for_agent("claude"), AgentColor::Orange);
+        assert_eq!(AgentColor::default_for_agent("agy"), AgentColor::Purple);
+        assert_eq!(AgentColor::default_for_agent("antigravity"), AgentColor::Purple);
+        assert_eq!(AgentColor::default_for_agent("codex"), AgentColor::Cyan);
+        assert_eq!(AgentColor::default_for_agent("opencode"), AgentColor::Green);
+
+        let orch_id = h.app.create_orchestration("ColorOrch".into(), None);
+        let aid = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.select_orchestration(&orch_id);
+        h.app.draw(&mut terminal).unwrap();
+
+        // Click the COLOR cell on the agent row -> opens Choose Agent Color dialog.
+        let color_rect = h
+            .app
+            .hits
+            .center_hits
+            .iter()
+            .find(|(_, tok)| tok == &format!("@oa:color:{aid}"))
+            .map(|(r, _)| *r)
+            .expect("agent row should have clickable @oa:color hit rect");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: color_rect.x + 1,
+            row: color_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::OrchColorPicker { selected: 0, .. })
+        ));
+        h.app.draw(&mut terminal).unwrap();
+
+        // Click Orange in the dialog (`AgentColor::ALL` index for Orange).
+        let orange_idx = AgentColor::ALL
+            .iter()
+            .position(|c| *c == AgentColor::Orange)
+            .unwrap();
+        let orange_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == &format!("@orch-color:{orange_idx}"))
+            .map(|(r, _)| *r)
+            .expect("color dialog row for Orange should be clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: orange_rect.x + 1,
+            row: orange_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.overlay.is_none());
+        assert_eq!(h.app.orchestrations[0].agents[0].color, AgentColor::Orange);
+
+        // Post a message from this agent and render Agent Comms tab -> text uses Orange RGB!
+        h.app.messages.push(konsol_core::AgentMessage {
+            id: "msg-c1".into(),
+            at: "12:00:00".into(),
+            from: aid.clone(),
+            to: orch_id.clone(),
+            text: "ORANGE_BODY_TEXT".into(),
+            read: false,
+            read_by: Vec::new(),
+        });
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('2'),
+            KeyModifiers::NONE,
+        )));
+        h.app.draw(&mut terminal).unwrap();
+
+        let (r, g, b) = AgentColor::Orange.rgb().unwrap();
+        let expected_rgb = Color::Rgb(r, g, b);
+        let buf = terminal.backend().buffer();
+        let mut found_colored_body = false;
+        for y in 0..buf.area.height {
+            let row_str: String = (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            if let Some(col_byte) = row_str.find("ORANGE_BODY_TEXT") {
+                let col_idx = row_str[..col_byte].chars().count() as u16;
+                if buf[(col_idx, y)].fg == expected_rgb {
+                    found_colored_body = true;
+                }
+            }
+        }
+        assert!(
+            found_colored_body,
+            "Agent Comms message body text should render in the agent's selected Orange RGB color"
         );
         h.app.shutdown_all().await;
     }
