@@ -51,6 +51,8 @@ struct CallerQuery {
     task: Option<String>,
     #[serde(default)]
     tab: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
 }
 
 fn extract_caller(query: &CallerQuery, headers: &HeaderMap) -> CallerContext {
@@ -76,7 +78,18 @@ fn extract_caller(query: &CallerQuery, headers: &HeaderMap) -> CallerContext {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| header_str("x-konsol-tab-id"));
-    CallerContext { task_id, tab_id }
+    let token = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| header_str("x-konsol-token"));
+    CallerContext {
+        task_id,
+        tab_id,
+        token,
+    }
 }
 
 /// Build the axum router for the MCP and provider-hook endpoints.
@@ -156,13 +169,13 @@ async fn handle_hook_event(
         .or_else(|| payload.get("task_id"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or(caller.task_id);
+        .or_else(|| caller.task_id.clone());
     let tab = payload
         .get("tab")
         .or_else(|| payload.get("tab_id"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or(caller.tab_id);
+        .or_else(|| caller.tab_id.clone());
     let message = payload
         .get("message")
         .or_else(|| payload.get("notification"))
@@ -172,13 +185,16 @@ async fn handle_hook_event(
 
     match state
         .bus
-        .call(AppCommand::HookEvent {
-            task,
-            tab,
-            event,
-            message,
-            payload: Some(payload),
-        })
+        .call_as(
+            caller,
+            AppCommand::HookEvent {
+                task,
+                tab,
+                event,
+                message,
+                payload: Some(payload),
+            },
+        )
         .await
     {
         Ok(val) => json_response(StatusCode::OK, val),

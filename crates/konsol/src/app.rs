@@ -22,7 +22,7 @@ use konsol_ui::Theme;
 use konsol_ui::model::{
     AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, NavModel, NavShell,
     NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel, PickerItem,
-    ScreenModel, TabChip, UiHits,
+    PluginItem, ScreenModel, TabChip, TextSelection, UiHits,
 };
 use ratatui::Frame;
 use ratatui::Terminal;
@@ -33,6 +33,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::config::{Config, McpInjectMode, state_dir};
+use crate::plugins::{PluginEntry, default_plugins, spawn_plugin_install};
 use crate::store::{PersistedState, StateStore};
 
 pub fn clock_now() -> String {
@@ -52,6 +53,16 @@ pub enum AppSignal {
         tab_id: String,
         task_id: String,
         reason: String,
+    },
+    PromptTimedOut {
+        tab_id: String,
+        task_id: String,
+        reason: String,
+    },
+    PluginInstallFinished {
+        id: String,
+        ok: bool,
+        message: String,
     },
     ModelsDiscovered {
         agent: String,
@@ -241,6 +252,15 @@ pub enum Overlay {
         confirm_input: String,
         error: Option<String>,
     },
+    ConfirmRemoveAgent {
+        orch_id: String,
+        agent_id: String,
+        /// 0 = Remove, 1 = Cancel.
+        selected: usize,
+    },
+    Plugins {
+        selected: usize,
+    },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
@@ -325,6 +345,12 @@ enum OverlayAction {
         goal: String,
     },
     DeleteEntry(DeleteTarget),
+    ConfirmRemoveAgent {
+        orch_id: String,
+        agent_id: String,
+    },
+    InstallPlugin(usize),
+    RefreshPlugins,
     ConfirmQuit,
 }
 
@@ -338,6 +364,7 @@ pub struct App {
     pub zoom: bool,
     pub prefix: bool,
     pub overlay: Option<Overlay>,
+    pub overlay_scroll: u16,
     pub orchestrations: Vec<Orchestration>,
     pub active_orchestration: Option<String>,
     pub orch_selected_agent: HashMap<String, usize>,
@@ -370,6 +397,12 @@ pub struct App {
     pub acp_tx: UnboundedSender<AcpEvent>,
     pub signal_tx: UnboundedSender<AppSignal>,
     pub store: Option<StateStore>,
+    pub state_dirty: bool,
+    pub task_tokens: HashMap<String, String>,
+    pub pending_member_messages: HashMap<String, Vec<String>>,
+    pub plugins: Vec<PluginEntry>,
+    pub selection: Option<TextSelection>,
+    pub selecting_mouse: bool,
     pub needs_draw: bool,
     pub should_quit: bool,
     pub pending_commands: Vec<AppCommand>,
@@ -397,6 +430,7 @@ impl App {
             zoom: false,
             prefix: false,
             overlay: None,
+            overlay_scroll: 0,
             orchestrations: Vec::new(),
             active_orchestration: None,
             orch_selected_agent: HashMap::new(),
@@ -428,6 +462,12 @@ impl App {
             acp_tx,
             signal_tx,
             store: None,
+            state_dirty: false,
+            task_tokens: HashMap::new(),
+            pending_member_messages: HashMap::new(),
+            plugins: default_plugins(),
+            selection: None,
+            selecting_mouse: false,
             needs_draw: true,
             should_quit: false,
             pending_commands: Vec::new(),
@@ -459,6 +499,7 @@ impl App {
                     self.permissions = state.permissions;
                 }
                 self.orchestrations = state.orchestrations;
+                self.reconcile_orchestrations();
                 if !self.orchestrations.is_empty() {
                     self.log_activity(
                         "orchestration",
@@ -489,12 +530,26 @@ impl App {
         }
     }
 
-    pub fn persist_state(&self, event_kind: Option<&str>, payload: Option<Value>) {
+    /// Mark state dirty for debounced persistence (flushed on the next 250ms
+    /// tick and immediately on shutdown) and append the structured event log
+    /// if provided. Avoids double-writing orchestration files on every tick.
+    pub fn persist_state(&mut self, event_kind: Option<&str>, payload: Option<Value>) {
+        self.state_dirty = true;
+        if let Some(store) = &self.store
+            && self.cfg.persist_state
+            && let Some(kind) = event_kind
+        {
+            let _ = store.append_event(kind, payload.unwrap_or(Value::Null));
+        }
+    }
+
+    /// Flush all orchestration files and `state.json` atomically right now
+    /// (writing each orchestration file exactly once).
+    pub fn persist_state_now(&mut self, event_kind: Option<&str>, payload: Option<Value>) {
+        self.state_dirty = false;
         let Some(store) = &self.store else {
             return;
         };
-        // Always persist universal Orchestration definitions to ~/.konsol/orchestrations/
-        // so they follow their workspace path regardless of where Konsol is launched.
         for orch in &self.orchestrations {
             if let Err(err) = store.save_orchestration(orch) {
                 tracing::warn!("failed to save orchestration {}: {err:#}", orch.id);
@@ -514,7 +569,7 @@ impl App {
             permissions: self.permissions.clone(),
             orchestrations: self.orchestrations.clone(),
         };
-        if let Err(err) = store.save_snapshot(&snap) {
+        if let Err(err) = store.save_snapshot_only(&snap) {
             tracing::warn!("failed to save state snapshot: {err:#}");
         }
         if let Some(kind) = event_kind {
@@ -522,13 +577,43 @@ impl App {
         }
     }
 
-    /// Build a per-task / per-tab MCP endpoint URL so agents get automatic
-    /// caller identity without repeating `task`/`from`/`parent`.
+    /// Allocate (or fetch) the per-task authentication token for `task_id`.
+    pub fn ensure_task_token(&mut self, task_id: &str) -> String {
+        if let Some(existing) = self.task_tokens.get(task_id) {
+            return existing.clone();
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = self.next_id("tok");
+        let pid = std::process::id();
+        // Mix wall clock, process id and monotonic sequence into an unguessable hex token.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in format!("{task_id}:{seq}:{pid}:{nanos}").bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let mut h2: u64 = 0x84222325cbf29ce4 ^ (nanos as u64);
+        for b in format!("{nanos}:{pid}:{task_id}:{seq}").bytes() {
+            h2 ^= b as u64;
+            h2 = h2.wrapping_mul(0x100000001b3);
+        }
+        let token = format!("{h:016x}{h2:016x}");
+        self.task_tokens.insert(task_id.to_string(), token.clone());
+        token
+    }
+
+    /// Build a per-task / per-tab MCP endpoint URL with an authenticated
+    /// per-task token so agents get verified caller identity.
     pub fn mcp_url_for(&self, task_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
         let base = self.mcp_url.as_ref()?;
         let mut params = Vec::new();
         if let Some(t) = task_id {
             params.push(format!("task={t}"));
+            if let Some(tok) = self.task_tokens.get(t) {
+                params.push(format!("token={tok}"));
+            }
         }
         if let Some(tab) = tab_id {
             params.push(format!("tab={tab}"));
@@ -552,6 +637,9 @@ impl App {
         let mut params = Vec::new();
         if let Some(t) = task_id {
             params.push(format!("task={t}"));
+            if let Some(tok) = self.task_tokens.get(t) {
+                params.push(format!("token={tok}"));
+            }
         }
         if let Some(tab) = tab_id {
             params.push(format!("tab={tab}"));
@@ -1138,6 +1226,7 @@ impl App {
     ) -> Result<(usize, Value), CommandError> {
         let tab_id = self.next_id("tab");
         let term_id = self.next_id("term");
+        let task_token = task_id.as_deref().map(|tid| self.ensure_task_token(tid));
         let per_task_mcp = self.mcp_url_for(task_id.as_deref(), Some(&tab_id));
         let hook_url = self.hook_url_for(task_id.as_deref(), Some(&tab_id));
 
@@ -1158,6 +1247,9 @@ impl App {
             if let Some(tid) = &task_id {
                 env.push(("KONSOL_TASK_ID".to_string(), tid.clone()));
             }
+            if let Some(tok) = &task_token {
+                env.push(("KONSOL_TASK_TOKEN".to_string(), tok.clone()));
+            }
             if let Some(model) = &launch.model {
                 env.push(("KONSOL_AGENT_MODEL".to_string(), model.clone()));
             }
@@ -1170,11 +1262,20 @@ impl App {
             if let Some(role) = &launch.role_label {
                 env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
+            if launch.agent.as_deref() == Some("opencode")
+                && let Some(oc_json) =
+                    build_opencode_config_content(None, launch.model.as_deref(), launch.effort)
+            {
+                env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
+            }
             let mut mcp_servers = Vec::new();
             if let Some(url) = &per_task_mcp {
                 let mut headers = vec![("X-Konsol-Tab-Id".to_string(), tab_id.clone())];
                 if let Some(tid) = &task_id {
                     headers.push(("X-Konsol-Task-Id".to_string(), tid.clone()));
+                }
+                if let Some(tok) = &task_token {
+                    headers.push(("X-Konsol-Token".to_string(), tok.clone()));
                 }
                 mcp_servers.push(AcpMcpServer::Http {
                     name: "konsol".to_string(),
@@ -1220,6 +1321,24 @@ impl App {
             if let Some(role) = &launch.role_label {
                 extra_env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
+            if (launch.agent.as_deref() == Some("opencode")
+                || launch.mcp_inject == McpInjectMode::OpenCodeEnv)
+                && let Some(oc_json) = build_opencode_config_content(
+                    per_task_mcp.as_deref(),
+                    launch.model.as_deref(),
+                    launch.effort,
+                )
+            {
+                extra_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
+                // OpenCode v2 attaches to a shared background service by default, which
+                // ignores per-process OPENCODE_CONFIG_CONTENT (model + per-task MCP URL).
+                // Pass `--standalone` when supported so this tab honors its own config.
+                if !args.iter().any(|a| a == "--standalone" || a == "--server")
+                    && opencode_supports_standalone(&launch.program)
+                {
+                    args.push("--standalone".to_string());
+                }
+            }
             if let Some(url) = &per_task_mcp {
                 match launch.mcp_inject {
                     McpInjectMode::ClaudeConfig => {
@@ -1250,15 +1369,7 @@ impl App {
                         args.push(format!("mcp_servers.konsol.url=\"{url}\""));
                     }
                     McpInjectMode::OpenCodeEnv => {
-                        let oc_cfg = json!({
-                            "mcp": {
-                                "konsol": {
-                                    "type": "remote",
-                                    "url": url,
-                                }
-                            }
-                        });
-                        extra_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_cfg.to_string()));
+                        // Already injected above via `build_opencode_config_content` (includes model/effort + mcp).
                     }
                     McpInjectMode::AntigravityConfig => {
                         #[cfg(not(test))]
@@ -1284,6 +1395,9 @@ impl App {
             }
             if let Some(tid) = &task_id {
                 req.env.push(("KONSOL_TASK_ID".to_string(), tid.clone()));
+            }
+            if let Some(tok) = &task_token {
+                req.env.push(("KONSOL_TASK_TOKEN".to_string(), tok.clone()));
             }
             req.env.extend(extra_env);
             let handle = TerminalHandle::spawn(req, self.term_tx.clone()).map_err(|err| {
@@ -2012,6 +2126,58 @@ impl App {
                     Some(task_id),
                 );
             }
+            AppSignal::PromptTimedOut {
+                tab_id,
+                task_id,
+                reason,
+            } => {
+                let mut task_title = task_id.clone();
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task_title = task.title.clone();
+                    if !task.status.is_terminal() {
+                        task.status = TaskStatus::Waiting;
+                        task.note = Some(format!(
+                            "prompt timed out waiting for {reason} — type prompt manually in tab"
+                        ));
+                        task.updated_at = clock_now();
+                    }
+                }
+                self.toast(
+                    format!("{task_title}: prompt timed out ({reason}) — open tab"),
+                    Tone::Danger,
+                );
+                self.log_activity(
+                    "trust",
+                    format!("Prompt delivery timed out for '{task_title}' ({reason})"),
+                    Tone::Danger,
+                    Some(tab_id),
+                    Some(task_id),
+                );
+            }
+            AppSignal::PluginInstallFinished { id, ok, message } => {
+                self.refresh_plugins();
+                if let Some(p) = self.plugins.iter_mut().find(|p| p.id == id) {
+                    p.installing = false;
+                    p.installed = p.check_installed();
+                    let name = p.name.clone();
+                    if ok && p.installed {
+                        p.status_note = Some("ready".to_string());
+                        self.toast(format!("Installed {name}"), Tone::Success);
+                    } else if ok {
+                        p.status_note = Some("installed (check PATH)".to_string());
+                        self.toast(
+                            format!("{name}: install finished (restart shell if PATH changed)"),
+                            Tone::Info,
+                        );
+                    } else {
+                        p.status_note = Some(clamp_text(&message, 40));
+                        self.toast(
+                            format!("{name} install failed: {}", clamp_text(&message, 48)),
+                            Tone::Danger,
+                        );
+                    }
+                }
+            }
             AppSignal::ModelsDiscovered {
                 agent,
                 models,
@@ -2093,16 +2259,24 @@ impl App {
         let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
             return;
         };
+        // Cancelled tasks are terminally locked and must never be resurrected
+        // by a delayed verification result.
+        if self.tasks[idx].status == TaskStatus::Cancelled {
+            self.tasks[idx].verifying = false;
+            return;
+        }
+        let capped_output = cap_verify_output(&output, 8192);
         let result = VerificationResult {
             command: command.clone(),
             passed,
             exit_code,
-            output: output.clone(),
+            output: capped_output.clone(),
             attempts,
             ran_at: clock_now(),
         };
         let (title, max_retries, tab_id) = {
             let task = &mut self.tasks[idx];
+            task.verifying = false;
             task.verification = Some(result);
             task.updated_at = clock_now();
             (
@@ -2115,7 +2289,12 @@ impl App {
             {
                 let task = &mut self.tasks[idx];
                 task.status = TaskStatus::Done;
-                if task.note.is_none() {
+                if task.note.is_none()
+                    || task
+                        .note
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("verifying ("))
+                {
                     task.note = Some(format!("verified ({command})"));
                 }
                 task.updated_at = clock_now();
@@ -2128,7 +2307,7 @@ impl App {
                     at: clock_now(),
                     kind: TranscriptKind::System,
                     title: Some(format!("Verification passed: {command}")),
-                    text: clamp_text(&output, 400),
+                    text: clamp_text(&capped_output, 400),
                     tone: Tone::Success,
                     status: Some("passed".into()),
                     call_id: None,
@@ -2161,7 +2340,7 @@ impl App {
             && let Some(ti) = tab_idx
         {
             let tail: String = {
-                let chars: Vec<char> = output.chars().collect();
+                let chars: Vec<char> = capped_output.chars().collect();
                 let start = chars.len().saturating_sub(2000);
                 chars[start..].iter().collect()
             };
@@ -2218,18 +2397,58 @@ impl App {
         );
     }
 
+    /// Single completion gate used when a task attempts to reach `Done` (via
+    /// `task_complete`, `task_set_status("done")`, PTY exit 0, or ACP exit 0).
+    /// Returns `true` when an async verification gate was started instead of
+    /// marking `Done` immediately.
+    pub fn trigger_verify_gate_if_needed(&mut self, idx: usize) -> bool {
+        let Some(task) = self.tasks.get(idx) else {
+            return false;
+        };
+        if task.status == TaskStatus::Cancelled {
+            return false;
+        }
+        if task.verifying {
+            return true;
+        }
+        let already_verified = task.verification.as_ref().is_some_and(|v| v.passed);
+        if !self.cfg.auto_verify || already_verified {
+            return false;
+        }
+        let Some(cmd) = task.verify_cmd.clone() else {
+            return false;
+        };
+        let attempts = task.verification.as_ref().map(|v| v.attempts + 1).unwrap_or(1);
+        let task_id = task.id.clone();
+        let title = task.title.clone();
+        let tab_id = task.tab_id.clone();
+        let cwd = PathBuf::from(&task.cwd);
+        self.tasks[idx].status = TaskStatus::Working;
+        self.tasks[idx].verifying = true;
+        self.tasks[idx].note = Some(format!("verifying ({cmd})..."));
+        self.tasks[idx].updated_at = clock_now();
+        self.spawn_verification_gate(task_id.clone(), cwd, cmd.clone(), attempts);
+        self.log_activity(
+            "verify",
+            format!("Running verification gate for '{title}': {cmd}"),
+            Tone::Info,
+            tab_id,
+            Some(task_id),
+        );
+        true
+    }
+
     pub fn spawn_verification_gate(&self, task_id: String, cwd: PathBuf, command: String, attempts: u32) {
         let signal_tx = self.signal_tx.clone();
         let shell = self.cfg.shell();
         tokio::spawn(async move {
-            let output = tokio::process::Command::new(&shell)
+            let fut = tokio::process::Command::new(&shell)
                 .args(["-c", &command])
                 .current_dir(&cwd)
                 .stdin(std::process::Stdio::null())
-                .output()
-                .await;
-            match output {
-                Ok(out) => {
+                .output();
+            match tokio::time::timeout(Duration::from_secs(120), fut).await {
+                Ok(Ok(out)) => {
                     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !stderr.trim().is_empty() {
@@ -2243,17 +2462,27 @@ impl App {
                         command,
                         passed: out.status.success(),
                         exit_code: out.status.code(),
-                        output: combined,
+                        output: cap_verify_output(&combined, 8192),
                         attempts,
                     });
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let _ = signal_tx.send(AppSignal::VerificationFinished {
                         task_id,
                         command,
                         passed: false,
                         exit_code: None,
                         output: format!("failed to run verification command: {err}"),
+                        attempts,
+                    });
+                }
+                Err(_) => {
+                    let _ = signal_tx.send(AppSignal::VerificationFinished {
+                        task_id,
+                        command,
+                        passed: false,
+                        exit_code: None,
+                        output: "verification command timed out after 120s".to_string(),
                         attempts,
                     });
                 }
@@ -2479,27 +2708,14 @@ impl App {
                         return;
                     }
                     let has_queued = !self.tasks[idx].queue.is_empty();
-                    let verify_cmd = self.tasks[idx].verify_cmd.clone();
-                    let already_verified = self.tasks[idx]
-                        .verification
-                        .as_ref()
-                        .is_some_and(|v| v.passed);
                     if !has_queued
-                        && self.cfg.auto_verify
                         && stop_reason != "cancelled"
-                        && let Some(cmd) = verify_cmd
-                        && !already_verified
+                        && self.trigger_verify_gate_if_needed(idx)
                     {
-                        let attempts = self.tasks[idx]
-                            .verification
-                            .as_ref()
-                            .map(|v| v.attempts + 1)
-                            .unwrap_or(1);
-                        let task_id = self.tasks[idx].id.clone();
-                        let cwd = PathBuf::from(&self.tasks[idx].cwd);
-                        self.tasks[idx].note = Some(format!("verifying ({cmd})..."));
-                        self.tasks[idx].updated_at = clock_now();
-                        self.spawn_verification_gate(task_id, cwd, cmd, attempts);
+                        self.persist_state(
+                            Some("acp_turn_verifying"),
+                            Some(json!({"task_id": self.tasks[idx].id, "stop_reason": stop_reason})),
+                        );
                         return;
                     }
                     let task = &mut self.tasks[idx];
@@ -2561,6 +2777,18 @@ impl App {
                     .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
                 {
                     if !self.tasks[idx].status.is_terminal() {
+                        if self.tasks[idx].verifying {
+                            self.tasks[idx].exit_code = exit_code;
+                            return;
+                        }
+                        if success && self.trigger_verify_gate_if_needed(idx) {
+                            self.tasks[idx].exit_code = exit_code;
+                            self.persist_state(
+                                Some("acp_exited_verifying"),
+                                Some(json!({"terminal_id": tag})),
+                            );
+                            return;
+                        }
                         let status = if success {
                             TaskStatus::Done
                         } else if exit_code == Some(130) {
@@ -2990,6 +3218,9 @@ impl App {
                     }
                 }
             }
+            TerminalEvent::ClipboardCopy { text, .. } => {
+                self.copy_text_to_clipboard(&text);
+            }
             TerminalEvent::Exited {
                 terminal_id,
                 exit_code,
@@ -3001,39 +3232,49 @@ impl App {
                     .position(|t| t.terminal_id.as_deref() == Some(terminal_id.as_str()))
                 {
                     if !self.tasks[idx].status.is_terminal() {
-                        let status = if success {
-                            TaskStatus::Done
-                        } else if exit_code == Some(130) {
-                            TaskStatus::Cancelled
+                        if self.tasks[idx].verifying
+                            || (success && self.trigger_verify_gate_if_needed(idx))
+                        {
+                            self.tasks[idx].exit_code = exit_code;
                         } else {
-                            TaskStatus::Failed
-                        };
-                        let (title, task_id) = {
-                            let task = &mut self.tasks[idx];
-                            task.status = status;
-                            task.exit_code = exit_code;
-                            task.updated_at = clock_now();
-                            (task.title.clone(), task.id.clone())
-                        };
-                        let (message, tone) = match status {
-                            TaskStatus::Done => (format!("Task finished: {title}"), Tone::Success),
-                            TaskStatus::Cancelled => {
-                                (format!("Task stopped: {title}"), Tone::Muted)
-                            }
-                            _ => (
-                                format!(
-                                    "Task failed (exit {}): {title}",
-                                    exit_code
-                                        .map(|c| c.to_string())
-                                        .unwrap_or_else(|| "?".into())
+                            let status = if success {
+                                TaskStatus::Done
+                            } else if exit_code == Some(130) {
+                                TaskStatus::Cancelled
+                            } else {
+                                TaskStatus::Failed
+                            };
+                            let (title, task_id) = {
+                                let task = &mut self.tasks[idx];
+                                task.status = status;
+                                task.exit_code = exit_code;
+                                task.updated_at = clock_now();
+                                (task.title.clone(), task.id.clone())
+                            };
+                            let (message, tone) = match status {
+                                TaskStatus::Done => {
+                                    (format!("Task finished: {title}"), Tone::Success)
+                                }
+                                TaskStatus::Cancelled => {
+                                    (format!("Task stopped: {title}"), Tone::Muted)
+                                }
+                                _ => (
+                                    format!(
+                                        "Task failed (exit {}): {title}",
+                                        exit_code
+                                            .map(|c| c.to_string())
+                                            .unwrap_or_else(|| "?".into())
+                                    ),
+                                    Tone::Danger,
                                 ),
-                                Tone::Danger,
-                            ),
-                        };
-                        self.log_activity("task", message, tone, None, Some(task_id));
+                            };
+                            self.log_activity("task", message, tone, None, Some(task_id));
+                        }
                     }
-                    self.notify_parent_if_needed(idx);
-                    self.schedule_dependents();
+                    if !self.tasks[idx].verifying {
+                        self.notify_parent_if_needed(idx);
+                        self.schedule_dependents();
+                    }
                     self.persist_state(
                         Some("task_exited"),
                         Some(json!({"task_id": self.tasks[idx].id, "exit_code": exit_code})),
@@ -3076,7 +3317,7 @@ impl App {
         let idle_after = self.cfg.idle_after_ms;
         let mut updates: Vec<(usize, TaskStatus, Option<Option<i32>>)> = Vec::new();
         for (i, task) in self.tasks.iter().enumerate() {
-            if !matches!(task.status, TaskStatus::Working | TaskStatus::Starting) {
+            if !matches!(task.status, TaskStatus::Working | TaskStatus::Starting) || task.verifying {
                 continue;
             }
             let Some(tab) = task
@@ -3106,12 +3347,20 @@ impl App {
             }
         }
         for (i, status, exit_code) in updates {
-            let Some(task) = self.tasks.get_mut(i) else {
+            let Some(task) = self.tasks.get(i) else {
                 continue;
             };
-            if task.status.is_terminal() || task.status == status {
+            if task.status.is_terminal() || task.status == status || task.verifying {
                 continue;
             }
+            if status == TaskStatus::Done && self.trigger_verify_gate_if_needed(i) {
+                if let Some(code) = exit_code {
+                    self.tasks[i].exit_code = code;
+                }
+                changed = true;
+                continue;
+            }
+            let task = &mut self.tasks[i];
             task.status = status;
             task.updated_at = clock_now();
             if let Some(code) = exit_code {
@@ -3228,7 +3477,142 @@ impl App {
         if any_terminal && self.schedule_dependents() {
             changed = true;
         }
+        if self.state_dirty {
+            self.persist_state_now(None, None);
+        }
         changed
+    }
+
+    pub fn open_plugins(&mut self) {
+        self.refresh_plugins();
+        self.overlay = Some(Overlay::Plugins { selected: 0 });
+    }
+
+    pub fn refresh_plugins(&mut self) {
+        for p in &mut self.plugins {
+            if !p.installing {
+                p.installed = p.check_installed();
+            }
+        }
+    }
+
+    pub fn install_plugin(&mut self, index: usize) {
+        let Some((installing, empty_cmd, name)) = self
+            .plugins
+            .get(index)
+            .map(|e| (e.installing, e.install_cmd.trim().is_empty(), e.name.clone()))
+        else {
+            return;
+        };
+        if installing {
+            self.toast(format!("{name} is already installing…"), Tone::Info);
+            return;
+        }
+        if empty_cmd {
+            self.toast(
+                format!("{name} requires manual installation via its provider installer"),
+                Tone::Warning,
+            );
+            return;
+        }
+        let entry = &mut self.plugins[index];
+        entry.installing = true;
+        entry.status_note = Some("running installer…".to_string());
+        let id = entry.id.clone();
+        let cmd = entry.install_cmd.clone();
+        let shell = self.cfg.shell();
+        let tx = self.signal_tx.clone();
+        spawn_plugin_install(id, cmd, shell, tx);
+        self.toast(format!("Installing {name}…"), Tone::Info);
+    }
+
+    /// Copy `text` to the OS clipboard (and host terminal via OSC 52) and show a toast.
+    pub fn copy_text_to_clipboard(&mut self, text: &str) {
+        let trimmed = text.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            return;
+        }
+        #[cfg(not(test))]
+        let native_ok = {
+            let ok = crate::clipboard::copy_to_system_clipboard(trimmed);
+            crate::clipboard::write_osc52_to_host_terminal(trimmed);
+            ok
+        };
+        #[cfg(test)]
+        let native_ok = true;
+        let chars = trimmed.chars().count();
+        if native_ok {
+            self.toast(format!("Copied {chars} chars to clipboard"), Tone::Success);
+        } else {
+            self.toast(format!("Copied {chars} chars (OSC 52)"), Tone::Info);
+        }
+    }
+
+    /// Extract selected text from the last rendered center pane buffer.
+    pub fn extract_selection_text(&self, sel: TextSelection) -> String {
+        let Some(inner) = self.hits.center_inner else {
+            return String::new();
+        };
+        if !sel.is_non_empty() || self.hits.center_lines.is_empty() {
+            return String::new();
+        }
+        let ((sc, sr), (ec, er)) = sel.normalized();
+        let r0 = sr.max(inner.y);
+        let r1 = er.min(inner.bottom().saturating_sub(1));
+        let mut out_lines: Vec<String> = Vec::new();
+        for y in r0..=r1 {
+            let rel_y = (y - inner.y) as usize;
+            let Some(line) = self.hits.center_lines.get(rel_y) else {
+                continue;
+            };
+            let chars: Vec<char> = line.chars().collect();
+            let c0 = if y == sr {
+                sc.saturating_sub(inner.x) as usize
+            } else {
+                0
+            };
+            let c1 = if y == er {
+                (ec.saturating_sub(inner.x) as usize).min(chars.len().saturating_sub(1))
+            } else {
+                chars.len().saturating_sub(1)
+            };
+            if c0 <= c1 && c0 < chars.len() {
+                let seg: String = chars[c0..=c1].iter().collect();
+                out_lines.push(seg.trim_end().to_string());
+            } else {
+                out_lines.push(String::new());
+            }
+        }
+        while out_lines.last().is_some_and(|l| l.is_empty()) {
+            out_lines.pop();
+        }
+        out_lines.join("\n")
+    }
+
+    /// Copy the active drag selection if any, or the entire visible center pane.
+    pub fn copy_selection_or_visible(&mut self) {
+        if let Some(sel) = self.selection.take().filter(|s| s.is_non_empty()) {
+            let text = self.extract_selection_text(sel);
+            if !text.is_empty() {
+                self.copy_text_to_clipboard(&text);
+                return;
+            }
+        }
+        let mut lines: Vec<String> = self
+            .hits
+            .center_lines
+            .iter()
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        let joined = lines.join("\n");
+        if joined.trim().is_empty() {
+            self.toast("Nothing to copy in center pane", Tone::Muted);
+        } else {
+            self.copy_text_to_clipboard(&joined);
+        }
     }
 
     pub async fn drain_pending(&mut self) {
@@ -3309,6 +3693,14 @@ impl App {
             if !matches!(self.overlay, Some(Overlay::ConfirmQuit { .. })) {
                 self.request_quit();
             }
+            return;
+        }
+        // Ctrl+Shift+C copies the active drag selection (or visible center pane) to clipboard.
+        if is_ctrl
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.copy_selection_or_visible();
             return;
         }
         if self.overlay.is_some() {
@@ -3561,18 +3953,28 @@ impl App {
         let mut keep_open = true;
 
         match &mut overlay {
-            Overlay::Help | Overlay::McpInfo => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc
-                        | KeyCode::Enter
-                        | KeyCode::Char('q')
-                        | KeyCode::Char('?')
-                        | KeyCode::Char('m')
-                ) {
+            Overlay::Help | Overlay::McpInfo => match key.code {
+                KeyCode::Esc
+                | KeyCode::Enter
+                | KeyCode::Char('q')
+                | KeyCode::Char('?')
+                | KeyCode::Char('m') => {
                     keep_open = false;
                 }
-            }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(8);
+                }
+                _ => {}
+            },
             Overlay::AgentPicker { selected, len } => match key.code {
                 KeyCode::Esc => keep_open = false,
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -4059,14 +4461,73 @@ impl App {
                     _ => {}
                 }
             }
+            Overlay::ConfirmRemoveAgent {
+                orch_id,
+                agent_id,
+                selected,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    action = Some(OverlayAction::ConfirmRemoveAgent {
+                        orch_id: orch_id.clone(),
+                        agent_id: agent_id.clone(),
+                    });
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *selected = if *selected == 0 { 1 } else { 0 };
+                }
+                KeyCode::Enter => {
+                    if *selected == 0 {
+                        action = Some(OverlayAction::ConfirmRemoveAgent {
+                            orch_id: orch_id.clone(),
+                            agent_id: agent_id.clone(),
+                        });
+                    } else {
+                        keep_open = false;
+                    }
+                }
+                _ => {}
+            },
+            Overlay::Plugins { selected } => {
+                let len = self.plugins.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => keep_open = false,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < len {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        action = Some(OverlayAction::RefreshPlugins);
+                    }
+                    KeyCode::Enter => {
+                        action = Some(OverlayAction::InstallPlugin(*selected));
+                    }
+                    _ => {}
+                }
+            }
         }
 
         if !keep_open {
             self.overlay = None;
+            self.overlay_scroll = 0;
             return;
         }
         // Put the overlay back unless the action consumes it.
-        let keep_for_refresh = matches!(action, Some(OverlayAction::RefreshModels { .. }));
+        let keep_for_refresh = matches!(
+            action,
+            Some(OverlayAction::RefreshModels { .. })
+                | Some(OverlayAction::InstallPlugin(_))
+                | Some(OverlayAction::RefreshPlugins)
+        );
         let consumed = action.is_some() && !keep_for_refresh;
         if !consumed {
             self.overlay = Some(overlay);
@@ -4153,6 +4614,17 @@ impl App {
                     DeleteTarget::LegacyTask(task_id) => self.delete_legacy_task(&task_id),
                 }
             }
+            Some(OverlayAction::ConfirmRemoveAgent { orch_id, agent_id }) => {
+                self.overlay = None;
+                self.remove_orch_agent_now(&orch_id, &agent_id);
+            }
+            Some(OverlayAction::InstallPlugin(idx)) => {
+                self.install_plugin(idx);
+            }
+            Some(OverlayAction::RefreshPlugins) => {
+                self.refresh_plugins();
+                self.toast("Refreshed ACP adapter availability", Tone::Info);
+            }
             Some(OverlayAction::ConfirmQuit) => {
                 self.overlay = None;
                 self.should_quit = true;
@@ -4192,7 +4664,11 @@ impl App {
                     }
                 }
                 'n' => self.select_relative(1),
+                'p' if key.modifiers.contains(KeyModifiers::SHIFT) || c == 'P' => {
+                    self.open_plugins();
+                }
                 'p' => self.select_relative(-1),
+                'y' => self.copy_selection_or_visible(),
                 'z' => self.zoom = !self.zoom,
                 '?' => self.overlay = Some(Overlay::Help),
                 'm' => self.overlay = Some(Overlay::McpInfo),
@@ -4381,8 +4857,11 @@ impl App {
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         let pos = Position::new(mouse.column, mouse.row);
         if self.overlay.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.handle_overlay_click(pos);
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.handle_overlay_click(pos),
+                MouseEventKind::ScrollUp => self.handle_overlay_scroll(true),
+                MouseEventKind::ScrollDown => self.handle_overlay_scroll(false),
+                _ => {}
             }
             return;
         }
@@ -4450,12 +4929,18 @@ impl App {
                     self.open_agent_picker();
                     return;
                 }
+                if self.hits.plugins.is_some_and(|rect| rect.contains(pos)) {
+                    self.open_plugins();
+                    return;
+                }
                 for side in [Side::Left, Side::Right] {
                     if let Some(id) = self
                         .hits
                         .action_at(side, mouse.column, mouse.row)
                         .map(str::to_string)
                     {
+                        self.selection = None;
+                        self.selecting_mouse = false;
                         self.panel_selected[side.index()] = Some(id.clone());
                         self.focus = match side {
                             Side::Left => Focus::Left,
@@ -4469,6 +4954,8 @@ impl App {
                         Side::Right => self.hits.right_rect,
                     };
                     if rect_opt.is_some_and(|rect| rect.contains(pos)) {
+                        self.selection = None;
+                        self.selecting_mouse = false;
                         self.focus = match side {
                             Side::Left => Focus::Left,
                             Side::Right => Focus::Right,
@@ -4478,17 +4965,76 @@ impl App {
                 }
                 if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
                     self.focus = Focus::Center;
-                    if let Some((_, token)) = self
+                    let force_select = mouse.modifiers.contains(KeyModifiers::SHIFT)
+                        || mouse.modifiers.contains(KeyModifiers::ALT);
+                    let in_inner = self
                         .hits
-                        .center_hits
-                        .iter()
-                        .find(|(rect, _)| rect.contains(pos))
+                        .center_inner
+                        .is_some_and(|r| r.contains(pos));
+                    if !force_select
+                        && let Some((_, token)) = self
+                            .hits
+                            .center_hits
+                            .iter()
+                            .find(|(rect, _)| rect.contains(pos))
                     {
                         let token = token.clone();
+                        self.selection = if in_inner {
+                            Some(TextSelection {
+                                start: (mouse.column, mouse.row),
+                                end: (mouse.column, mouse.row),
+                            })
+                        } else {
+                            None
+                        };
+                        self.selecting_mouse = in_inner;
                         self.handle_orchestration_click(&token);
+                    } else if !force_select && self.forward_mouse_to_pty(mouse) {
+                        self.selection = None;
+                        self.selecting_mouse = false;
+                    } else if in_inner {
+                        // Start native drag-to-select across shell, ACP transcript, or Orchestration.
+                        self.selection = Some(TextSelection {
+                            start: (mouse.column, mouse.row),
+                            end: (mouse.column, mouse.row),
+                        });
+                        self.selecting_mouse = true;
                     } else {
-                        let _ = self.forward_mouse_to_pty(mouse);
+                        self.selection = None;
+                        self.selecting_mouse = false;
                     }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.selecting_mouse
+                    && let Some(inner) = self.hits.center_inner
+                {
+                    let cx = mouse
+                        .column
+                        .clamp(inner.x, inner.right().saturating_sub(1));
+                    let cy = mouse
+                        .row
+                        .clamp(inner.y, inner.bottom().saturating_sub(1));
+                    if let Some(sel) = self.selection.as_mut() {
+                        sel.end = (cx, cy);
+                    }
+                } else {
+                    let _ = self.forward_mouse_to_pty(mouse);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.selecting_mouse {
+                    self.selecting_mouse = false;
+                    if let Some(sel) = self.selection.filter(|s| s.is_non_empty()) {
+                        let text = self.extract_selection_text(sel);
+                        if !text.is_empty() {
+                            self.copy_text_to_clipboard(&text);
+                        }
+                    } else {
+                        self.selection = None;
+                    }
+                } else {
+                    let _ = self.forward_mouse_to_pty(mouse);
                 }
             }
             MouseEventKind::ScrollUp => self.mouse_scroll(mouse, true),
@@ -4498,6 +5044,93 @@ impl App {
             | MouseEventKind::Drag(_)
             | MouseEventKind::Moved => {
                 let _ = self.forward_mouse_to_pty(mouse);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_overlay_scroll(&mut self, up: bool) {
+        let plugins_len = self.plugins.len();
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        match overlay {
+            Overlay::OrchModelPicker {
+                selected,
+                models,
+                filter,
+                custom_mode,
+                ..
+            } if !*custom_mode => {
+                let total = filter_model_list(models, filter).len() + 1; // + Custom model...
+                let max_idx = total.saturating_sub(1);
+                let step = if total > 15 { 3 } else { 1 };
+                if up {
+                    *selected = selected.saturating_sub(step);
+                } else {
+                    *selected = (*selected + step).min(max_idx);
+                }
+            }
+            Overlay::AgentPicker { selected, len } => {
+                let max_idx = len.saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::OrchAddAgent {
+                selected, agents, ..
+            } => {
+                let max_idx = agents.len().saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::OrchRolePicker {
+                selected,
+                custom_mode,
+                ..
+            } if !*custom_mode => {
+                let max_idx = 6usize; // 6 presets + Custom
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::OrchEffortPicker { selected, .. } => {
+                let max_idx = EffortLevel::ALL.len().saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::Plugins { selected } => {
+                let max_idx = plugins_len.saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::NewThread(state) if state.step == NewThreadStep::Agent => {
+                let max_idx = state.agents.len().saturating_sub(1);
+                if up {
+                    state.agent_idx = state.agent_idx.saturating_sub(1);
+                } else {
+                    state.agent_idx = (state.agent_idx + 1).min(max_idx);
+                }
+            }
+            Overlay::Help | Overlay::McpInfo => {
+                if up {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(3);
+                } else {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(3);
+                }
             }
             _ => {}
         }
@@ -4543,6 +5176,23 @@ impl App {
             }
         } else if token == "@del-orch:cancel" {
             self.overlay = None;
+        } else if token == "@rm-agent:confirm" {
+            if let Some(Overlay::ConfirmRemoveAgent {
+                orch_id, agent_id, ..
+            }) = self.overlay.take()
+            {
+                self.remove_orch_agent_now(&orch_id, &agent_id);
+            }
+        } else if token == "@rm-agent:cancel" {
+            self.overlay = None;
+        } else if let Some(index) = token
+            .strip_prefix("@plugin:install:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if let Some(Overlay::Plugins { selected }) = self.overlay.as_mut() {
+                *selected = index;
+            }
+            self.install_plugin(index);
         } else if let Some(index) = token
             .strip_prefix("@picker:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -4907,6 +5557,20 @@ impl App {
                     "confirm_input": confirm_input,
                 }),
             },
+            Some(Overlay::ConfirmRemoveAgent {
+                orch_id,
+                agent_id,
+                selected,
+            }) => json!({
+                "kind": "confirm_remove_agent",
+                "orch_id": orch_id,
+                "agent_id": agent_id,
+                "selected": if *selected == 0 { "remove" } else { "cancel" },
+            }),
+            Some(Overlay::Plugins { selected }) => json!({
+                "kind": "plugins",
+                "selected": selected,
+            }),
         }
     }
 
@@ -5271,8 +5935,53 @@ impl App {
                 .and_then(|o| o.agents.iter().find(|a| a.id == *agent_id))
                 .map(|a| a.agent.clone())
                 .unwrap_or_else(|| "agent".to_string()),
+            Some(Overlay::ConfirmRemoveAgent {
+                orch_id, agent_id, ..
+            }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .and_then(|o| o.agents.iter().find(|a| a.id == *agent_id))
+                .map(|a| a.agent.clone())
+                .unwrap_or_else(|| "agent".to_string()),
             _ => String::new(),
         };
+        let remove_agent_orch_owned: String = match &self.overlay {
+            Some(Overlay::ConfirmRemoveAgent { orch_id, .. }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .map(|o| o.name.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let remove_agent_role_owned: String = match &self.overlay {
+            Some(Overlay::ConfirmRemoveAgent {
+                orch_id, agent_id, ..
+            }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .and_then(|o| o.agents.iter().find(|a| a.id == *agent_id))
+                .map(|a| a.assignment.title().to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let plugin_items: Vec<PluginItem<'_>> = self
+            .plugins
+            .iter()
+            .map(|p| PluginItem {
+                id: p.id.as_str(),
+                name: p.name.as_str(),
+                binary: p.binary.as_str(),
+                install_cmd: p.install_cmd.as_str(),
+                installed: p.installed,
+                installing: p.installing,
+                status_note: p.status_note.as_deref(),
+            })
+            .collect();
+        let plugins_installed = self.plugins.iter().filter(|p| p.installed).count();
+        let plugins_total = self.plugins.len();
         let delete_orch_cwd_owned: String = match &self.overlay {
             Some(Overlay::ConfirmDeleteOrchestration {
                 target: DeleteTarget::Orchestration(orch_id),
@@ -5430,6 +6139,18 @@ impl App {
                     error: error.as_deref(),
                 })
             }
+            Some(Overlay::ConfirmRemoveAgent { selected, .. }) => {
+                Some(OverlayModel::ConfirmRemoveAgent {
+                    orch_name: remove_agent_orch_owned.as_str(),
+                    agent_label: overlay_label_owned.as_str(),
+                    role_title: remove_agent_role_owned.as_str(),
+                    selected: *selected,
+                })
+            }
+            Some(Overlay::Plugins { selected }) => Some(OverlayModel::Plugins {
+                selected: *selected,
+                items: plugin_items,
+            }),
             Some(Overlay::NewThread(state)) => {
                 let step = match state.step {
                     NewThreadStep::Name => DialogStep::Name,
@@ -5491,6 +6212,12 @@ impl App {
                 Some(Overlay::OrchEditGoal { .. }) => "Type goal · Enter save · Esc cancel",
                 Some(Overlay::ConfirmDeleteOrchestration { .. }) => {
                     "Type 'delete' then press Enter to confirm · Esc cancel (folder is NOT deleted)"
+                }
+                Some(Overlay::ConfirmRemoveAgent { .. }) => {
+                    "←→ / Tab choose Remove or Cancel · Enter confirm · y/n · Esc cancel"
+                }
+                Some(Overlay::Plugins { .. }) => {
+                    "↑↓ choose adapter · Enter / click Install · r refresh · Esc close"
                 }
                 Some(Overlay::NewThread(state)) => match state.step {
                     NewThreadStep::Name => "Type a name · Enter next · Esc cancel",
@@ -5569,8 +6296,12 @@ impl App {
             right_status: &right_status,
             toast,
             overlay: overlay_model,
+            overlay_scroll: self.overlay_scroll,
             left_width: self.left_width,
             right_width: self.right_width,
+            selection: self.selection,
+            plugins_installed,
+            plugins_total,
         };
         konsol_ui::draw(frame, &model)
     }
@@ -5617,6 +6348,9 @@ impl App {
     where
         B::Error: Send + Sync + 'static,
     {
+        if self.overlay.is_none() {
+            self.overlay_scroll = 0;
+        }
         let mut captured: Option<UiHits> = None;
         terminal.draw(|frame| {
             captured = Some(self.render_frame(frame));
@@ -5664,6 +6398,16 @@ fn pick_reject_option(options: &[PermissionOption]) -> AcpPermissionOutcome {
         };
     }
     AcpPermissionOutcome::Cancelled
+}
+
+pub(crate) fn cap_verify_output(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        return raw.to_string();
+    }
+    let keep = max_chars.saturating_sub(32);
+    let tail: String = raw.chars().skip(total - keep).collect();
+    format!("… [truncated {total} chars]\n{tail}")
 }
 
 fn filter_model_list<'a>(models: &'a [String], filter: &str) -> Vec<&'a str> {
@@ -5720,15 +6464,10 @@ pub(crate) fn append_model_effort_args(
             }
         }
         "opencode" => {
-            if let Some(m) = clean_model {
-                let value = if effort != EffortLevel::Default && !m.contains('#') {
-                    format!("{m}#{}", effort.as_str())
-                } else {
-                    m.to_string()
-                };
-                args.push("-m".to_string());
-                args.push(value);
-            }
+            // Interactive `opencode` (v2+) rejects `-m` / `--model` on the top-level CLI
+            // (`-m` is only accepted by `opencode run`). Model and effort variant are
+            // injected via `OPENCODE_CONFIG_CONTENT` JSON (`build_opencode_config_content`)
+            // so both v1 and v2 interactive sessions + ACP pick them up cleanly.
         }
         "antigravity" | "agy" => {
             if let Some(m) = clean_model {
@@ -5741,5 +6480,78 @@ pub(crate) fn append_model_effort_args(
             }
         }
         _ => {}
+    }
+}
+
+/// Build an `OPENCODE_CONFIG_CONTENT` JSON payload combining per-task Konsol MCP
+/// registration and the selected model / effort variant (`provider/model#effort`).
+/// Returns `None` if neither an MCP URL nor a non-default model is provided.
+pub(crate) fn build_opencode_config_content(
+    mcp_url: Option<&str>,
+    model: Option<&str>,
+    effort: EffortLevel,
+) -> Option<String> {
+    let mut root = serde_json::Map::new();
+    if let Some(url) = mcp_url.map(str::trim).filter(|u| !u.is_empty()) {
+        root.insert(
+            "mcp".to_string(),
+            json!({
+                "konsol": {
+                    "type": "remote",
+                    "url": url,
+                }
+            }),
+        );
+    }
+    if let Some(m) = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default")
+    {
+        let value = if effort != EffortLevel::Default && !m.contains('#') {
+            format!("{m}#{}", effort.as_str())
+        } else {
+            m.to_string()
+        };
+        root.insert("model".to_string(), serde_json::Value::String(value));
+    }
+    if root.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(root).to_string())
+    }
+}
+
+/// Detect (and cache) whether the installed `opencode` binary supports `--standalone`
+/// (OpenCode v2+), which ensures per-tab `OPENCODE_CONFIG_CONTENT` is honored instead
+/// of attaching to a shared background server.
+fn opencode_supports_standalone(program: &str) -> bool {
+    #[cfg(test)]
+    {
+        let _ = program;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(map) = cache.lock()
+            && let Some(&supported) = map.get(program)
+        {
+            return supported;
+        }
+        let supported = std::process::Command::new(program)
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                String::from_utf8_lossy(&out.stdout).contains("--standalone")
+                    || String::from_utf8_lossy(&out.stderr).contains("--standalone")
+            });
+        if let Ok(mut map) = cache.lock() {
+            map.insert(program.to_string(), supported);
+        }
+        supported
     }
 }

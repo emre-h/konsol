@@ -26,6 +26,8 @@ pub enum TerminalEvent {
     Output { terminal_id: String },
     /// The child process updated the terminal window title via OSC 0 or OSC 2.
     TitleChanged { terminal_id: String, title: String },
+    /// The child process requested copying text to the clipboard via OSC 52.
+    ClipboardCopy { terminal_id: String, text: String },
     /// The child process exited.
     Exited {
         terminal_id: String,
@@ -75,6 +77,52 @@ fn sanitize_title(raw: &[u8]) -> Option<String> {
     }
 }
 
+fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let (chunks, rem) = clean.as_chunks::<4>();
+    for c in chunks {
+        let a = val(c[0])?;
+        let b = val(c[1])?;
+        out.push((a << 2) | (b >> 4));
+        if c[2] != b'=' {
+            let v2 = val(c[2])?;
+            out.push((b << 4) | (v2 >> 2));
+            if c[3] != b'=' {
+                let v3 = val(c[3])?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    if rem.len() >= 2 {
+        let a = val(rem[0])?;
+        let b = val(rem[1])?;
+        out.push((a << 2) | (b >> 4));
+        if rem.len() == 3 && rem[2] != b'=' {
+            let v2 = val(rem[2])?;
+            out.push((b << 4) | (v2 >> 2));
+        }
+    }
+    Some(out)
+}
+
 impl Callbacks for TerminalCallbacks {
     fn set_window_title(&mut self, _screen: &mut Screen, title: &[u8]) {
         if let Some(clean) = sanitize_title(title)
@@ -84,6 +132,18 @@ impl Callbacks for TerminalCallbacks {
             let _ = self.events.send(TerminalEvent::TitleChanged {
                 terminal_id: self.terminal_id.clone(),
                 title: clean,
+            });
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, _screen: &mut Screen, _ty: &[u8], data: &[u8]) {
+        if let Some(bytes) = base64_decode(data)
+            && let Ok(text) = String::from_utf8(bytes)
+            && !text.is_empty()
+        {
+            let _ = self.events.send(TerminalEvent::ClipboardCopy {
+                terminal_id: self.terminal_id.clone(),
+                text,
             });
         }
     }
@@ -926,6 +986,28 @@ mod tests {
             }
         }
         assert!(saw_title_event, "expected TerminalEvent::TitleChanged");
+        handle.kill();
+    }
+
+    #[test]
+    fn osc52_clipboard_copy_emits_decoded_event() {
+        let (tx, mut rx) = unbounded_channel();
+        // "hello konsol" -> base64 "aGVsbG8ga29uc29s"
+        let req = SpawnRequest::new("term-test-5", "/bin/sh", std::env::temp_dir()).args([
+            "-c",
+            "printf '\\033]52;c;aGVsbG8ga29uc29s\\007DONE\\n'",
+        ]);
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        assert!(wait_until(Duration::from_secs(5), || {
+            handle.screen_text(false, 20).contains("DONE")
+        }));
+        let mut copied: Option<String> = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let TerminalEvent::ClipboardCopy { text, .. } = ev {
+                copied = Some(text);
+            }
+        }
+        assert_eq!(copied.as_deref(), Some("hello konsol"));
         handle.kill();
     }
 }

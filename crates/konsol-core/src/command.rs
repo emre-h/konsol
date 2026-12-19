@@ -223,9 +223,19 @@ pub enum AppCommand {
     },
 }
 
-/// Envelope carrying a command and the channel for its reply.
+/// Optional caller identity attached to a command originating from an MCP
+/// request (`/mcp?task=<id>&token=<tok>` or `X-Konsol-*` headers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub task_id: Option<String>,
+    pub tab_id: Option<String>,
+    pub token: Option<String>,
+}
+
+/// Envelope carrying a command, caller identity and the channel for its reply.
 #[derive(Debug)]
 pub struct CommandEnvelope {
+    pub caller: CallerIdentity,
     pub command: AppCommand,
     pub reply: oneshot::Sender<CommandResult>,
 }
@@ -247,11 +257,20 @@ impl CommandBus {
         (Self::new(tx), rx)
     }
 
-    /// Send a command and await its result.
+    /// Send a command with no scoped caller identity and await its result.
     pub async fn call(&self, command: AppCommand) -> CommandResult {
+        self.call_as(CallerIdentity::default(), command).await
+    }
+
+    /// Send a command attributed to a specific MCP caller identity and await its result.
+    pub async fn call_as(&self, caller: CallerIdentity, command: AppCommand) -> CommandResult {
         let (reply, reply_rx) = oneshot::channel();
         self.tx
-            .send(CommandEnvelope { command, reply })
+            .send(CommandEnvelope {
+                caller,
+                command,
+                reply,
+            })
             .await
             .map_err(|_| CommandError::new("konsol is not running"))?;
         reply_rx

@@ -1433,6 +1433,7 @@ mod tests {
             acp_session_id: None,
             completion: None,
             verification: None,
+            verifying: false,
             pending_spec: None,
             model: None,
             effort: konsol_core::EffortLevel::Default,

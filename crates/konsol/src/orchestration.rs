@@ -6,8 +6,9 @@ use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
-    AgentAssignment, AppCommand, EffortLevel, Focus, Orchestration, OrchestrationAgent,
-    RuntimeKind, TaskSpec, TaskStatus, Tone, display_path,
+    AgentAssignment, AgentMessage, AppCommand, EffortLevel, Focus, Orchestration,
+    OrchestrationAgent, OrchestrationBinding, RuntimeKind, TaskSpec, TaskStatus, Tone,
+    display_path,
 };
 use konsol_ui::model::{
     CommsAgentSummary, CommsFilter, CommsMessageView, NavOrch, NavOrchAgent,
@@ -53,11 +54,45 @@ impl App {
             None,
             None,
         );
-        self.persist_state(
+        self.persist_state_now(
             Some("orchestration_created"),
             Some(json!({"id": id, "name": name, "cwd": cwd_str})),
         );
         id
+    }
+
+    /// Reconcile orchestration member `task_id` / `tab_id` links against live
+    /// `self.tasks` and `self.tabs` (clears stale links after restart/close).
+    pub fn reconcile_orchestrations(&mut self) {
+        let open_tabs: std::collections::HashSet<String> =
+            self.tabs.iter().map(|t| t.id.clone()).collect();
+        let task_tabs: std::collections::HashMap<String, Option<String>> = self
+            .tasks
+            .iter()
+            .map(|t| (t.id.clone(), t.tab_id.clone()))
+            .collect();
+        for orch in &mut self.orchestrations {
+            for member in &mut orch.agents {
+                if let Some(tab_id) = &member.tab_id
+                    && !open_tabs.contains(tab_id)
+                {
+                    member.tab_id = None;
+                }
+                if let Some(task_id) = &member.task_id {
+                    if let Some(live_tab) = task_tabs.get(task_id) {
+                        if member.tab_id.is_none()
+                            && let Some(tid) = live_tab
+                            && open_tabs.contains(tid)
+                        {
+                            member.tab_id = Some(tid.clone());
+                        }
+                    } else {
+                        member.task_id = None;
+                        member.tab_id = None;
+                    }
+                }
+            }
+        }
     }
 
     pub fn open_rename_orchestration(&mut self, orch_id: &str) {
@@ -98,7 +133,7 @@ impl App {
             None,
         );
         self.toast(format!("Renamed orchestration to '{trimmed}'"), Tone::Info);
-        self.persist_state(
+        self.persist_state_now(
             Some("orchestration_renamed"),
             Some(json!({"id": orch_id, "name": trimmed})),
         );
@@ -148,7 +183,7 @@ impl App {
             format!("Removed '{}' from Konsol (project folder untouched)", removed.title),
             Tone::Info,
         );
-        self.persist_state(
+        self.persist_state_now(
             Some("legacy_task_deleted"),
             Some(json!({"task_id": task_id, "title": removed.title})),
         );
@@ -206,7 +241,11 @@ impl App {
             ),
             Tone::Info,
         );
-        self.persist_state(
+        // Clean up any queued messages for removed members.
+        for member in &removed.agents {
+            self.pending_member_messages.remove(&member.id);
+        }
+        self.persist_state_now(
             Some("orchestration_deleted"),
             Some(json!({"id": orch_id, "name": removed.name})),
         );
@@ -269,7 +308,7 @@ impl App {
             None,
             None,
         );
-        self.persist_state(
+        self.persist_state_now(
             Some("orchestration_agent_added"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id, "agent": agent_name})),
         );
@@ -329,28 +368,32 @@ impl App {
         let maybe_task_id = member.task_id.clone();
 
         if let Some(tid) = maybe_task_id {
+            let mut is_active_task = false;
             if let Some(task) = self.tasks.iter_mut().find(|t| t.id == tid) {
                 task.role = Some(assignment.to_task_role());
                 task.note = Some(format!("Role: {role_title}"));
                 task.updated_at = clock_now();
+                is_active_task = !task.status.is_terminal();
             }
-            // Also notify running agent of updated role instructions via task_send.
-            let update_msg = format!(
-                "[konsol] Your assigned Task & Role was updated to: {role_title}.\n{}",
-                assignment.instructions()
-            );
-            self.pending_commands.push(AppCommand::TaskSend {
-                task: tid,
-                text: update_msg,
-                submit: true,
-                mode: konsol_core::SendMode::Auto,
-            });
+            // Only notify still-active agents of updated role instructions.
+            if is_active_task {
+                let update_msg = format!(
+                    "[konsol] Your assigned Task & Role was updated to: {role_title}.\n{}",
+                    assignment.instructions()
+                );
+                self.pending_commands.push(AppCommand::TaskSend {
+                    task: tid,
+                    text: update_msg,
+                    submit: true,
+                    mode: konsol_core::SendMode::Auto,
+                });
+            }
         }
         self.toast(
             format!("{agent_name} → Task & Role: {role_title}"),
             Tone::Info,
         );
-        self.persist_state(
+        self.persist_state_now(
             Some("orchestration_role_updated"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id, "role": role_title})),
         );
@@ -480,7 +523,7 @@ impl App {
         let agent_name = member.agent.clone();
         member.model = cleaned;
         self.toast(format!("{agent_name} → Model: {label}"), Tone::Info);
-        self.persist_state(
+        self.persist_state_now(
             Some("orchestration_model_updated"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id, "model": label})),
         );
@@ -517,7 +560,7 @@ impl App {
             format!("{agent_name} → Effort: {}", effort.label()),
             Tone::Info,
         );
-        self.persist_state(
+        self.persist_state_now(
             Some("orchestration_effort_updated"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id, "effort": effort.as_str()})),
         );
@@ -534,23 +577,30 @@ impl App {
         else {
             return;
         };
-        if self.orchestrations[oidx].agents[aidx].tab_id.is_some() {
+        let tab_alive = self.orchestrations[oidx].agents[aidx]
+            .tab_id
+            .as_deref()
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .is_some_and(|t| t.terminal.is_alive());
+        if tab_alive {
             self.toast(
-                "Runtime (PTY/ACP) can only be changed before starting the agent",
+                "Runtime (PTY/ACP) can only be changed while the agent is stopped",
                 Tone::Warning,
             );
             return;
         }
         let agent_name = self.orchestrations[oidx].agents[aidx].agent.clone();
-        let has_acp = self
+        let acp_cmd = self
             .cfg
             .agents
             .get(&agent_name)
             .and_then(|p| p.acp_command.as_deref())
-            .is_some_and(|c| !c.trim().is_empty());
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
         let next = match self.orchestrations[oidx].agents[aidx].runtime {
             RuntimeKind::Pty => {
-                if has_acp {
+                if acp_cmd.is_some() {
                     RuntimeKind::Acp
                 } else {
                     self.toast(
@@ -564,11 +614,21 @@ impl App {
             RuntimeKind::Auto => RuntimeKind::Pty,
         };
         self.orchestrations[oidx].agents[aidx].runtime = next;
-        self.toast(
-            format!("{agent_name} → Runtime: {}", next.as_str()),
-            Tone::Info,
-        );
-        self.persist_state(None, None);
+        if next == RuntimeKind::Acp
+            && let Some(cmd) = acp_cmd
+            && !crate::plugins::binary_on_path(&cmd)
+        {
+            self.toast(
+                format!("{agent_name} → ACP (install '{cmd}' via Plugins · Ctrl+B P)"),
+                Tone::Warning,
+            );
+        } else {
+            self.toast(
+                format!("{agent_name} → Runtime: {}", next.as_str()),
+                Tone::Info,
+            );
+        }
+        self.persist_state_now(None, None);
     }
 
     pub fn toggle_orch_worktree(&mut self, orch_id: &str, agent_id: &str) {
@@ -597,7 +657,7 @@ impl App {
         let state = if member.worktree { "isolated" } else { "shared" };
         let name = member.agent.clone();
         self.toast(format!("{name} → Worktree: {state}"), Tone::Info);
-        self.persist_state(None, None);
+        self.persist_state_now(None, None);
     }
 
     /// Start an orchestration agent (or jump to its tab if already running).
@@ -613,14 +673,19 @@ impl App {
             return;
         };
 
-        // If already running with an open tab, jump straight to that tab.
+        // If already running with an open, alive tab, jump straight to that tab.
+        // If the previous tab has already exited, close it and restart fresh.
         if let Some(tab_id) = self.orchestrations[oidx].agents[aidx].tab_id.clone()
             && let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id)
         {
-            self.active_orchestration = None;
-            self.select_tab(ti);
-            self.focus = Focus::Center;
-            return;
+            if self.tabs[ti].terminal.is_alive() {
+                self.active_orchestration = None;
+                self.select_tab(ti);
+                self.focus = Focus::Center;
+                return;
+            }
+            let _ = self.close_tab(ti);
+            self.orchestrations[oidx].agents[aidx].tab_id = None;
         }
 
         let orch_name = self.orchestrations[oidx].name.clone();
@@ -634,6 +699,17 @@ impl App {
             return;
         }
         let member = self.orchestrations[oidx].agents[aidx].clone();
+        // If restarting an ACP agent whose previous task recorded an ACP session id,
+        // pass it through so `konsol-acp` attempts `session/load` before falling back to `session/new`.
+        let resume_session_id = if member.runtime != RuntimeKind::Pty {
+            member
+                .task_id
+                .as_deref()
+                .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                .and_then(|t| t.acp_session_id.clone())
+        } else {
+            None
+        };
 
         let mut prompt = format!(
             "Orchestration: \"{orch_name}\" (id: {orch_id})\nTask & Role: {}\n\n{}",
@@ -704,7 +780,8 @@ impl App {
             runtime: Some(member.runtime),
             model: member.model.clone(),
             effort: member.effort,
-            orchestration_id: Some(format!("{orch_id}:{agent_id}")),
+            orchestration_id: Some(OrchestrationBinding::format_id(orch_id, agent_id)),
+            resume_session_id,
         };
         if activate {
             self.active_orchestration = None;
@@ -720,7 +797,22 @@ impl App {
         let to_start: Vec<String> = orch
             .agents
             .iter()
-            .filter(|a| a.tab_id.is_none())
+            .filter(|a| {
+                let live_tab = a
+                    .tab_id
+                    .as_deref()
+                    .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                    .is_some_and(|t| t.terminal.is_alive());
+                if live_tab {
+                    return false;
+                }
+                let is_done = a
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .is_some_and(|t| t.status == TaskStatus::Done);
+                !is_done
+            })
             .map(|a| a.id.clone())
             .collect();
         if to_start.is_empty() {
@@ -790,7 +882,42 @@ impl App {
         });
     }
 
+    /// Request removal of an orchestration agent. If the agent is actively running,
+    /// prompts for confirmation instead of silently terminating it.
     pub fn remove_orch_agent(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = self.orchestrations[oidx]
+            .agents
+            .iter()
+            .find(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        let has_live_tab = member
+            .tab_id
+            .as_deref()
+            .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+            .is_some_and(|t| t.terminal.is_alive());
+        let has_active_task = member
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+            .is_some_and(|t| !t.status.is_terminal());
+        if has_live_tab || has_active_task {
+            self.overlay = Some(Overlay::ConfirmRemoveAgent {
+                orch_id: orch_id.to_string(),
+                agent_id: agent_id.to_string(),
+                selected: 1, // Default to Cancel for safety
+            });
+            return;
+        }
+        self.remove_orch_agent_now(orch_id, agent_id);
+    }
+
+    /// Perform immediate removal of an orchestration agent (after confirmation if running).
+    pub fn remove_orch_agent_now(&mut self, orch_id: &str, agent_id: &str) {
         let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
             return;
         };
@@ -802,6 +929,7 @@ impl App {
             return;
         };
         let removed = self.orchestrations[oidx].agents.remove(aidx);
+        self.pending_member_messages.remove(&removed.id);
         if let Some(tid) = removed.task_id {
             self.pending_commands.push(AppCommand::TaskCancel {
                 task: tid,
@@ -817,8 +945,11 @@ impl App {
             .unwrap_or(0)
             .min(len.saturating_sub(1));
         self.orch_selected_agent.insert(orch_id.to_string(), sel);
-        self.toast(format!("Removed '{}' from orchestration", removed.agent), Tone::Muted);
-        self.persist_state(
+        self.toast(
+            format!("Removed '{}' from orchestration", removed.agent),
+            Tone::Muted,
+        );
+        self.persist_state_now(
             Some("orchestration_agent_removed"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id})),
         );
@@ -832,11 +963,14 @@ impl App {
         task_id: &str,
         tab_id: &str,
     ) {
-        let Some((orch_id, agent_id)) = orch_binding.split_once(':') else {
+        let Some(binding) = OrchestrationBinding::parse(orch_binding) else {
             return;
         };
-        if let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id)
-            && let Some(member) = orch.agents.iter_mut().find(|a| a.id == agent_id)
+        if let Some(orch) = self
+            .orchestrations
+            .iter_mut()
+            .find(|o| o.id == binding.orch_id)
+            && let Some(member) = orch.agents.iter_mut().find(|a| a.id == binding.agent_id)
         {
             member.task_id = Some(task_id.to_string());
             member.tab_id = Some(tab_id.to_string());
@@ -965,7 +1099,7 @@ impl App {
                     self.open_orch_add_agent(&orch_id);
                 }
             }
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+            KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(aid) = selected_agent_id {
                     self.remove_orch_agent(&orch_id, &aid);
                 }
@@ -1085,6 +1219,50 @@ impl App {
             return;
         }
         let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        if target_idx > 0
+            && let Some(member) = self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == orch_id)
+                .and_then(|o| o.agents.get(target_idx - 1))
+                .cloned()
+            && member.task_id.is_none()
+        {
+            let msg_id = self.next_id("msg");
+            self.pending_member_messages
+                .entry(member.id.clone())
+                .or_default()
+                .push(format!("[message from you] {trimmed}"));
+            self.messages.push(AgentMessage {
+                id: msg_id.clone(),
+                from: "you".to_string(),
+                to: member.id.clone(),
+                text: trimmed.clone(),
+                at: clock_now(),
+                read: false,
+                read_by: Vec::new(),
+            });
+            self.log_activity(
+                "message",
+                format!("Queued message for {} (not started yet)", member.agent),
+                Tone::Info,
+                None,
+                None,
+            );
+            self.toast(
+                format!(
+                    "Queued message for {} — will deliver when started",
+                    member.agent
+                ),
+                Tone::Info,
+            );
+            self.persist_state(
+                Some("message_queued"),
+                Some(json!({"id": msg_id, "to": member.id})),
+            );
+            self.orch_scroll.insert(orch_id.to_string(), 0);
+            return;
+        }
         let target_id = if target_idx == 0 {
             orch_id.to_string()
         } else {
@@ -1092,7 +1270,7 @@ impl App {
                 .iter()
                 .find(|o| o.id == orch_id)
                 .and_then(|o| o.agents.get(target_idx - 1))
-                .and_then(|m| m.task_id.clone().or_else(|| Some(m.agent.clone())))
+                .and_then(|m| m.task_id.clone())
                 .unwrap_or_else(|| orch_id.to_string())
         };
         let has_live_tab = if target_id == orch_id {
@@ -1391,6 +1569,7 @@ impl App {
             ..Default::default()
         };
         let mut member_task_ids: Vec<&str> = Vec::new();
+        let member_ids: Vec<&str> = orch.agents.iter().map(|a| a.id.as_str()).collect();
         let mut cards = Vec::with_capacity(orch.agents.len());
 
         for (i, member) in orch.agents.iter().enumerate() {
@@ -1401,7 +1580,7 @@ impl App {
             let open_tab = member
                 .tab_id
                 .as_deref()
-                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid));
+                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid && t.terminal.is_alive()));
             let status = task.map(|t| t.status);
             match status {
                 Some(TaskStatus::Starting | TaskStatus::Working) => stats.running += 1,
@@ -1473,6 +1652,8 @@ impl App {
                     || m.to == "*"
                     || member_task_ids.contains(&m.from.as_str())
                     || member_task_ids.contains(&m.to.as_str())
+                    || member_ids.contains(&m.from.as_str())
+                    || member_ids.contains(&m.to.as_str())
             })
             .collect();
         let comms_agents: Vec<CommsAgentSummary> = orch
@@ -1489,16 +1670,15 @@ impl App {
                 let sent = tid
                     .map(|id| orch_messages.iter().filter(|m| m.from == id).count())
                     .unwrap_or(0);
-                let received = tid
-                    .map(|id| {
-                        orch_messages
-                            .iter()
-                            .filter(|m| {
+                let received = orch_messages
+                    .iter()
+                    .filter(|m| {
+                        m.to == member.id
+                            || tid.is_some_and(|id| {
                                 m.to == id || ((m.to == orch.id || m.to == "*") && m.from != id)
                             })
-                            .count()
                     })
-                    .unwrap_or(0);
+                    .count();
                 CommsAgentSummary {
                     target_index: i + 1,
                     label: format!("{} · {}", member.agent, member.assignment.title()),

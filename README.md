@@ -5,36 +5,39 @@
 Konsol is a Rust TUI where every tab pairs a real PTY (your shell or an interactive coding-agent TUI) or a structured **ACP (Agent Client Protocol)** session transcript in the centre with **left and right sidebars shaped live by agents over MCP**.
 
 ```
- konsol  1 ● shell ×  2 ● Lead shell ×   +                          ● mcp :7777 · 2 tasks
-╭────────────────────────╮╭ ● Lead shell · Lead shell ───────────── ready ╮╭────────────────────────────╮
-│▍ Shells                ││ ...                                         ││▍ Activity                  │
-│  ▸ shell             × ││                                             ││01:18 Started 'Lead shell'  │
-│  + New shell           ││                                             ││01:18 Task finished: Child  │
-│                        ││                                             ││01:18 Result delivered      │
-│▍ Orchestration         ││                                             ││                            │
-│  ● Lead shell        × ││                                             ││                            │
-│    ✓ Child research  × ││                                             ││                            │
-│  + New                 ││                                             ││                            │
-╰────────────────────────╯╰─────────────────────────────────────────────╯╰────────────────────────────╯
-  Click tabs · × closes · Ctrl+B menu · Ctrl+B ? help · Ctrl+Esc quit
+ konsol  1 ● shell ×  2 ● Lead shell ×   +         ● mcp :7777 · 2 tasks  [Plugins 2/4]
+╭────────────────────────╮╭ ● Lead shell · Lead shell ────────────────────────── ready ╮
+│▍ Shells                ││ ...                                                        │
+│  ▸ shell             × ││                                                            │
+│  + New shell           ││                                                            │
+│                        ││                                                            │
+│▍ Orchestration         ││                                                            │
+│  ● Spacecraft (2/2)  × ││                                                            │
+│    ● Lead shell      × ││                                                            │
+│    ✓ Child research  × ││                                                            │
+│  + New                 ││                                                            │
+╰────────────────────────╯╰────────────────────────────────────────────────────────────╯
+  Click tabs · × closes · Drag copies · Ctrl+B menu · Ctrl+B P plugins · Ctrl+Esc quit
 ```
 
-- **Clean, clickable TUI:** Top tab bar with `×` close buttons; fixed left navigation with **Shells** (user-opened terminals + `+ New shell`) and **Orchestration** (indented task tree + `+ New`). Tabs, `×`, `+`, nav rows, sidebar buttons, and overlay items are all mouse-clickable. No noisy preset list is shown on the left by default — agents are picked from `+ New` or `Ctrl+B o`.
+- **Clean, clickable TUI:** Top tab bar with `×` close buttons and a top-right **`Plugins N/M`** ACP adapter manager; fixed left navigation with **Shells** (user-opened terminals + `+ New shell`) and **Orchestration** (expandable rooms, live status, and `×` remove buttons + `+ New`). By default the right sidebar stays hidden so shells and full-screen agent TUIs (OpenCode, Claude Code, Codex) get full horizontal width, and opens automatically when MCP widgets or ACP approvals are added. Right-click any shell tab or orchestration to rename it; custom-unnamed shells automatically sync with terminal `OSC 0/2` window titles.
+- **Native Text Selection & Clipboard Copy (Shells, OpenCode & Orchestration):** Drag with the mouse anywhere in the center pane (Shell, ACP Transcript, or Orchestration screens) to highlight and auto-copy to the OS clipboard (`pbcopy` on macOS; `wl-copy`/`xclip`/`xsel` on Linux) + host `OSC 52`. Inside mouse-capturing TUIs like OpenCode or vim, hold **`Shift` (or `Alt`) + drag** to select directly, or let the child TUI copy via `OSC 52` (which Konsol forwards straight to the system clipboard). Press **`Ctrl+Shift+C`** or **`Ctrl+B y`** to copy the active selection (or visible pane text).
+- **One-Click ACP Adapter Installer (`Plugins N/M` / `Ctrl+B P`):** Click **`Plugins N/M`** in the top-right corner (or press `Ctrl+B P`) to inspect installed ACP adapters (`opencode`, `claude-agent-acp`, `codex-acp`, `agy`) and install missing npm-based adapters (`opencode-ai`, `@agentclientprotocol/claude-agent-acp`, `@agentclientprotocol/codex-acp`) in the background with live PATH detection (`r` to refresh).
 - **Dedicated per-Orchestration workspace UI (universal `~/.konsol/orchestrations/`):** Clicking `+ New` under **Orchestration** creates a named Orchestration room (e.g. `Spacecraft`) saved universally under `~/.konsol/orchestrations/<id>.json` (overrideable via `KONSOL_HOME`) with its canonical workspace path (`cwd`), goal, and agent roster. Launching Konsol from *any* directory loads all saved orchestrations and always resumes/runs each orchestration's agents and `[ Open Shell ]` (`c`) in that orchestration's original workspace directory:
   - **Live statistics:** Running, waiting, done, failed, and ready agent counts, elapsed time, worktree count, messages, pending approvals, verification pass rate, and live output bytes.
   - **`[ + Add Agent ]` roster & safe deletion:** Click `[ + Add Agent ]` (or press `a`) to add `opencode`, `claude`, `codex`, `antigravity`, or any configured preset. Launch individually (`Start` / `Open Tab`) or together (`Start All` / `Stop All`), open a shell directly in the orchestration's workspace via `[ Open Shell ]` (`c`), or remove an orchestration from Konsol via `[ Delete ]` (`X`) with a confirmation dialog that explicitly preserves your project folder and files on disk.
   - **Per-agent `Task & Role` picker (6 presets + Custom):** Click `Task & Role:` on any agent card (or press `r`) to pick from **Lead / Manager** (optional coordinator that automatically receives the live team roster & MCP coordination instructions), **Implementation**, **Research**, **Planning**, **Test**, **Review**, or **`+ Custom...`** (custom title + full agent instructions/description). Editable both before and while running.
-  - **Per-agent `Model` & `Effort` pickers (live discovery + search across all 4 CLIs):** Dedicated responsive card row (`Model:` / `Effort:`) navigable by keyboard (`↑↓←→` / `Tab` + `Enter`, or `m` / `e`) and mouse. Models are discovered dynamically in the background from each CLI's native source — **`opencode models`**, **`~/.codex/models_cache.json`**, **`agy models`**, and **Claude Code dynamic aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `opus[1m]`, `sonnet[1m]`, `best`) + `~/.claude/settings.json`** — with live type-to-filter search, `Ctrl+R` refresh, and `+ Custom model...`. Translated natively to CLI flags (`claude --model ... --effort ...`, `codex -m ... -c model_reasoning_effort="..."`, `opencode -m <model>#<effort>`, `agy --model ... --effort ...`).
+  - **Per-agent `Model` & `Effort` pickers (live discovery + search across all 4 CLIs):** Dedicated responsive card row (`Model:` / `Effort:`) navigable by keyboard (`↑↓←→` / `Tab` + `Enter`, or `m` / `e`) and mouse. Models are discovered dynamically in the background from each CLI's native source — **`opencode models`**, **`~/.codex/models_cache.json`**, **`agy models`**, and **Claude Code dynamic aliases (`opus`, `sonnet`, `haiku`, `opusplan`, `opus[1m]`, `sonnet[1m]`, `best`) + `~/.claude/settings.json`** — with live type-to-filter search, `Ctrl+R` refresh, and `+ Custom model...`. Translated natively to each CLI (`claude --model ... --effort ...`, `codex -m ... -c model_reasoning_effort="..."`, `OPENCODE_CONFIG_CONTENT` `model` + `--standalone` for OpenCode, `agy --model ... --effort ...`).
   - **Per-agent `PTY / ACP / Auto` runtime toggle (`v` or click `[pty]`/`[acp]`/`[auto]`):** Switch any agent between interactive TUI (PTY) and structured JSON-RPC (ACP) directly on its Orchestration card.
-  - **Dedicated Agent Comms UI (`[ Agent Comms ]` tab / `C` key) & live team routing:** Every member launched in an orchestration receives the live Team Roster + MCP messaging protocol. Teammates can message each other by `task_id`, agent name (`"claude"`, `"opencode"`), role title (`"Research"`, `"Implementation"`), or orchestration broadcast (`to: "<orch_id>"`). The **Agent Comms** tab displays every inter-agent exchange, broadcast, and completion handoff live, with a docked bottom **Composer** (`Tab` target, `i` compose, `Enter` deliver directly to live agent terminals).
-  - **Interactive Trust & Startup Guard:** Before injecting an orchestration prompt into a PTY agent, Konsol scans the terminal screen for workspace trust or setup/login dialogs (Claude Code's `"Do you trust the files in this folder?"`, Codex trust prompts, etc.). If detected, prompt injection pauses automatically with a clear toast & status note until you approve in the tab, then delivers the prompt cleanly once the CLI is ready.
-- **Crisp TUI-in-TUI rendering:** PTYs spawn at the exact centre pane dimensions (eliminating initial resize banner tearing), coalesce Synchronized Output (`CSI ? 2026 h` … `CSI ? 2026 l`) frames atomically, and align column advancement via `unicode_width` so Unicode block logos and wide glyphs in OpenCode, Claude Code, and Codex render cleanly without phantom gaps.
+  - **Dedicated Agent Comms UI (`[ Agent Comms ]` tab / `C` key) & live team routing:** Every member launched in an orchestration receives the live Team Roster + MCP messaging protocol. Teammates can message each other by `task_id`, agent name (`"claude"`, `"opencode"`), role title (`"Research"`, `"Implementation"`), or orchestration broadcast (`to: "<orch_id>"`) with per-recipient read tracking (`read_by`). Messages sent to unstarted orchestration teammates are queued and delivered automatically once that teammate starts. The **Agent Comms** tab displays every inter-agent exchange, broadcast, and completion handoff live, with a docked bottom **Composer** (`Tab` target, `i` compose, `Enter` deliver directly to live agent terminals).
+  - **Interactive Trust & Startup Guard:** Before injecting an orchestration prompt into a PTY agent, Konsol scans the bottom terminal lines for workspace trust or setup/login dialogs (Claude Code's `"Do you trust the files in this folder?"`, Codex trust prompts, etc.). If detected, prompt injection pauses automatically with a clear toast & status note until you approve in the tab (or reports a timeout after 300 s), then delivers the prompt cleanly once the CLI is ready.
+- **Crisp TUI-in-TUI rendering:** PTYs spawn at the exact centre pane dimensions (eliminating initial resize banner tearing), handle `vt100` callbacks (OSC 0/2 title sync, OSC 52 clipboard forwarding, CSI/OSC capability & color queries, DECCKM cursor keys, SGR mouse forwarding), coalesce Synchronized Output (`CSI ? 2026 h` … `CSI ? 2026 l`) frames atomically even when split across reads, and align column advancement via `unicode_width` so Unicode block logos and wide glyphs in OpenCode, Claude Code, and Codex render cleanly without phantom gaps.
 - **Tab closing policy:** Every tab has `×` (top bar + left nav). User shells close automatically on `exit`/`Ctrl+D` (`close_shell_on_exit = true`). Orchestration task tabs stay open for inspection (`close_task_tabs_on_exit = false`), keeping their `✓`/`✗` status until closed with `×`. Closing the last tab opens a fresh shell.
 - **Quit:** `Ctrl+Esc`, `Ctrl+Q`, or `Ctrl+B q` opens a **"Quit Konsol?"** confirmation dialog (`[ OK ]` / `[ Cancel ]`, navigable by keyboard or mouse). Confirming cleanly terminates all open shells, PTY process groups, and ACP agent subprocesses.
 - **Hybrid Dual-Plane Architecture (ACP + PTY + MCP):**
-  - **ACP (Konsol → Agent control plane):** Drives ACP-capable agents (`opencode acp`, `claude-agent-acp`, `codex-acp`) over JSON-RPC 2.0 stdio (`konsol-acp`). Automatically injects Konsol's per-task MCP server in `session/new` (`mcpServers`), sends prompts deterministically via `session/prompt` (no `startup_delay_ms` guessing), routes `session/request_permission` through Konsol's policy engine and clickable sidebar approval buttons, and supports `session/load` resume.
-  - **PTY (Interactive terminal plane):** Full `vt100` emulator for interactive CLI TUIs and shells, with automatic MCP injection (`--mcp-config`, `-c mcp_servers.konsol.url=...`, `OPENCODE_CONFIG_CONTENT`), optional `ready_pattern` prompt detection, and a `/hooks/event` provider webhook endpoint.
-  - **MCP (Agent → Konsol tool & UI plane):** All agents connect to the same MCP endpoint with per-task identity (`/mcp?task=<id>&tab=<id>` or `X-Konsol-Task-Id`), automatically filling `task`, `from`, `parent`, and `tab` arguments.
+  - **ACP (Konsol → Agent control plane):** Drives ACP-capable agents (`opencode acp`, `claude-agent-acp`, `codex-acp`) over JSON-RPC 2.0 stdio (`konsol-acp`). Automatically injects Konsol's per-task MCP server in `session/new` (`mcpServers`), sends prompts deterministically via `session/prompt` (no `startup_delay_ms` guessing), routes `session/request_permission` through Konsol's policy engine and clickable sidebar approval buttons, and resumes prior sessions via `session/load` when restarting an ACP orchestration agent (falling back to `session/new` if the adapter does not advertise `loadSession`).
+  - **PTY (Interactive terminal plane):** Full `vt100` emulator for interactive CLI TUIs and shells, with automatic MCP injection (`--mcp-config`, `-c mcp_servers.konsol.url=...`, `OPENCODE_CONFIG_CONTENT`, Antigravity `mcp_config.json` upsert), optional `ready_pattern` prompt detection, and a `/hooks/event` provider webhook endpoint.
+  - **MCP (Agent → Konsol tool & UI plane):** All agents connect to the same MCP endpoint with per-task identity and an unguessable per-task token (`/mcp?task=<id>&tab=<id>&token=<tok>` or `X-Konsol-Task-Id` + `X-Konsol-Token`), automatically filling `task`, `from`, `parent`, and `tab` arguments while preventing tasks from mutating unrelated tasks or spoofing `message_send.from`.
 - **MCP-programmable sidebars:** Agents add text, lists, tables, progress bars, key/value cards, and clickable **action buttons** to either sidebar with `ui_add_widget` and invoke them with `action_invoke`. Buttons can type into terminals (`terminal_input`), open tabs, start tracked command/agent tasks in worktrees, show toasts, switch tabs, or approve/reject ACP permissions (`permission_respond`).
 - **Structured Orchestration (Roles, Scope, DAG & Verification Gates):** Run parallel agent tasks via `task_create` / `task_orchestrate` / **`delegate_task`**, optionally isolated in dedicated **git worktrees + `konsol/<slug>` branches**. Task contracts support `role` (`explorer`/`implementer`/`reviewer`/`integrator`), `scope` (`writable`/`readonly`), **`depends_on`** (DAG dependency scheduler), **`verify_cmd`** (automatic verification gate with retry feedback on failure), `permission_policy`, and `runtime` (`auto`/`acp`/`pty`). Workers submit structured handoffs with `task_complete`, and branches merge cleanly via `worktree_merge`.
 - **Persistence:** Orchestration workspaces (including their canonical `cwd`, roles, custom instructions, models, and effort levels) are saved universally to `~/.konsol/orchestrations/<id>.json` (`$KONSOL_HOME/orchestrations`). Transient session tasks, worktrees, messages, activity, permission history, and ACP `session_id`s are persisted atomically to `~/.local/state/konsol/state.json` + append-only `events.jsonl` (`konsol state [path|show|clear]`).
@@ -97,13 +100,14 @@ Prefix key: **`Ctrl+B`** (tmux-style). Available prefix shortcuts appear in the 
 | `Ctrl+B` `h` / `l` / `Tab` | Focus left panel / right panel / cycle focus (left → center → right) |
 | `Ctrl+B` `z` | Zoom center pane (hide sidebars) |
 | `Ctrl+B` `[` `]` / `{` `}` | Shrink / grow left or right sidebar width |
-| `Ctrl+B` `m` / `?` / `q` | MCP info overlay / help / quit |
+| `Ctrl+B` `m` / `P` / `?` / `q` | MCP info overlay / ACP Plugins installer / help / quit |
+| `Ctrl+Shift+C` / `Ctrl+B` `y` | Copy active text selection (or visible pane text) to OS clipboard |
 | Sidebars: `↑↓` or `j k`, `Enter` | Select and activate shell, task, `+ New`, or action button |
 | Sidebars: `PgUp/PgDn`, `Home/End`, `Tab`, `Esc` | Scroll, switch focus, return to center |
-| Orchestration workspace | `a` add agent · `↑↓` select · `r` Task & Role · `m` Model · `e` Effort · `w` Worktree · `Enter` start/open · `s`/`S` start/stop all · `g` edit goal · `d` remove |
-| Center (PTY) | Typing, paste (bracketed when supported), wheel scrollback (any key snaps back to live view) |
-| Center (ACP) | Type follow-up prompt + `Enter` to send `session/prompt`, `Ctrl+C` to send `session/cancel`, `PgUp/PgDn`/wheel to scroll |
-| Mouse | Click top tabs & `×`, `+`, left nav rows & `×`, sidebar buttons, overlay rows; wheel scrolls panels, terminals, and transcripts |
+| Orchestration workspace | `a` add agent · `↑↓←→` navigate · `r` Task & Role · `m` Model · `e` Effort · `w` Worktree · `v` PTY/ACP · `Enter` start/open · `s`/`S` start/stop all · `n` rename · `g` edit goal · `d` remove (confirms if running) · `X` delete orchestration |
+| Center (PTY) | Typing, paste (bracketed when supported), drag-to-select copy (`Shift`/`Alt`+drag inside mouse-capturing TUIs), wheel scrollback |
+| Center (ACP) | Type follow-up prompt + `Enter` to send `session/prompt`, `Ctrl+C` to send `session/cancel`, drag-to-select copy, `PgUp/PgDn`/wheel to scroll |
+| Mouse | Click top tabs & `×`, `+`, `Plugins`, left nav rows & `×`, right-click shells/orchestrations to rename, drag center pane to copy, wheel scrolls panels, terminals, and transcripts |
 
 > `Ctrl+Esc` detection relies on the terminal supporting the kitty keyboard protocol (kitty, Ghostty, WezTerm, iTerm2, foot…). Konsol enables `DISAMBIGUATE_ESCAPE_CODES` on startup; in terminals that swallow `Ctrl+Esc`, **`Ctrl+Q`** or **`Ctrl+B q`** opens the exact same confirmation dialog everywhere.
 
@@ -113,7 +117,7 @@ Prefix key: **`Ctrl+B`** (tmux-style). Available prefix shortcuts appear in the 
 
 While Konsol is open, the MCP server listens on `http://127.0.0.1:7777/mcp` (Streamable HTTP, stateless JSON responses) and the provider webhook endpoint listens on `http://127.0.0.1:7777/hooks/event`. Every tab receives per-session environment variables:
 
-- `KONSOL=1`, `KONSOL_MCP_URL` (`.../mcp?task=<id>&tab=<id>`), `KONSOL_HOOK_URL` (`.../hooks/event?task=<id>&tab=<id>`), `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (on task tabs).
+- `KONSOL=1`, `KONSOL_MCP_URL` (`.../mcp?task=<id>&tab=<id>&token=<tok>`), `KONSOL_HOOK_URL` (`.../hooks/event?task=<id>&tab=<id>&token=<tok>`), `KONSOL_TASK_TOKEN`, `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (on task tabs).
 - **Automatic MCP injection:**
   - **ACP tasks:** `session/new` automatically passes Konsol's per-task HTTP MCP server (including `X-Konsol-Task-Id`) in `mcpServers`.
   - **PTY tasks:** According to `mcp_inject` on the preset, Konsol passes `--mcp-config <tmp.json>` for Claude Code, `-c mcp_servers.konsol.url="..."` for Codex, `OPENCODE_CONFIG_CONTENT` for OpenCode, or safely upserts `mcpServers.konsol` in `~/.gemini/config/mcp_config.json` for Antigravity (`agy`).
@@ -156,7 +160,7 @@ Every connected agent gets access to **39 tools**. When connected via the per-ta
 
 ## Programming the Sidebars over MCP
 
-Each tab's `left` and `right` panels hold an ordered list of declarative **widgets**. On the left panel, the fixed navigation (`Shells` + `Orchestration` + `+ New`) always renders at the top, and custom widgets appear below it. By default, the right panel starts with a compact `Activity` widget.
+Each tab's `left` and `right` panels hold an ordered list of declarative **widgets**. On the left panel, the fixed navigation (`Shells` + `Orchestration` + `+ New`) always renders at the top, and custom widgets appear below it. By default, the right panel stays collapsed so shells and agent TUIs get full width, and opens automatically whenever an agent adds right-panel widgets or an ACP permission approval arrives.
 
 | `kind` | Fields | Purpose |
 |---|---|---|
@@ -248,9 +252,9 @@ Use `ui_update_widget` to update in place (must preserve `kind`; `""` clears `ti
 ```
 
 - **Roles (`role`):** `explorer` (default policy: `read_only`), `implementer` (`auto_in_worktree`), `reviewer` (`read_only`), `integrator` (`ask_user`).
-- **Scope (`scope`):** `writable` and `readonly` path hints are injected into the task context and enforced by the ACP permission policy engine.
-- **DAG scheduling (`depends_on`):** Tasks with unmet dependencies stay `queued` without spawning a tab/worktree. Once all dependencies reach `done`, Konsol launches the task automatically with a summary of completed dependencies (including branches). If any dependency reaches `failed`/`cancelled`, blocked dependents are cancelled automatically.
-- **Verification gates (`verify_cmd`):** When a worker calls `task_complete` (or an ACP turn finishes with `end_turn`), Konsol runs `verify_cmd` inside the task's workspace/worktree. If it passes, the task becomes `done`; if it fails, Konsol feeds the failure output back to the agent automatically up to `max_verify_retries` (default 2). You can also trigger it manually via `task_verify`.
+- **Scope (`scope`):** `writable` and `readonly` path hints are injected into the task context as prompt guidance for PTY agents and enforced by the ACP permission policy engine for ACP agents.
+- **DAG scheduling (`depends_on`):** Tasks with unmet dependencies stay `queued` without spawning a tab/worktree. Once all dependencies reach `done`, Konsol launches the task automatically with a summary of completed dependencies (including branches). If any dependency reaches `failed`/`cancelled`, all transitive blocked dependents (`A → B → C`) are cancelled automatically.
+- **Verification gates (`verify_cmd`):** Every completion path (`task_complete`, `task_set_status("done")`, PTY exit 0, and ACP `PromptCompleted` / `Exited`) routes through the same verification gate (`120 s` timeout, `8 KB` output cap). If `verify_cmd` passes, the task becomes `done`; if it fails, Konsol feeds the failure output back to the agent automatically up to `max_verify_retries` (default 2). Cancelled tasks stay locked and cannot be completed or resurrected by late verification signals. You can also trigger verification manually via `task_verify`.
 - **Structured completion (`task_complete`):** Workers report `summary`, `files_changed`, `verification`, `risks`, and `followups`. This structured handoff + verification gate status is delivered cleanly to the parent's inbox instead of noisy raw screen scrapes.
 - **ACP permission policies (`permission_policy`):** `auto_in_worktree` (auto-allows read-only calls and safe mutations inside the task's worktree/scope, prompts the user in the right sidebar for out-of-scope or destructive operations), `auto_all`, `ask_user`, `read_only`. Manage pending approvals via clickable right-panel buttons or `permission_list` / `permission_respond`.
 - **Worktrees & merge:** `worktree: true` runs `git worktree add -b konsol/<slug> <worktree_root>/<repo>/<slug> HEAD` (or `base`), leaving your main checkout untouched. Merge finished branches cleanly with **`worktree_merge`** (`squash`, `target_branch`, `remove_after`).
@@ -346,7 +350,7 @@ command = "antigravity"
 args = []
 startup_delay_ms = 1800
 runtime = "auto"
-mcp_inject = "env_only"
+mcp_inject = "antigravity_config"
 description = "Google Antigravity agent"
 ```
 
@@ -376,12 +380,12 @@ Detailed architecture guide: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · P
 ## Testing
 
 ```bash
-cargo test --workspace                                 # 69 unit & integration tests
+cargo test --workspace                                 # 92 unit & integration tests
 cargo clippy --workspace --all-targets -- -D warnings  # 0 warnings
 cargo build --release
 ```
 
-Test coverage includes: widget/action validation, PTY I/O & `terminal_wait`, end-to-end ACP subprocess handshake (`initialize` / `session/new` with `mcpServers` / `session/prompt` / `session/request_permission`), workspace-scoped fs traversal protection, ACP transcript rendering, text wrapping, left nav (`acp` and `!N` badges), MCP protocol + per-task caller identity (`/mcp?task=...`) + `/hooks/event` webhook, worktree lifecycle + `git_diff` + `worktree_merge` (squash & cleanup), DAG `depends_on` scheduling & failure cancellation, `task_complete` + `verify_cmd` verification gates, ACP permission policy & `permission_respond`, delegate/parent-wake, steer/queue, cascade cancel, JSONL/atomic `state.json` persistence roundtrip, mouse/keyboard E2E, and CLI/config parsing.
+Test coverage includes: widget/action validation, PTY I/O, `OSC 0/2` title sync, `OSC 52` clipboard copy, split `CSI ? 2026` sync frames & `terminal_wait`, end-to-end ACP subprocess handshake (`initialize` / `session/new` with `mcpServers` / `session/prompt` / `session/request_permission`), workspace-scoped fs traversal protection, ACP transcript rendering, text wrapping, left nav (`acp` and `!N` badges), MCP protocol + per-task token authentication & caller ownership + `/hooks/event` webhook, worktree lifecycle + rollback on early launch error + `git_diff` + `worktree_merge` (squash & cleanup), transitive DAG `depends_on` scheduling & failure cancellation, single-gate `verify_cmd` + cancelled-task lock + output capping, ACP permission policy & `permission_respond`, per-recipient broadcast `read_by`, queued messages for unstarted teammates, Plugins overlay & drag-to-select copy on Shell and Orchestration screens, running-agent removal confirmation, right-click rename & legacy task deletion, delegate/parent-wake, steer/queue, cascade cancel, debounced JSONL/atomic `state.json` persistence roundtrip, mouse/keyboard E2E, and CLI/config parsing.
 
 ---
 

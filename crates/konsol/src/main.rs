@@ -1,10 +1,12 @@
 //! Konsol — MCP-customisable terminal workspace and coding-agent orchestrator.
 
 mod app;
+mod clipboard;
 mod commands;
 mod config;
 mod models;
 mod orchestration;
+mod plugins;
 mod store;
 mod worktree;
 
@@ -502,8 +504,8 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 app.needs_draw = true;
             }
             Some(envelope) = cmd_rx.recv() => {
-                let konsol_core::CommandEnvelope { command, reply } = envelope;
-                let result = app.execute_command(command).await;
+                let konsol_core::CommandEnvelope { caller, command, reply } = envelope;
+                let result = app.execute_command_as(caller, command).await;
                 let _ = reply.send(result);
                 app.drain_pending().await;
                 app.needs_draw = true;
@@ -539,7 +541,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     }
 
     // --- Shut down cleanly ---------------------------------------------
-    app.persist_state(Some("shutdown"), None);
+    app.persist_state_now(Some("shutdown"), None);
     app.shutdown_all().await;
     restore_terminal();
     InstanceInfo::remove();

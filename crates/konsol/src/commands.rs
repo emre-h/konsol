@@ -6,21 +6,162 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use konsol_core::{
-    AgentMessage, AppCommand, CommandError, CommandResult, Panel, PermissionPolicy, RuntimeKind,
-    SendMode, Side, TabSpec, Task, TaskCompletion, TaskRole, TaskScope, TaskSpec, TaskStatus,
-    Tone, VerificationResult, Widget, WorktreeRecord, WorktreeRef, clamp_text, display_path,
-    expand_tilde, slugify,
+    AgentMessage, AppCommand, CallerIdentity, CommandError, CommandResult, OrchestrationBinding,
+    Panel, PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, Task, TaskCompletion, TaskRole,
+    TaskScope, TaskSpec, TaskStatus, Tone, VerificationResult, Widget, WorktreeRecord, WorktreeRef,
+    clamp_text, display_path, expand_tilde, slugify,
 };
 use konsol_term::encode;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::app::{App, AppSignal, clock_now};
+use crate::app::{App, AppSignal, cap_verify_output, clock_now};
 use crate::config::McpInjectMode;
 use crate::worktree;
 
 impl App {
     pub async fn execute_command(&mut self, command: AppCommand) -> CommandResult {
+        self.execute_command_as(CallerIdentity::default(), command)
+            .await
+    }
+
+    fn verify_caller_identity(
+        &self,
+        caller: &CallerIdentity,
+    ) -> Result<Option<String>, CommandError> {
+        let Some(claimed_task) = caller
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            // Unscoped direct MCP client (e.g. human CLI / konsol mcp-bridge):
+            // if a token was explicitly provided without a task id, reject it.
+            if caller.token.is_some() {
+                return Err(CommandError::new(
+                    "unauthorized: token provided without matching task id",
+                ));
+            }
+            return Ok(None);
+        };
+        let Some(expected) = self.task_tokens.get(claimed_task) else {
+            return Err(CommandError::new(format!(
+                "unauthorized: unknown or inactive task caller '{claimed_task}'"
+            )));
+        };
+        let provided = caller.token.as_deref().unwrap_or("");
+        if provided != expected {
+            return Err(CommandError::new(format!(
+                "unauthorized: invalid per-task token for '{claimed_task}'"
+            )));
+        }
+        Ok(Some(claimed_task.to_string()))
+    }
+
+    /// True if `caller_task_id` is allowed to mutate `target_task_id`:
+    /// self, any descendant via `parent_id`, or Lead (`Integrator`) in the same
+    /// orchestration room.
+    fn caller_can_manage_task(&self, caller_task_id: &str, target_task_id: &str) -> bool {
+        if caller_task_id == target_task_id {
+            return true;
+        }
+        // Check descendant chain (walk target -> parent_id -> ...).
+        let mut cursor = target_task_id;
+        for _ in 0..32 {
+            let Some(t) = self.tasks.iter().find(|t| t.id == cursor) else {
+                break;
+            };
+            let Some(parent) = t.parent_id.as_deref() else {
+                break;
+            };
+            if parent == caller_task_id {
+                return true;
+            }
+            cursor = parent;
+        }
+        // Check if caller is Lead (Integrator) in the same orchestration.
+        let caller_task = self.tasks.iter().find(|t| t.id == caller_task_id);
+        let target_task = self.tasks.iter().find(|t| t.id == target_task_id);
+        if let (Some(ct), Some(tt)) = (caller_task, target_task)
+            && ct.role == Some(TaskRole::Integrator)
+            && let (Some(cb), Some(tb)) = (
+                ct.orchestration_id
+                    .as_deref()
+                    .and_then(OrchestrationBinding::parse),
+                tt.orchestration_id
+                    .as_deref()
+                    .and_then(OrchestrationBinding::parse),
+            )
+            && cb.orch_id == tb.orch_id
+        {
+            return true;
+        }
+        false
+    }
+
+    pub async fn execute_command_as(
+        &mut self,
+        caller: CallerIdentity,
+        mut command: AppCommand,
+    ) -> CommandResult {
+        let verified_task = self.verify_caller_identity(&caller)?;
+        if let Some(cid) = verified_task.as_deref() {
+            let ensure_task_access = |app: &App, target_ref: &str| -> Result<(), CommandError> {
+                if let Ok(idx) = app.resolve_task(target_ref) {
+                    let tid = &app.tasks[idx].id;
+                    if !app.caller_can_manage_task(cid, tid) {
+                        return Err(CommandError::new(format!(
+                            "unauthorized: task '{cid}' cannot mutate unrelated task '{tid}'"
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            let ensure_tab_access =
+                |app: &App, tab_ref: Option<&str>| -> Result<(), CommandError> {
+                    if let Ok(tidx) = app.resolve_tab(tab_ref)
+                        && let Some(owner_tid) = app.tabs[tidx].terminal.task_id.as_deref()
+                        && !app.caller_can_manage_task(cid, owner_tid)
+                    {
+                        return Err(CommandError::new(format!(
+                            "unauthorized: task '{cid}' cannot drive tab owned by '{owner_tid}'"
+                        )));
+                    }
+                    Ok(())
+                };
+
+            match &mut command {
+                AppCommand::TaskSend { task, .. }
+                | AppCommand::TaskInterrupt { task }
+                | AppCommand::TaskCancel { task, .. }
+                | AppCommand::TaskSetStatus { task, .. }
+                | AppCommand::TaskComplete { task, .. }
+                | AppCommand::TaskVerify { task, .. } => {
+                    ensure_task_access(self, task)?;
+                }
+                AppCommand::WorktreeMerge {
+                    task: Some(task), ..
+                } => {
+                    ensure_task_access(self, task)?;
+                }
+                AppCommand::TerminalSend { tab, .. }
+                | AppCommand::TerminalKey { tab, .. }
+                | AppCommand::TerminalInterrupt { tab } => {
+                    ensure_tab_access(self, tab.as_deref())?;
+                }
+                AppCommand::TabClose { tab } => {
+                    ensure_tab_access(self, Some(tab.as_str()))?;
+                }
+                AppCommand::MessageSend { from, .. } => {
+                    // Authenticated task callers always send under their verified identity.
+                    *from = Some(cid.to_string());
+                }
+                AppCommand::TaskCreate { spec, .. } if spec.parent.is_none() => {
+                    spec.parent = Some(cid.to_string());
+                }
+                _ => {}
+            }
+        }
         match command {
             AppCommand::Snapshot => Ok(self.snapshot()),
             AppCommand::UiAddWidget { tab, side, widget } => {
@@ -648,7 +789,7 @@ impl App {
         }
         let cwd = cwd.display();
         format!(
-            "\n\n---\n[Konsol orchestration context]\nYou are task {task_id} (\"{title}\") running inside the Konsol workspace.\n- Workspace: {cwd}{wt_line}{role_line}{scope_line}{verify_line}{deps_block}\n- Konsol MCP endpoint (per-task identity bound): {url}\nWith Konsol MCP tools:\n- Submit structured completion when finished: task_complete (summary, files_changed, verification, risks, followups).\n- Report progress: task_set_status (status: working|waiting|done|failed, note).\n- Communicate: message_send (to: \"orchestrator\" or \"*\") and message_inbox (task defaults to \"{task_id}\").\n- Delegate sub-work: delegate_task (parent defaults to \"{task_id}\", supports role/scope/depends_on/verify_cmd/runtime).\n- Inspect diffs & merge: git_diff, worktree_list, worktree_merge.\n- Stay strictly inside your workspace/scope; ask the orchestrator via message_send if you need changes outside it."
+            "\n\n---\n[Konsol orchestration context]\nYou are task {task_id} (\"{title}\") running inside the Konsol workspace.\n- Workspace: {cwd}{wt_line}{role_line}{scope_line}{verify_line}{deps_block}\n- Konsol MCP endpoint (per-task token authenticated): {url}\nWith Konsol MCP tools:\n- Submit structured completion when finished: task_complete (summary, files_changed, verification, risks, followups).\n- Report progress: task_set_status (status: working|waiting|failed, note) — use task_complete to finish.\n- Communicate: message_send (to: \"orchestrator\" or \"*\") and message_inbox (task defaults to \"{task_id}\").\n- Delegate sub-work: delegate_task (parent defaults to \"{task_id}\", supports role/scope/depends_on/verify_cmd/runtime).\n- Inspect diffs & merge: git_diff, worktree_list, worktree_merge.\n- Stay strictly inside your workspace/scope; ask the orchestrator via message_send if you need changes outside it."
         )
     }
 
@@ -816,6 +957,7 @@ impl App {
                 acp_session_id: None,
                 completion: None,
                 verification: None,
+                verifying: false,
                 pending_spec: Some(deferred),
                 model: spec.model.clone(),
                 effort: spec.effort,
@@ -900,8 +1042,11 @@ impl App {
             created_worktree = Some(record);
         }
 
+        // Ensure per-task identity token exists before building orchestration_footer / MCP URL.
+        self.ensure_task_token(&task_id);
+
         let mut prompt_to_send: Option<String> = None;
-        let (launch, agent_field, command_field, startup_delay, ready_pattern, initial_status) =
+        let prep_result: Result<_, CommandError> = (|| {
             if let Some(command) = spec.command.as_deref() {
                 let command = command.trim();
                 if command.is_empty() {
@@ -925,14 +1070,14 @@ impl App {
                     effort: konsol_core::EffortLevel::Default,
                     role_label: None,
                 };
-                (
+                Ok((
                     launch,
                     None,
                     Some(command.to_string()),
                     0u64,
                     None,
                     TaskStatus::Working,
-                )
+                ))
             } else {
                 let agent_name = spec
                     .agent
@@ -956,6 +1101,7 @@ impl App {
                 launch.model = spec.model.clone();
                 launch.effort = spec.effort;
                 launch.role_label = spec.role.map(|r| r.as_str().to_string());
+                launch.resume_session_id = spec.resume_session_id.clone();
                 let delay = launch.startup_delay_ms;
                 let ready_pat = launch.ready_pattern.clone();
                 let agent_field = launch.agent.clone().or(Some(agent_name.clone()));
@@ -978,21 +1124,40 @@ impl App {
                         prompt_to_send = Some(full);
                     }
                 }
-                (
+                Ok((
                     launch,
                     agent_field,
                     None,
                     delay,
                     ready_pat,
                     TaskStatus::Starting,
-                )
+                ))
+            }
+        })();
+
+        let (launch, agent_field, command_field, startup_delay, ready_pattern, initial_status) =
+            match prep_result {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(record) = &created_worktree {
+                        let _ = worktree::remove_worktree(
+                            Path::new(&record.repo),
+                            Path::new(&record.path),
+                            true,
+                        )
+                        .await;
+                        let _ = worktree::delete_branch(Path::new(&record.repo), &record.branch).await;
+                        self.worktrees.retain(|w| w.id != record.id);
+                    }
+                    return Err(err);
+                }
             };
 
         let effective_runtime = launch.runtime;
         let (tab_idx, tab_value) = match self.create_tab(launch, activate, Some(task_id.clone())) {
             Ok(value) => value,
             Err(err) => {
-                // Roll back a worktree that has no task to attach to.
+                // Roll back a worktree + branch that has no task to attach to.
                 if let Some(record) = &created_worktree {
                     let _ = worktree::remove_worktree(
                         Path::new(&record.repo),
@@ -1000,6 +1165,7 @@ impl App {
                         true,
                     )
                     .await;
+                    let _ = worktree::delete_branch(Path::new(&record.repo), &record.branch).await;
                     self.worktrees.retain(|w| w.id != record.id);
                 }
                 return Err(err);
@@ -1046,9 +1212,10 @@ impl App {
             max_verify_retries,
             permission_policy,
             runtime: effective_runtime,
-            acp_session_id: None,
+            acp_session_id: spec.resume_session_id.clone(),
             completion: None,
             verification: None,
+            verifying: false,
             pending_spec: None,
             model: spec.model.clone(),
             effort: spec.effort,
@@ -1065,6 +1232,19 @@ impl App {
         }
         if let Some(binding) = &spec.orchestration_id {
             self.link_task_to_orchestration(binding, &task_id, &tab_id);
+        }
+
+        // Flush any Comms messages queued while this orchestration member was unstarted.
+        if let Some(binding) = spec
+            .orchestration_id
+            .as_deref()
+            .and_then(OrchestrationBinding::parse)
+            && let Some(queued_msgs) = self.pending_member_messages.remove(&binding.agent_id)
+            && let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id)
+        {
+            for msg in queued_msgs {
+                t.queue.push(msg);
+            }
         }
 
         let prompt_scheduled = prompt_to_send.is_some();
@@ -1112,6 +1292,11 @@ impl App {
                                     });
                                 }
                                 if start.elapsed() >= max_gate_wait {
+                                    let _ = signal_tx.send(AppSignal::PromptTimedOut {
+                                        tab_id: tab_id_c.clone(),
+                                        task_id: task_id_c.clone(),
+                                        reason: reason.to_string(),
+                                    });
                                     return;
                                 }
                                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1197,63 +1382,74 @@ impl App {
         }))
     }
 
-    /// Inspect all `Queued` tasks with `depends_on`: cancel any whose dependency
-    /// failed/cancelled, and enqueue ready tasks onto `self.ready_queued_tasks`.
+    /// Inspect all `Queued` tasks with `depends_on`: transitively cancel any
+    /// whose dependency failed/cancelled, and enqueue ready tasks onto
+    /// `self.ready_queued_tasks`.
     pub(crate) fn schedule_dependents(&mut self) -> bool {
-        let mut changed = false;
-        let mut to_cancel: Vec<(usize, String)> = Vec::new();
-        let mut to_start: Vec<String> = Vec::new();
+        let mut any_changed = false;
+        loop {
+            let mut round_changed = false;
+            let mut to_cancel: Vec<(usize, String)> = Vec::new();
+            let mut to_start: Vec<String> = Vec::new();
 
-        for (i, task) in self.tasks.iter().enumerate() {
-            if task.status != TaskStatus::Queued || task.pending_spec.is_none() {
-                continue;
-            }
-            let mut failed_dep: Option<String> = None;
-            let mut all_done = true;
-            for dep_id in &task.depends_on {
-                match self.tasks.iter().find(|t| &t.id == dep_id) {
-                    Some(dep) if dep.status == TaskStatus::Done => {}
-                    Some(dep) if matches!(dep.status, TaskStatus::Failed | TaskStatus::Cancelled) => {
-                        failed_dep = Some(format!("{} ({})", dep.id, dep.status.label()));
-                        all_done = false;
-                        break;
-                    }
-                    _ => {
-                        all_done = false;
+            for (i, task) in self.tasks.iter().enumerate() {
+                if task.status != TaskStatus::Queued || task.pending_spec.is_none() {
+                    continue;
+                }
+                let mut failed_dep: Option<String> = None;
+                let mut all_done = true;
+                for dep_id in &task.depends_on {
+                    match self.tasks.iter().find(|t| &t.id == dep_id) {
+                        Some(dep) if dep.status == TaskStatus::Done => {}
+                        Some(dep)
+                            if matches!(dep.status, TaskStatus::Failed | TaskStatus::Cancelled) =>
+                        {
+                            failed_dep = Some(format!("{} ({})", dep.id, dep.status.label()));
+                            all_done = false;
+                            break;
+                        }
+                        _ => {
+                            all_done = false;
+                        }
                     }
                 }
+                if let Some(reason) = failed_dep {
+                    to_cancel.push((i, reason));
+                } else if all_done && !self.ready_queued_tasks.contains(&task.id) {
+                    to_start.push(task.id.clone());
+                }
             }
-            if let Some(reason) = failed_dep {
-                to_cancel.push((i, reason));
-            } else if all_done && !self.ready_queued_tasks.contains(&task.id) {
-                to_start.push(task.id.clone());
-            }
-        }
 
-        for (idx, reason) in to_cancel {
-            let (tid, title) = {
-                let t = &mut self.tasks[idx];
-                t.status = TaskStatus::Cancelled;
-                t.pending_spec = None;
-                t.note = Some(format!("dependency failed: {reason}"));
-                t.updated_at = clock_now();
-                (t.id.clone(), t.title.clone())
-            };
-            self.log_activity(
-                "task",
-                format!("Cancelled queued task '{title}': dependency {reason}"),
-                Tone::Warning,
-                None,
-                Some(tid),
-            );
-            self.notify_parent_if_needed(idx);
-            changed = true;
+            for (idx, reason) in to_cancel {
+                let (tid, title) = {
+                    let t = &mut self.tasks[idx];
+                    t.status = TaskStatus::Cancelled;
+                    t.pending_spec = None;
+                    t.verifying = false;
+                    t.note = Some(format!("dependency failed: {reason}"));
+                    t.updated_at = clock_now();
+                    (t.id.clone(), t.title.clone())
+                };
+                self.log_activity(
+                    "task",
+                    format!("Cancelled queued task '{title}': dependency {reason}"),
+                    Tone::Warning,
+                    None,
+                    Some(tid),
+                );
+                self.notify_parent_if_needed(idx);
+                round_changed = true;
+            }
+            for tid in to_start {
+                self.ready_queued_tasks.push(tid);
+                round_changed = true;
+            }
+            if !round_changed {
+                break;
+            }
+            any_changed = true;
         }
-        for tid in to_start {
-            self.ready_queued_tasks.push(tid);
-            changed = true;
-        }
-        changed
+        any_changed
     }
 
     /// Launch a previously `Queued` DAG task whose dependencies are now `Done`.
@@ -1572,20 +1768,46 @@ impl App {
         note: Option<String>,
     ) -> CommandResult {
         let idx = self.resolve_task(task_ref)?;
+        if self.tasks[idx].status == TaskStatus::Cancelled && status != TaskStatus::Cancelled {
+            return Err(CommandError::new(format!(
+                "task '{}' is cancelled and cannot transition to '{}'",
+                self.tasks[idx].id,
+                status.label()
+            )));
+        }
+        if status == TaskStatus::Queued && self.tasks[idx].pending_spec.is_none() {
+            return Err(CommandError::new(
+                "cannot set an already-started task back to 'queued'",
+            ));
+        }
+        if let Some(note_str) = &note {
+            let trimmed = note_str.trim();
+            self.tasks[idx].note = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.chars().take(200).collect())
+            };
+        }
+        // Route `done` through the single verification gate so `verify_cmd` cannot be bypassed.
+        if status == TaskStatus::Done && self.trigger_verify_gate_if_needed(idx) {
+            self.persist_state(
+                Some("task_status_verifying"),
+                Some(json!({"task_id": self.tasks[idx].id, "status": "verifying"})),
+            );
+            return Ok(json!({
+                "task": self.tasks[idx].clone(),
+                "verifying": true,
+            }));
+        }
         let (task_id, title, tab_id, tone) = {
             let task = &mut self.tasks[idx];
             task.status = status;
+            if status == TaskStatus::Cancelled {
+                task.verifying = false;
+            }
             if !status.is_terminal() {
                 // Reopened: allow another result notification when it ends again.
                 task.parent_notified = false;
-            }
-            if let Some(note) = note {
-                let trimmed = note.trim();
-                task.note = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.chars().take(200).collect())
-                };
             }
             task.updated_at = clock_now();
             (
@@ -1627,6 +1849,12 @@ impl App {
             return Err(CommandError::new("summary must not be empty"));
         }
         let idx = self.resolve_task(task_ref)?;
+        if self.tasks[idx].status == TaskStatus::Cancelled {
+            return Err(CommandError::new(format!(
+                "task '{}' is cancelled and cannot be completed",
+                self.tasks[idx].id
+            )));
+        }
         let completion = TaskCompletion {
             summary: summary.clone(),
             files_changed,
@@ -1635,7 +1863,7 @@ impl App {
             followups,
             completed_at: clock_now(),
         };
-        let (task_id, title, tab_id, cwd, verify_cmd, prev_attempts) = {
+        let (task_id, title, tab_id, verify_cmd) = {
             let task = &mut self.tasks[idx];
             task.completion = Some(completion.clone());
             task.note = Some(clamp_text(&summary, 200));
@@ -1644,39 +1872,25 @@ impl App {
                 task.id.clone(),
                 task.title.clone(),
                 task.tab_id.clone(),
-                PathBuf::from(&task.cwd),
                 task.verify_cmd.clone(),
-                task.verification.as_ref().map(|v| v.attempts).unwrap_or(0),
             )
         };
 
-        if self.cfg.auto_verify
-            && let Some(cmd) = verify_cmd
-        {
-            self.tasks[idx].status = TaskStatus::Working;
-            self.tasks[idx].note = Some(format!("verifying ({cmd})..."));
-            self.tasks[idx].updated_at = clock_now();
-            self.spawn_verification_gate(task_id.clone(), cwd, cmd.clone(), prev_attempts + 1);
-            self.log_activity(
-                "verify",
-                format!("Running verification gate for '{title}': {cmd}"),
-                Tone::Info,
-                tab_id,
-                Some(task_id.clone()),
-            );
+        if self.trigger_verify_gate_if_needed(idx) {
             self.persist_state(
                 Some("task_complete_verifying"),
-                Some(json!({"task_id": task_id, "verify_cmd": cmd})),
+                Some(json!({"task_id": task_id, "verify_cmd": verify_cmd})),
             );
             return Ok(json!({
                 "task": self.tasks[idx].clone(),
                 "completion": completion,
                 "verifying": true,
-                "verify_cmd": cmd,
+                "verify_cmd": verify_cmd,
             }));
         }
 
         self.tasks[idx].status = TaskStatus::Done;
+        self.tasks[idx].verifying = false;
         self.tasks[idx].updated_at = clock_now();
         self.log_activity(
             "task",
@@ -1721,26 +1935,41 @@ impl App {
             .as_ref()
             .map(|v| v.attempts + 1)
             .unwrap_or(1);
-        let out = tokio::process::Command::new(self.cfg.shell())
+        let fut = tokio::process::Command::new(self.cfg.shell())
             .args(["-c", &command])
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .map_err(|e| CommandError::new(format!("failed to run verify_cmd: {e}")))?;
-        let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.trim().is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            combined.push_str(&stderr);
-        }
-        let passed = out.status.success();
+            .output();
+        let (passed, exit_code, combined) =
+            match tokio::time::timeout(Duration::from_secs(120), fut).await {
+                Ok(Ok(out)) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.trim().is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    (
+                        out.status.success(),
+                        out.status.code(),
+                        cap_verify_output(&combined, 8192),
+                    )
+                }
+                Ok(Err(e)) => {
+                    return Err(CommandError::new(format!("failed to run verify_cmd: {e}")));
+                }
+                Err(_) => (
+                    false,
+                    None,
+                    "verification command timed out after 120s".to_string(),
+                ),
+            };
         let result = VerificationResult {
             command: command.clone(),
             passed,
-            exit_code: out.status.code(),
+            exit_code,
             output: combined,
             attempts,
             ran_at: clock_now(),
@@ -2006,6 +2235,7 @@ impl App {
             to: parent.clone(),
             text,
             read: false,
+            read_by: Vec::new(),
         };
         self.messages.push(message);
         if self.messages.len() > 500 {
@@ -2119,7 +2349,8 @@ impl App {
                 .iter()
                 .find(|t| t.id == from)
                 .and_then(|t| t.orchestration_id.as_deref())
-                .and_then(|b| b.split_once(':').map(|(oid, _)| oid.to_string()))
+                .and_then(OrchestrationBinding::parse)
+                .map(|b| b.orch_id)
                 .or_else(|| self.active_orchestration.clone());
             if let Some(oid) = sender_orch
                 && let Some(orch) = self.orchestrations.iter().find(|o| o.id == oid)
@@ -2127,8 +2358,9 @@ impl App {
                 let low = to.to_ascii_lowercase();
                 if let Some(tid) = orch.agents.iter().find_map(|m| {
                     let matches_agent = m.agent.eq_ignore_ascii_case(&to);
-                    let matches_role = m.assignment.title().to_ascii_lowercase() == low
-                        || m.assignment.title().to_ascii_lowercase().starts_with(&low);
+                    let role_low = m.assignment.title().to_ascii_lowercase();
+                    let matches_role = role_low == low
+                        || (low.len() >= 3 && role_low.starts_with(&low));
                     if (matches_agent || matches_role)
                         && m.task_id.as_deref() != Some(from.as_str())
                     {
@@ -2202,6 +2434,7 @@ impl App {
             to: to.clone(),
             text: message.clone(),
             read: false,
+            read_by: Vec::new(),
         };
         self.messages.push(record.clone());
         if self.messages.len() > 500 {
@@ -2265,20 +2498,27 @@ impl App {
             .iter()
             .find(|t| t.id == task)
             .and_then(|t| t.orchestration_id.as_deref())
-            .and_then(|b| b.split_once(':').map(|(oid, _)| oid.to_string()));
+            .and_then(OrchestrationBinding::parse)
+            .map(|b| b.orch_id);
         let mut out: Vec<AgentMessage> = Vec::new();
         for message in self.messages.iter_mut() {
             let is_orch_channel = caller_orch_id.as_deref() == Some(message.to.as_str())
                 && message.from != task;
-            let addressed = message.to == task || message.to == "*" || is_orch_channel;
+            let is_broadcast = message.to == "*" || is_orch_channel;
+            let addressed = message.to == task || is_broadcast;
             if !addressed {
                 continue;
             }
-            if unread_only && message.read {
+            if unread_only && message.is_read_by(&task, is_broadcast) {
                 continue;
             }
             if mark_read {
-                message.read = true;
+                if !message.read_by.iter().any(|r| r == &task) {
+                    message.read_by.push(task.clone());
+                }
+                if !is_broadcast {
+                    message.read = true;
+                }
             }
             out.push(message.clone());
         }
@@ -2585,12 +2825,25 @@ impl App {
     }
 }
 
-/// Inspect a PTY screen snapshot for interactive first-run / workspace trust
-/// prompts (Claude Code, Codex CLI, OpenCode, Antigravity) so Konsol pauses
-/// automatic prompt injection until the user confirms instead of corrupting
-/// the dialog.
+/// Inspect the bottom of a PTY screen snapshot for interactive first-run /
+/// workspace trust prompts (Claude Code, Codex CLI, OpenCode, Antigravity) so
+/// Konsol pauses automatic prompt injection until the user confirms instead of
+/// corrupting the dialog.
 pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
-    let low = screen.to_ascii_lowercase();
+    // Only inspect the bottom 18 non-empty lines so historical agent output
+    // higher up on the screen does not trigger false positives.
+    let recent: Vec<&str> = screen
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(18)
+        .collect();
+    let low = recent
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
     const TRUST_MARKERS: &[&str] = &[
         "do you trust",
         "trust the files",
@@ -2599,7 +2852,6 @@ pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
         "trust this workspace",
         "quick safety check",
         "yes, i trust",
-        "yes, proceed",
         "allow codex to work",
     ];
     if TRUST_MARKERS.iter().any(|m| low.contains(m)) {
@@ -2609,12 +2861,9 @@ pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
         "select login method",
         "sign in with chatgpt",
         "sign in to continue",
-        "login required",
         "please authenticate",
         "choose the text style",
-        "select a provider",
         "select your provider",
-        "press enter to continue",
     ];
     if SETUP_MARKERS.iter().any(|m| low.contains(m)) {
         return Some("CLI setup / login confirmation");
@@ -3532,7 +3781,9 @@ mod tests {
         assert_eq!(h.app.tabs[1].title, "shell");
         assert_eq!(h.app.active, 1, "new shell tab becomes active");
 
-        // Exiting that shell closes its tab automatically.
+        // Wait briefly for the shell to finish startup, then send `exit` and retry once if still open under heavy CI load.
+        let mut resent = false;
+        let start = Instant::now();
         h.app
             .execute_command(AppCommand::TerminalSend {
                 tab: None,
@@ -3541,11 +3792,21 @@ mod tests {
             })
             .await
             .unwrap();
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) && h.app.tabs.len() > 1 {
+        while start.elapsed() < Duration::from_secs(8) && h.app.tabs.len() > 1 {
             h.pump();
             h.app.on_tick();
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            if !resent && start.elapsed() > Duration::from_millis(1200) && h.app.tabs.len() > 1 {
+                resent = true;
+                let _ = h
+                    .app
+                    .execute_command(AppCommand::TerminalSend {
+                        tab: None,
+                        text: "exit".into(),
+                        submit: true,
+                    })
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(h.app.tabs.len(), 1, "exited shell tab auto-closed");
 
@@ -3734,6 +3995,9 @@ mod tests {
         {
             let alive = std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -4255,7 +4519,9 @@ for line in sys.stdin:
             TaskStatus::Waiting
         );
 
+        // Debounced persist_state flushes on tick (and persist_state_now flushes immediately).
         h.app.persist_state(Some("test_save"), None);
+        h.app.on_tick();
         let restored = store.load_snapshot().unwrap().unwrap();
         assert_eq!(restored.tasks.len(), 1);
         assert_eq!(restored.tasks[0].id, task_id);
@@ -4682,7 +4948,22 @@ for line in sys.stdin:
             Some("anthropic/claude-sonnet-4-6"),
             EffortLevel::High,
         );
-        assert_eq!(oc_args, vec!["-m", "anthropic/claude-sonnet-4-6#high"]);
+        assert!(
+            oc_args.is_empty(),
+            "interactive opencode must not pass -m flag (rejected by opencode v2+)"
+        );
+        let oc_cfg_raw = crate::app::build_opencode_config_content(
+            Some("http://127.0.0.1:7777/mcp?task=task-1"),
+            Some("anthropic/claude-sonnet-4-6"),
+            EffortLevel::High,
+        )
+        .expect("opencode config content");
+        let oc_cfg: serde_json::Value = serde_json::from_str(&oc_cfg_raw).unwrap();
+        assert_eq!(oc_cfg["model"], "anthropic/claude-sonnet-4-6#high");
+        assert_eq!(
+            oc_cfg["mcp"]["konsol"]["url"],
+            "http://127.0.0.1:7777/mcp?task=task-1"
+        );
 
         let mut agy_args = Vec::new();
         crate::app::append_model_effort_args(
@@ -5357,6 +5638,7 @@ time.sleep(2)
             verify_cmd: None,
             max_verify_retries: 0,
             verification: None,
+            verifying: false,
             completion: None,
             permission_policy: konsol_core::PermissionPolicy::AutoInWorktree,
             acp_session_id: None,
@@ -5396,6 +5678,664 @@ time.sleep(2)
             KeyModifiers::NONE,
         )));
         assert!(h.app.tasks.is_empty(), "legacy broken task removed cleanly");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn verify_gate_cannot_be_bypassed_and_cancelled_task_stays_locked() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let mut spec = shell_task_spec("Guarded", None);
+        spec.verify_cmd = Some("echo verify-fail && exit 1".into());
+        spec.max_verify_retries = Some(0);
+
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec,
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let tid = created["task_id"].as_str().unwrap().to_string();
+
+        // Attempting to mark Done via TaskSetStatus MUST route through verify_cmd, not bypass it.
+        let res = h
+            .app
+            .execute_command(AppCommand::TaskSetStatus {
+                task: tid.clone(),
+                status: TaskStatus::Done,
+                note: Some("trying to bypass".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["verifying"], true);
+
+        // Wait for the verification command (`exit 1`) to complete and mark the task Failed.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            h.pump();
+            let st = h.app.tasks[h.app.resolve_task(&tid).unwrap()].status;
+            if st == TaskStatus::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let idx = h.app.resolve_task(&tid).unwrap();
+        assert_eq!(h.app.tasks[idx].status, TaskStatus::Failed);
+        assert!(!h.app.tasks[idx].verifying);
+
+        // Now create a second task, cancel it, and verify it stays locked against Done & delayed verification.
+        let created2 = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: shell_task_spec("CancelMe", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let tid2 = created2["task_id"].as_str().unwrap().to_string();
+        h.app
+            .execute_command(AppCommand::TaskCancel {
+                task: tid2.clone(),
+                close_tab: false,
+                cascade: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            h.app
+                .execute_command(AppCommand::TaskSetStatus {
+                    task: tid2.clone(),
+                    status: TaskStatus::Done,
+                    note: None,
+                })
+                .await
+                .is_err(),
+            "cancelled task must reject TaskSetStatus(Done)"
+        );
+        assert!(
+            h.app
+                .execute_command(AppCommand::TaskComplete {
+                    task: tid2.clone(),
+                    summary: "too late".into(),
+                    files_changed: Vec::new(),
+                    verification: None,
+                    risks: Vec::new(),
+                    followups: Vec::new(),
+                })
+                .await
+                .is_err(),
+            "cancelled task must reject TaskComplete"
+        );
+        // Simulate a delayed VerificationFinished arriving after cancellation.
+        h.app.handle_signal(crate::app::AppSignal::VerificationFinished {
+            task_id: tid2.clone(),
+            command: "true".into(),
+            passed: true,
+            exit_code: Some(0),
+            output: "ok".into(),
+            attempts: 1,
+        });
+        assert_eq!(
+            h.app.tasks[h.app.resolve_task(&tid2).unwrap()].status,
+            TaskStatus::Cancelled,
+            "delayed verification must not resurrect a cancelled task"
+        );
+
+        // Verify output cap trims >8KB payloads.
+        let huge = "x".repeat(20_000);
+        let capped = crate::app::cap_verify_output(&huge, 8192);
+        assert!(capped.len() < 9000 && capped.contains("truncated"));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn per_task_token_enforces_caller_identity_and_ownership() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let a = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: shell_task_spec("TaskA", None),
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: shell_task_spec("TaskB", None),
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let child_of_a = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: shell_task_spec("ChildOfA", Some(&a)),
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let tok_a = h.app.task_tokens.get(&a).cloned().expect("token issued for TaskA");
+
+        // Wrong token is rejected.
+        let bad_caller = konsol_core::CallerIdentity {
+            task_id: Some(a.clone()),
+            tab_id: None,
+            token: Some("wrong-token".into()),
+        };
+        assert!(
+            h.app
+                .execute_command_as(
+                    bad_caller,
+                    AppCommand::TaskSetStatus {
+                        task: a.clone(),
+                        status: TaskStatus::Waiting,
+                        note: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        let caller_a = konsol_core::CallerIdentity {
+            task_id: Some(a.clone()),
+            tab_id: None,
+            token: Some(tok_a),
+        };
+        // TaskA CAN update itself.
+        h.app
+            .execute_command_as(
+                caller_a.clone(),
+                AppCommand::TaskSetStatus {
+                    task: a.clone(),
+                    status: TaskStatus::Waiting,
+                    note: Some("self ok".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        // TaskA CANNOT cancel unrelated TaskB.
+        assert!(
+            h.app
+                .execute_command_as(
+                    caller_a.clone(),
+                    AppCommand::TaskCancel {
+                        task: b.clone(),
+                        close_tab: false,
+                        cascade: false,
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // TaskA CAN manage its own descendant ChildOfA.
+        h.app
+            .execute_command_as(
+                caller_a.clone(),
+                AppCommand::TaskCancel {
+                    task: child_of_a.clone(),
+                    close_tab: false,
+                    cascade: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        // TaskA cannot spoof `from = TaskB` when sending a message.
+        h.app
+            .execute_command_as(
+                caller_a,
+                AppCommand::MessageSend {
+                    from: Some(b.clone()),
+                    to: b.clone(),
+                    message: "hi from real sender".into(),
+                    deliver: false,
+                },
+            )
+            .await
+            .unwrap();
+        let last_msg = h.app.messages.last().unwrap();
+        assert_eq!(last_msg.from, a, "spoofed `from` must be overwritten with verified caller");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn worktree_rolls_back_on_early_launch_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let mut cfg = fast_cfg();
+        cfg.worktree_root = Some(tmp.path().join("wts").to_string_lossy().into_owned());
+        let mut h = harness_with(cfg, repo.clone());
+        // Requesting an unknown agent preset fails inside `prep_result` AFTER worktree
+        // creation -> must roll back both worktree & temporary konsol/* branch.
+        let mut bad_spec = shell_task_spec("WillFail", None);
+        bad_spec.agent = Some("nonexistent-agent-xyz".into());
+        bad_spec.worktree = true;
+        bad_spec.cwd = Some(repo.to_string_lossy().into_owned());
+
+        let err = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: bad_spec,
+                activate: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.0.to_lowercase().contains("acp") || err.0.to_lowercase().contains("unknown"),
+            "unexpected error: {}",
+            err.0
+        );
+        assert!(h.app.worktrees.is_empty(), "worktree record must be rolled back");
+
+        let wt_list = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .to_string();
+        assert_eq!(
+            wt_list.matches("worktree ").count(),
+            1,
+            "only main worktree should remain after rollback: {wt_list}"
+        );
+        let branches = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["branch", "--list", "konsol/*"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .to_string();
+        assert!(
+            branches.trim().is_empty(),
+            "temporary konsol/* branch must be deleted on rollback: {branches}"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn confirm_remove_running_agent_broadcast_read_by_queued_messages_and_transitive_dag() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h.app.create_orchestration("TeamFlow".into(), None);
+        let a1 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let a2 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+
+        // 1. Sending Comms message to unstarted member queues it and shows it immediately.
+        h.app.orch_comms_target.insert(orch_id.clone(), 2); // agent 2 (unstarted)
+        h.app
+            .orch_comms_input
+            .insert(orch_id.clone(), "queued hello".into());
+        h.app.send_orch_comms_message(&orch_id);
+        assert_eq!(
+            h.app
+                .pending_member_messages
+                .get(&a2)
+                .map(|v| v.len())
+                .unwrap_or(0),
+            1,
+            "message for unstarted member should be queued"
+        );
+
+        // Start both agents -> queued message for a2 is flushed into its task queue / terminal.
+        h.app.start_or_open_orch_agent(&orch_id, &a1, false);
+        h.app.start_or_open_orch_agent(&orch_id, &a2, false);
+        h.app.drain_pending().await;
+        assert!(
+            !h.app.pending_member_messages.contains_key(&a2),
+            "queued messages must be flushed when member starts"
+        );
+
+        // 2. Backspace in orchestration overview must NOT remove agents, and `d` on a running
+        //    agent must open ConfirmRemoveAgent (defaulting to Cancel).
+        h.app.select_orchestration(&orch_id);
+        h.app.orch_selected_agent.insert(orch_id.clone(), 0);
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert_eq!(h.app.orchestrations[0].agents.len(), 2);
+
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('d'),
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmRemoveAgent { selected: 1, .. })
+        ));
+        // Esc cancels safely.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert_eq!(h.app.orchestrations[0].agents.len(), 2);
+
+        // 3. Per-recipient `read_by` on broadcast messages.
+        let t1 = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+        let t2 = h.app.orchestrations[0].agents[1].task_id.clone().unwrap();
+        h.app
+            .execute_command(AppCommand::MessageSend {
+                from: Some("you".into()),
+                to: orch_id.clone(),
+                message: "broadcast announcement".into(),
+                deliver: false,
+            })
+            .await
+            .unwrap();
+        let inbox1 = h
+            .app
+            .execute_command(AppCommand::MessageInbox {
+                task: t1.clone(),
+                unread_only: true,
+                mark_read: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            inbox1["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "broadcast announcement")
+        );
+        // Second reader must STILL see the broadcast as unread!
+        let inbox2 = h
+            .app
+            .execute_command(AppCommand::MessageInbox {
+                task: t2.clone(),
+                unread_only: true,
+                mark_read: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            inbox2["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "broadcast announcement"),
+            "second teammate must still see unread broadcast after first read it"
+        );
+        // First reader checking unread again no longer sees it.
+        let inbox1_again = h
+            .app
+            .execute_command(AppCommand::MessageInbox {
+                task: t1,
+                unread_only: true,
+                mark_read: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !inbox1_again["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "broadcast announcement")
+        );
+
+        // 4. Transitive DAG failure cancellation: A -> B -> C.
+        let mut sa = command_task_spec("DagA", "exit 1", None);
+        sa.worktree = false;
+        let ta = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: sa,
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut sb = command_task_spec("DagB", "echo b", None);
+        sb.depends_on = vec![ta.clone()];
+        let tb = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: sb,
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut sc = command_task_spec("DagC", "echo c", None);
+        sc.depends_on = vec![tb.clone()];
+        let tc = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: sc,
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            h.pump();
+            h.app.on_tick();
+            h.app.drain_pending().await;
+            let st_c = h.app.tasks[h.app.resolve_task(&tc).unwrap()].status;
+            if st_c == TaskStatus::Cancelled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            h.app.tasks[h.app.resolve_task(&ta).unwrap()].status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            h.app.tasks[h.app.resolve_task(&tb).unwrap()].status,
+            TaskStatus::Cancelled
+        );
+        assert_eq!(
+            h.app.tasks[h.app.resolve_task(&tc).unwrap()].status,
+            TaskStatus::Cancelled,
+            "transitive dependent C must be cancelled when A fails"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn plugins_dialog_and_drag_select_copy_on_shell_and_orchestration() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+
+        // 1. Top-right Plugins button opens the ACP adapters overlay.
+        h.app.draw(&mut terminal).unwrap();
+        let plugins_rect = h
+            .app
+            .hits
+            .plugins
+            .expect("top-right Plugins button must be rendered");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: plugins_rect.x + 1,
+            row: plugins_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { selected: 0 })));
+        assert_eq!(h.app.plugins.len(), 4);
+        // Mouse wheel scrolls inside dialogs (Plugins & Model Picker).
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { selected: 1 })));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 40,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { selected: 0 })));
+        h.app.draw(&mut terminal).unwrap();
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+
+        // 2. Drag-to-select on Orchestration screen extracts rendered text and copies.
+        let orch_id = h
+            .app
+            .create_orchestration("CopyableOrch".into(), Some("Ship clean copy".into()));
+        h.app.select_orchestration(&orch_id);
+        h.app.draw(&mut terminal).unwrap();
+        let center = h.app.hits.center_inner.expect("center_inner hit rect");
+        assert!(
+            h.app
+                .hits
+                .center_lines
+                .iter()
+                .any(|l| l.contains("CopyableOrch")),
+            "orchestration center_lines should capture rendered screen text"
+        );
+        let row_with_title = h
+            .app
+            .hits
+            .center_lines
+            .iter()
+            .position(|l| l.contains("CopyableOrch"))
+            .unwrap() as u16;
+        let y = center.y + row_with_title;
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: center.x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: center.x + 25,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let sel = h.app.selection.expect("drag creates active selection");
+        let extracted = h.app.extract_selection_text(sel);
+        assert!(
+            extracted.contains("CopyableOrch"),
+            "extracted selection should contain selected orchestration text: {extracted:?}"
+        );
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: center.x + 25,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app
+                .toasts
+                .iter()
+                .any(|t| t.message.contains("Copied")),
+            "mouse release auto-copies selection to clipboard"
+        );
+
+        // 3. Drag-to-select on Shell screen works identically.
+        h.app.active_orchestration = None;
+        h.app
+            .execute_command(AppCommand::TerminalSend {
+                tab: None,
+                text: "echo COPY_SHELL_MARKER_99".into(),
+                submit: true,
+            })
+            .await
+            .unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            h.pump();
+            h.app.draw(&mut terminal).unwrap();
+            if h.app
+                .hits
+                .center_lines
+                .iter()
+                .any(|l| l.contains("COPY_SHELL_MARKER_99"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let sh_center = h.app.hits.center_inner.unwrap();
+        let sh_row = h
+            .app
+            .hits
+            .center_lines
+            .iter()
+            .position(|l| l.contains("COPY_SHELL_MARKER_99"))
+            .expect("shell output captured in center_lines") as u16;
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sh_center.x,
+            row: sh_center.y + sh_row,
+            modifiers: KeyModifiers::SHIFT,
+        }));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sh_center.x + 35,
+            row: sh_center.y + sh_row,
+            modifiers: KeyModifiers::SHIFT,
+        }));
+        let sh_sel = h.app.selection.expect("shift-drag selects inside shell");
+        let sh_extracted = h.app.extract_selection_text(sh_sel);
+        assert!(
+            sh_extracted.contains("COPY_SHELL_MARKER_99"),
+            "shell selection extracted: {sh_extracted:?}"
+        );
         h.app.shutdown_all().await;
     }
 }

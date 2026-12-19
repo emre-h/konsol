@@ -4,9 +4,9 @@
 use std::time::{Duration, Instant};
 
 use konsol_core::{
-    ActionSpec, AppCommand, CommandBus, EffortLevel, PermissionDecision, PermissionPolicy,
-    RuntimeKind, SendMode, Side, TabSpec, TaskRole, TaskScope, TaskSpec, TaskStatus, Tone, Widget,
-    WidgetBody, WidgetPatch,
+    ActionSpec, AppCommand, CallerIdentity, CommandBus, EffortLevel, PermissionDecision,
+    PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, TaskRole, TaskScope, TaskSpec,
+    TaskStatus, Tone, Widget, WidgetBody, WidgetPatch,
 };
 
 use regex::Regex;
@@ -16,14 +16,9 @@ use serde_json::{Value, json};
 
 use crate::protocol::{RpcError, ToolCallResult};
 
-/// Identity inferred from the MCP HTTP request (`/mcp?task=...&tab=...` or
-/// `X-Konsol-Task-Id` / `X-Konsol-Tab-Id` headers). Allows workers to omit
-/// repetitive self-identifying arguments.
-#[derive(Debug, Clone, Default)]
-pub struct CallerContext {
-    pub task_id: Option<String>,
-    pub tab_id: Option<String>,
-}
+/// Identity inferred from the MCP HTTP request (`/mcp?task=...&tab=...&token=...`
+/// or `X-Konsol-Task-Id` / `X-Konsol-Tab-Id` / `X-Konsol-Token` headers).
+pub type CallerContext = CallerIdentity;
 
 fn yes() -> bool {
     true
@@ -33,8 +28,12 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, RpcError> {
     serde_json::from_value(args).map_err(|e| RpcError::InvalidParams(e.to_string()))
 }
 
-async fn run(bus: &CommandBus, command: AppCommand) -> Result<ToolCallResult, RpcError> {
-    match bus.call(command).await {
+async fn run_as(
+    bus: &CommandBus,
+    caller: &CallerContext,
+    command: AppCommand,
+) -> Result<ToolCallResult, RpcError> {
+    match bus.call_as(caller.clone(), command).await {
         Ok(value) => Ok(ToolCallResult::ok(value)),
         Err(err) => Ok(ToolCallResult::error(err.to_string())),
     }
@@ -394,11 +393,12 @@ pub async fn call_tool(
     }
 
     match name {
-        "konsol_get_state" => run(bus, AppCommand::Snapshot).await,
+        "konsol_get_state" => run_as(bus, caller, AppCommand::Snapshot).await,
         "ui_add_widget" => {
             let a: UiAddWidgetArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::UiAddWidget {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     side: a.side,
@@ -414,8 +414,9 @@ pub async fn call_tool(
                     "ui_update_widget needs at least one of title, subtitle or body".into(),
                 ));
             }
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::UiUpdateWidget {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     side: a.side,
@@ -431,8 +432,9 @@ pub async fn call_tool(
         }
         "ui_remove_widget" => {
             let a: UiRemoveWidgetArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::UiRemoveWidget {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     side: a.side,
@@ -443,8 +445,9 @@ pub async fn call_tool(
         }
         "ui_clear_panel" => {
             let a: UiClearPanelArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::UiClearPanel {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     side: a.side,
@@ -455,8 +458,9 @@ pub async fn call_tool(
         }
         "ui_set_panel_title" => {
             let a: UiSetPanelTitleArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::UiSetPanelTitle {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     side: a.side,
@@ -467,8 +471,9 @@ pub async fn call_tool(
         }
         "action_invoke" => {
             let a: ActionInvokeArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::ActionInvoke {
                     action_id: a.action_id,
                 },
@@ -482,8 +487,9 @@ pub async fn call_tool(
                     .ok_or_else(|| RpcError::InvalidParams(format!("unknown level '{raw}'")))?,
                 None => Tone::Info,
             };
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::Notify {
                     message: a.message,
                     level,
@@ -498,8 +504,9 @@ pub async fn call_tool(
                     "tab_create accepts either command or agent, not both".into(),
                 ));
             }
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TabCreate {
                     spec: TabSpec {
                         title: a.title,
@@ -514,12 +521,13 @@ pub async fn call_tool(
         }
         "tab_select" => {
             let a: TabSelectArgs = parse(args)?;
-            run(bus, AppCommand::TabSelect { tab: a.tab }).await
+            run_as(bus, caller, AppCommand::TabSelect { tab: a.tab }).await
         }
         "tab_rename" => {
             let a: TabRenameArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TabRename {
                     tab: a.tab,
                     title: a.title,
@@ -529,13 +537,14 @@ pub async fn call_tool(
         }
         "tab_close" => {
             let a: TabCloseArgs = parse(args)?;
-            run(bus, AppCommand::TabClose { tab: a.tab }).await
+            run_as(bus, caller, AppCommand::TabClose { tab: a.tab }).await
         }
-        "tab_list" => run(bus, AppCommand::TabList).await,
+        "tab_list" => run_as(bus, caller, AppCommand::TabList).await,
         "terminal_send" => {
             let a: TerminalSendArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TerminalSend {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     text: a.text,
@@ -546,8 +555,9 @@ pub async fn call_tool(
         }
         "terminal_key" => {
             let a: TerminalKeyArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TerminalKey {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     key: a.key,
@@ -557,8 +567,9 @@ pub async fn call_tool(
         }
         "terminal_read" => {
             let a: TerminalReadArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TerminalRead {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     include_scrollback: a.include_scrollback,
@@ -572,12 +583,13 @@ pub async fn call_tool(
             if a.tab.is_none() {
                 a.tab = caller.tab_id.clone();
             }
-            terminal_wait(bus, a).await
+            terminal_wait(bus, caller, a).await
         }
         "terminal_interrupt" => {
             let a: TerminalInterruptArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TerminalInterrupt {
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                 },
@@ -590,7 +602,7 @@ pub async fn call_tool(
                 spec.parent = caller.task_id.clone();
             }
             let activate = spec.activate.unwrap_or(false);
-            run(bus, AppCommand::TaskCreate { spec, activate }).await
+            run_as(bus, caller, AppCommand::TaskCreate { spec, activate }).await
         }
         "task_orchestrate" => {
             let mut a: TaskOrchestrateArgs = parse(args)?;
@@ -601,8 +613,9 @@ pub async fn call_tool(
                     }
                 }
             }
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TaskOrchestrate {
                     tasks: a.tasks,
                     activate: a.activate,
@@ -610,10 +623,10 @@ pub async fn call_tool(
             )
             .await
         }
-        "task_list" => run(bus, AppCommand::TaskList).await,
+        "task_list" => run_as(bus, caller, AppCommand::TaskList).await,
         "task_get" => {
             let a: TaskGetArgs = parse(args)?;
-            run(bus, AppCommand::TaskGet { task: a.task }).await
+            run_as(bus, caller, AppCommand::TaskGet { task: a.task }).await
         }
         "task_send" => {
             let a: TaskSendArgs = parse(args)?;
@@ -625,8 +638,9 @@ pub async fn call_tool(
                 })?,
                 None => SendMode::Auto,
             };
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TaskSend {
                     task: a.task,
                     text: a.text,
@@ -638,12 +652,13 @@ pub async fn call_tool(
         }
         "task_interrupt" => {
             let a: TaskInterruptArgs = parse(args)?;
-            run(bus, AppCommand::TaskInterrupt { task: a.task }).await
+            run_as(bus, caller, AppCommand::TaskInterrupt { task: a.task }).await
         }
         "task_cancel" => {
             let a: TaskCancelArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TaskCancel {
                     task: a.task,
                     close_tab: a.close_tab,
@@ -688,12 +703,16 @@ pub async fn call_tool(
                 model: a.model,
                 effort: a.effort,
                 orchestration_id: None,
+                resume_session_id: None,
             };
             let created = match bus
-                .call(AppCommand::TaskCreate {
-                    spec,
-                    activate: false,
-                })
+                .call_as(
+                    caller.clone(),
+                    AppCommand::TaskCreate {
+                        spec,
+                        activate: false,
+                    },
+                )
                 .await
             {
                 Ok(v) => v,
@@ -711,7 +730,7 @@ pub async fn call_tool(
             }
             let task_ref = created["task_id"].as_str().unwrap_or_default().to_string();
             let timeout = a.timeout_ms.unwrap_or(300_000).clamp(1_000, 3_600_000);
-            let mut result = wait_for_task(bus, &task_ref, timeout).await?;
+            let mut result = wait_for_task(bus, caller, &task_ref, timeout).await?;
             if let Some(obj) = result.structured.as_mut().and_then(Value::as_object_mut) {
                 obj.insert("task_id".into(), created["task_id"].clone());
                 obj.insert("tab_id".into(), created["tab_id"].clone());
@@ -723,7 +742,7 @@ pub async fn call_tool(
         "task_wait" => {
             let a: TaskWaitArgs = parse(args)?;
             let timeout = a.timeout_ms.unwrap_or(300_000).clamp(1_000, 3_600_000);
-            return wait_for_task(bus, &a.task, timeout).await;
+            return wait_for_task(bus, caller, &a.task, timeout).await;
         }
         "task_set_status" => {
             let a: TaskSetStatusArgs = parse(args)?;
@@ -745,8 +764,9 @@ pub async fn call_tool(
                     a.status
                 ))
             })?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TaskSetStatus {
                     task,
                     status,
@@ -769,8 +789,9 @@ pub async fn call_tool(
                         "task_complete requires `task` (or a per-task MCP URL)".into(),
                     )
                 })?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TaskComplete {
                     task,
                     summary: a.summary,
@@ -796,8 +817,9 @@ pub async fn call_tool(
                         "task_verify requires `task` (or a per-task MCP URL)".into(),
                     )
                 })?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::TaskVerify {
                     task,
                     command: a.command,
@@ -807,8 +829,9 @@ pub async fn call_tool(
         }
         "permission_list" => {
             let a: PermissionListArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::PermissionList {
                     pending_only: a.pending_only,
                 },
@@ -823,8 +846,9 @@ pub async fn call_tool(
                     a.decision
                 ))
             })?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::PermissionRespond {
                     request_id: a.request_id,
                     decision,
@@ -834,8 +858,9 @@ pub async fn call_tool(
         }
         "message_send" => {
             let a: MessageSendArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::MessageSend {
                     from: a.from.or_else(|| caller.task_id.clone()),
                     to: a.to,
@@ -859,8 +884,9 @@ pub async fn call_tool(
                         "message_inbox requires `task` (or a per-task MCP URL)".into(),
                     )
                 })?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::MessageInbox {
                     task,
                     unread_only: a.unread_only,
@@ -871,8 +897,9 @@ pub async fn call_tool(
         }
         "worktree_create" => {
             let a: WorktreeCreateArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::WorktreeCreate {
                     repo: a.repo,
                     name: a.name,
@@ -883,12 +910,13 @@ pub async fn call_tool(
         }
         "worktree_list" => {
             let a: WorktreeListArgs = parse(args)?;
-            run(bus, AppCommand::WorktreeList { repo: a.repo }).await
+            run_as(bus, caller, AppCommand::WorktreeList { repo: a.repo }).await
         }
         "worktree_remove" => {
             let a: WorktreeRemoveArgs = parse(args)?;
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::WorktreeRemove {
                     path: a.path,
                     force: a.force,
@@ -906,8 +934,9 @@ pub async fn call_tool(
                     None
                 }
             });
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::WorktreeMerge {
                     path: a.path,
                     task,
@@ -928,8 +957,9 @@ pub async fn call_tool(
                     None
                 }
             });
-            run(
+            run_as(
                 bus,
+                caller,
                 AppCommand::GitDiff {
                     path: a.path,
                     task,
@@ -946,15 +976,19 @@ pub async fn call_tool(
 /// the timeout expires. Used by `task_wait` and `delegate_task { wait: true }`.
 async fn wait_for_task(
     bus: &CommandBus,
+    caller: &CallerContext,
     task_ref: &str,
     timeout_ms: u64,
 ) -> Result<ToolCallResult, RpcError> {
     let started = Instant::now();
     loop {
         let snap = match bus
-            .call(AppCommand::TaskGet {
-                task: task_ref.to_string(),
-            })
+            .call_as(
+                caller.clone(),
+                AppCommand::TaskGet {
+                    task: task_ref.to_string(),
+                },
+            )
             .await
         {
             Ok(v) => v,
@@ -997,7 +1031,11 @@ async fn wait_for_task(
     }
 }
 
-async fn terminal_wait(bus: &CommandBus, a: TerminalWaitArgs) -> Result<ToolCallResult, RpcError> {
+async fn terminal_wait(
+    bus: &CommandBus,
+    caller: &CallerContext,
+    a: TerminalWaitArgs,
+) -> Result<ToolCallResult, RpcError> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mode {
         Text,
@@ -1051,14 +1089,14 @@ async fn terminal_wait(bus: &CommandBus, a: TerminalWaitArgs) -> Result<ToolCall
         max_lines: 400,
     };
 
-    let first = match bus.call(read_command()).await {
+    let first = match bus.call_as(caller.clone(), read_command()).await {
         Ok(v) => v,
         Err(e) => return Ok(ToolCallResult::error(e.to_string())),
     };
     let baseline = first.get("bytes_read").and_then(Value::as_u64).unwrap_or(0);
 
     loop {
-        let snap = match bus.call(read_command()).await {
+        let snap = match bus.call_as(caller.clone(), read_command()).await {
             Ok(v) => v,
             Err(e) => return Ok(ToolCallResult::error(e.to_string())),
         };

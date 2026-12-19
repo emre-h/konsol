@@ -1132,9 +1132,37 @@ pub struct TaskSpec {
     /// Optional reasoning/thinking effort level (`low`, `medium`, `high`, `max`).
     #[serde(default)]
     pub effort: EffortLevel,
-    /// Optional parent orchestration workspace id (`orch-1`).
+    /// Optional parent orchestration workspace id (`orch-1:oa-2`).
     #[serde(default)]
     pub orchestration_id: Option<String>,
+    /// Optional previous ACP session id to resume via `session/load`.
+    #[serde(default)]
+    pub resume_session_id: Option<String>,
+}
+
+/// Typed helper for binding a `Task` to an `Orchestration` member slot while
+/// remaining wire-compatible with `"<orch_id>:<agent_id>"` strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestrationBinding {
+    pub orch_id: String,
+    pub agent_id: String,
+}
+
+impl OrchestrationBinding {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (orch_id, agent_id) = raw.split_once(':')?;
+        if orch_id.is_empty() || agent_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            orch_id: orch_id.to_string(),
+            agent_id: agent_id.to_string(),
+        })
+    }
+
+    pub fn format_id(orch_id: &str, agent_id: &str) -> String {
+        format!("{orch_id}:{agent_id}")
+    }
 }
 
 /// How a follow-up prompt is delivered to a task's terminal.
@@ -1322,6 +1350,9 @@ pub struct Task {
     /// Latest verification gate result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<VerificationResult>,
+    /// True while an asynchronous `verify_cmd` gate is currently running.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verifying: bool,
     /// Deferred launch specification while the task is `queued` on `depends_on`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_spec: Option<TaskSpec>,
@@ -1364,6 +1395,20 @@ pub struct AgentMessage {
     pub to: String,
     pub text: String,
     pub read: bool,
+    /// Per-recipient read tracking so reading a broadcast message does not
+    /// hide it from other teammates' `unread_only` inboxes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_by: Vec<String>,
+}
+
+impl AgentMessage {
+    pub fn is_read_by(&self, reader: &str, is_broadcast: bool) -> bool {
+        if is_broadcast {
+            self.read_by.iter().any(|r| r == reader)
+        } else {
+            self.read || self.read_by.iter().any(|r| r == reader)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

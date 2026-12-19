@@ -62,7 +62,20 @@ fn push_unique(out: &mut Vec<String>, seen: &mut HashSet<String>, candidate: &st
     }
 }
 
+fn opencode_model_tier(model: &str) -> u8 {
+    let lower = model.to_ascii_lowercase();
+    if lower.starts_with("opencode/") {
+        0
+    } else if lower.starts_with("opencode-go/") || lower.starts_with("go/") {
+        1
+    } else {
+        2
+    }
+}
+
 /// Parse `opencode models` stdout (one `provider/model` identifier per line).
+/// Prioritises native `opencode/*` and `opencode-go/*` models at the top while
+/// preserving original relative order within each tier.
 pub(crate) fn parse_opencode_models_output(raw: &str) -> Vec<String> {
     let clean = strip_ansi(raw);
     let mut out = Vec::new();
@@ -89,6 +102,7 @@ pub(crate) fn parse_opencode_models_output(raw: &str) -> Vec<String> {
             push_unique(&mut out, &mut seen, first);
         }
     }
+    out.sort_by_key(|m| opencode_model_tier(m));
     out
 }
 
@@ -486,14 +500,17 @@ mod tests {
 
     #[test]
     fn parses_opencode_models_and_strips_ansi() {
-        let raw = "\x1b[32manthropic/claude-sonnet-4-6\x1b[0m\nopenai/gpt-5.4  (context 200k)\ngoogle/gemini-3-pro\nUsage: opencode models\n";
+        let raw = "\x1b[32manthropic/claude-sonnet-4-6\x1b[0m\nllmgateway-providers/qwen4\nopencode-go/gpt-6-luna\nopencode/big-pickle\nopenai/gpt-5.4  (context 200k)\ngoogle/gemini-3-pro\nUsage: opencode models\n";
         let got = parse_opencode_models_output(raw);
         assert_eq!(
             got,
             vec![
+                "opencode/big-pickle",
+                "opencode-go/gpt-6-luna",
                 "anthropic/claude-sonnet-4-6",
+                "llmgateway-providers/qwen4",
                 "openai/gpt-5.4",
-                "google/gemini-3-pro"
+                "google/gemini-3-pro",
             ]
         );
     }

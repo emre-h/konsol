@@ -169,10 +169,16 @@ impl StateStore {
 
     /// Atomically write the latest workspace snapshot (`state.json.tmp` -> `state.json`)
     /// and mirror every orchestration into `<orchestrations_dir>/<id>.json`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_snapshot(&self, state: &PersistedState) -> Result<()> {
         for orch in &state.orchestrations {
             self.save_orchestration(orch)?;
         }
+        self.save_snapshot_only(state)
+    }
+
+    /// Atomically write only `state.json` without re-writing per-orchestration JSON files.
+    pub fn save_snapshot_only(&self, state: &PersistedState) -> Result<()> {
         if let Some(parent) = self.snapshot_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create state dir {}", parent.display()))?;
@@ -238,6 +244,7 @@ impl StateStore {
         for task in &mut state.tasks {
             task.tab_id = None;
             task.terminal_id = None;
+            task.verifying = false;
             if !task.status.is_terminal() && task.status != TaskStatus::Queued {
                 task.status = TaskStatus::Cancelled;
                 if task.note.is_none() {
@@ -352,6 +359,7 @@ mod tests {
                 acp_session_id: Some("sess-99".into()),
                 completion: None,
                 verification: None,
+                verifying: false,
                 pending_spec: None,
                 model: None,
                 effort: konsol_core::EffortLevel::Default,

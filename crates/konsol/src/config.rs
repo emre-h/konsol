@@ -272,8 +272,8 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             startup_delay_ms: 1800,
             description: "Google Antigravity CLI (agy)".to_string(),
             runtime: RuntimeKind::Auto,
-            acp_command: None,
-            acp_args: Vec::new(),
+            acp_command: Some("agy".to_string()),
+            acp_args: vec!["acp".to_string()],
             mcp_inject: McpInjectMode::AntigravityConfig,
             ready_pattern: None,
             models: default_models_for_agent("antigravity"),
@@ -300,9 +300,38 @@ impl Config {
         }
         let text =
             fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text)
+        let mut cfg: Config = toml::from_str(&text)
             .with_context(|| format!("invalid config at {}", path.display()))?;
+        cfg.hydrate_builtin_agent_defaults();
         Ok((cfg, path))
+    }
+
+    /// Backfill built-in `acp_command`, `acp_args`, `mcp_inject`, and fallback
+    /// `models` for standard agent presets when loading an older `config.toml`
+    /// that was written before those fields existed.
+    pub fn hydrate_builtin_agent_defaults(&mut self) {
+        let builtins = default_agents();
+        for (name, builtin) in builtins {
+            if let Some(existing) = self.agents.get_mut(&name) {
+                if existing.acp_command.is_none() && builtin.acp_command.is_some() {
+                    existing.acp_command = builtin.acp_command;
+                    if existing.acp_args.is_empty() {
+                        existing.acp_args = builtin.acp_args;
+                    }
+                }
+                if matches!(
+                    existing.mcp_inject,
+                    McpInjectMode::None | McpInjectMode::EnvOnly
+                ) && builtin.mcp_inject != McpInjectMode::None
+                    && builtin.mcp_inject != McpInjectMode::EnvOnly
+                {
+                    existing.mcp_inject = builtin.mcp_inject;
+                }
+                if existing.models.is_empty() && !builtin.models.is_empty() {
+                    existing.models = builtin.models;
+                }
+            }
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -421,5 +450,51 @@ mod tests {
         assert_eq!(cfg.ui.left_width, 30);
         assert_eq!(cfg.ui.right_width, 30);
         assert!(cfg.mcp.enabled);
+    }
+
+    #[test]
+    fn legacy_config_hydrates_builtin_acp_and_mcp_inject() {
+        let legacy = r#"
+default_agent = "opencode"
+
+[agents.opencode]
+command = "opencode"
+args = []
+startup_delay_ms = 1800
+description = "OpenCode coding agent"
+
+[agents.claude]
+command = "claude"
+args = []
+startup_delay_ms = 1500
+description = "Claude Code"
+
+[agents.codex]
+command = "codex"
+args = []
+startup_delay_ms = 1500
+description = "OpenAI Codex CLI"
+
+[agents.antigravity]
+command = "antigravity"
+args = []
+startup_delay_ms = 1800
+description = "Google Antigravity agent"
+"#;
+        let mut cfg: Config = toml::from_str(legacy).unwrap();
+        cfg.hydrate_builtin_agent_defaults();
+        assert_eq!(cfg.agents["opencode"].acp_command.as_deref(), Some("opencode"));
+        assert_eq!(cfg.agents["opencode"].acp_args, vec!["acp"]);
+        assert_eq!(cfg.agents["opencode"].mcp_inject, McpInjectMode::OpenCodeEnv);
+        assert_eq!(cfg.agents["claude"].acp_command.as_deref(), Some("claude-agent-acp"));
+        assert_eq!(cfg.agents["claude"].mcp_inject, McpInjectMode::ClaudeConfig);
+        assert_eq!(cfg.agents["codex"].acp_command.as_deref(), Some("codex-acp"));
+        assert_eq!(cfg.agents["codex"].mcp_inject, McpInjectMode::CodexFlag);
+        assert_eq!(cfg.agents["antigravity"].acp_command.as_deref(), Some("agy"));
+        assert_eq!(cfg.agents["antigravity"].acp_args, vec!["acp"]);
+        assert_eq!(
+            cfg.agents["antigravity"].mcp_inject,
+            McpInjectMode::AntigravityConfig
+        );
     }
 }

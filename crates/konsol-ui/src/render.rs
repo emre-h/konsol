@@ -88,11 +88,18 @@ pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
     }
     hits.center_rect = Some(center_rect);
     if let Some(center) = &model.center {
-        render_center(frame, center_rect, center, &mut hits.center_hits, theme);
+        render_center(
+            frame,
+            center_rect,
+            center,
+            model.selection,
+            &mut hits,
+            theme,
+        );
     }
 
     if let Some(overlay) = &model.overlay {
-        hits.overlay_hits = render_overlay(frame, overlay, theme, area);
+        hits.overlay_hits = render_overlay(frame, overlay, model.overlay_scroll, theme, area);
     }
 
     hits
@@ -133,10 +140,39 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
     buf.set_line(x, y, &brand, bw);
     x += bw + 1;
 
-    // Right-aligned summary.
+    // Right-aligned Plugins button + status summary.
+    let plugins_label = if model.plugins_total > 0 {
+        format!(" Plugins {}/{} ", model.plugins_installed, model.plugins_total)
+    } else {
+        " Plugins ".to_string()
+    };
+    let plugins_w = str_width(&plugins_label) as u16;
+    let plugins_x = area.right().saturating_sub(plugins_w + 1);
+    let mut right_edge = area.right().saturating_sub(1);
+    if plugins_w > 0 && plugins_x > x + 6 {
+        let p_rect = Rect::new(plugins_x, y, plugins_w, 1);
+        let p_fg = if model.plugins_total > 0 && model.plugins_installed == model.plugins_total {
+            theme.success
+        } else {
+            theme.accent
+        };
+        buf.set_style(p_rect, Style::new().bg(theme.surface_alt).fg(p_fg));
+        buf.set_line(
+            plugins_x,
+            y,
+            &Line::from(Span::styled(
+                plugins_label,
+                Style::new().fg(p_fg).add_modifier(Modifier::BOLD),
+            )),
+            plugins_w,
+        );
+        hits.plugins = Some(p_rect);
+        right_edge = plugins_x.saturating_sub(1);
+    }
+
     let right_w = str_width(model.right_status) as u16;
-    let right_x = area.right().saturating_sub(right_w + 1);
-    if right_x > x {
+    let right_x = right_edge.saturating_sub(right_w + 1);
+    if right_x > x + 4 {
         let line = Line::from(Span::styled(
             model.right_status,
             Style::new().fg(theme.muted),
@@ -145,13 +181,13 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
             right_x,
             y,
             &line,
-            right_w.min(area.right().saturating_sub(right_x)),
+            right_w.min(right_edge.saturating_sub(right_x)),
         );
     }
     let limit_x = if right_x > x + 8 {
         right_x.saturating_sub(1)
     } else {
-        area.right().saturating_sub(1)
+        right_edge.saturating_sub(1)
     };
 
     for (i, tab) in model.tabs.iter().enumerate() {
@@ -280,7 +316,8 @@ fn render_center(
     frame: &mut Frame,
     area: Rect,
     center: &CenterModel<'_>,
-    center_hits: &mut Vec<(Rect, String)>,
+    selection: Option<TextSelection>,
+    hits: &mut UiHits,
     theme: &Theme,
 ) {
     let border = if center.focused {
@@ -321,8 +358,9 @@ fn render_center(
         Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg),
     );
 
+    hits.center_inner = Some(inner);
     if let Some(orch) = &center.orchestration {
-        render_orchestration_screen(frame, inner, orch, center_hits, theme);
+        render_orchestration_screen(frame, inner, orch, &mut hits.center_hits, theme);
     } else if let Some(handle) = center.handle {
         handle.resize(inner.height, inner.width);
         term_view::render_terminal(frame.buffer_mut(), inner, handle, theme);
@@ -354,6 +392,48 @@ fn render_center(
             Paragraph::new(lines).style(Style::new().bg(theme.terminal_bg)),
             inner,
         );
+    }
+
+    // Snapshot rendered inner text rows so mouse drag selection & copy work
+    // identically across shells, OpenCode/Claude TUIs, ACP transcripts, and
+    // Orchestration screens.
+    let buf = frame.buffer_mut();
+    hits.center_lines.clear();
+    hits.center_lines.reserve(inner.height as usize);
+    for row in 0..inner.height {
+        let y = inner.y + row;
+        let mut s = String::with_capacity(inner.width as usize);
+        for col in 0..inner.width {
+            let x = inner.x + col;
+            s.push_str(buf[(x, y)].symbol());
+        }
+        hits.center_lines.push(s);
+    }
+
+    // Paint active drag text selection highlight inside the center inner pane.
+    if let Some(sel) = selection.filter(|s| s.is_non_empty()) {
+        let ((sc, sr), (ec, er)) = sel.normalized();
+        let highlight = Style::new()
+            .bg(theme.selection_bg)
+            .fg(theme.selection_fg)
+            .add_modifier(Modifier::BOLD);
+        for y in sr.max(inner.y)..=er.min(inner.bottom().saturating_sub(1)) {
+            let x_start = if y == sr {
+                sc.max(inner.x)
+            } else {
+                inner.x
+            };
+            let x_end = if y == er {
+                ec.min(inner.right().saturating_sub(1))
+            } else {
+                inner.right().saturating_sub(1)
+            };
+            for x in x_start..=x_end {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(highlight);
+                }
+            }
+        }
     }
 }
 
@@ -1685,6 +1765,7 @@ fn render_orchestration_comms_tab(
 fn render_overlay(
     frame: &mut Frame,
     overlay: &OverlayModel<'_>,
+    overlay_scroll: u16,
     theme: &Theme,
     area: Rect,
 ) -> Vec<(Rect, String)> {
@@ -2128,10 +2209,15 @@ fn render_overlay(
                         )));
                     }
                 }
+                let range_badge = if total_items > max_visible {
+                    format!(" · {}-{} / {total_items}", win_start + 1, win_end)
+                } else {
+                    String::new()
+                };
                 lines.push(Line::default());
                 lines.push(plain_line(
                     format!(
-                        "Model for {agent_label} · type to filter · ↑↓ choose · Ctrl+R refresh · Enter select · Esc cancel"
+                        "Model for {agent_label}{range_badge} · type to filter · ↑↓/scroll choose · Ctrl+R refresh · Enter · Esc"
                     ),
                     Style::new().fg(theme.dim),
                 ));
@@ -2283,6 +2369,135 @@ fn render_overlay(
             ));
             ("Delete Orchestration?", 70, lines)
         }
+        OverlayModel::ConfirmRemoveAgent {
+            orch_name,
+            agent_label,
+            role_title,
+            selected,
+        } => {
+            let rm_style = if *selected == 0 {
+                Style::new()
+                    .bg(theme.danger)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.danger)
+            };
+            let cancel_style = if *selected == 1 {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.text)
+            };
+            let buttons = Line::from(vec![
+                Span::raw("      "),
+                Span::styled("  Remove  ", rm_style),
+                Span::raw("    "),
+                Span::styled("  Cancel  ", cancel_style),
+            ]);
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Stop and remove running agent ", Style::new().fg(theme.bright)),
+                    Span::styled(
+                        format!("{agent_label} ({role_title})"),
+                        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("?", Style::new().fg(theme.bright)),
+                ]),
+                Line::default(),
+                plain_line(
+                    format!("Orchestration: {orch_name} — the running process and tab will be closed."),
+                    Style::new().fg(theme.muted),
+                ),
+                Line::default(),
+                buttons,
+                Line::default(),
+                plain_line(
+                    "←→ / Tab switch · Enter confirm · y/n · Esc cancel",
+                    Style::new().fg(theme.dim),
+                ),
+            ];
+            ("Remove Running Agent?", 68, lines)
+        }
+        OverlayModel::Plugins { selected, items } => {
+            let mut lines = vec![
+                plain_line(
+                    "ACP Adapters & CLI Plugins — check availability and install directly from Konsol",
+                    Style::new().fg(theme.muted),
+                ),
+                Line::default(),
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let (dot, status_text, status_color) = if item.installing {
+                    ("●", "installing...", theme.accent)
+                } else if item.installed {
+                    ("●", "installed", theme.success)
+                } else {
+                    ("○", "not installed", theme.warning)
+                };
+                let action_text = if item.installing {
+                    " ... "
+                } else if item.installed {
+                    " Reinstall "
+                } else if item.install_cmd.is_empty() {
+                    " Manual "
+                } else {
+                    " Install "
+                };
+                let name_col = format!("{marker}{:<18}", ellipsize(item.name, 18));
+                let bin_col = format!("{:<18}", ellipsize(item.binary, 18));
+                let st_col = format!("{dot} {:<14}", status_text);
+                let mut row_spans = vec![
+                    Span::styled(
+                        name_col,
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(bin_col, Style::new().fg(theme.info)),
+                    Span::styled(st_col, Style::new().fg(status_color)),
+                    Span::styled(
+                        action_text,
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.accent)
+                                .fg(theme.terminal_bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().bg(theme.surface_alt).fg(theme.muted)
+                        },
+                    ),
+                ];
+                if let Some(note) = item.status_note {
+                    row_spans.push(Span::styled(
+                        format!("  {}", ellipsize(note, 22)),
+                        Style::new().fg(theme.dim),
+                    ));
+                }
+                lines.push(Line::from(row_spans));
+                let sub = if item.install_cmd.is_empty() {
+                    "    Install via provider installer / ensure binary is on PATH".to_string()
+                } else {
+                    format!("    cmd: {}", ellipsize(item.install_cmd, 74))
+                };
+                lines.push(plain_line(sub, Style::new().fg(theme.dim)));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓ choose · Enter / click Install · r refresh PATH · Esc close",
+                Style::new().fg(theme.dim),
+            ));
+            ("Plugins · ACP Adapters", 88, lines)
+        }
         OverlayModel::ConfirmQuit {
             selected,
             open_tabs,
@@ -2371,8 +2586,17 @@ fn render_overlay(
         return overlay_hits;
     }
     let padded = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height);
+    let scroll_y = match overlay {
+        OverlayModel::Help | OverlayModel::McpInfo { .. } => {
+            let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
+            overlay_scroll.min(max_scroll)
+        }
+        _ => 0,
+    };
     frame.render_widget(
-        Paragraph::new(Text::from(body)).style(Style::new().bg(theme.surface).fg(theme.text)),
+        Paragraph::new(Text::from(body))
+            .scroll((scroll_y, 0))
+            .style(Style::new().bg(theme.surface).fg(theme.text)),
         padded,
     );
     // Rows of the agent pickers and ConfirmQuit buttons are clickable.
@@ -2478,6 +2702,38 @@ fn render_overlay(
                     overlay_hits.push((
                         Rect::new(cancel_x, padded.y + row, 10, 1),
                         "@del-orch:cancel".into(),
+                    ));
+                }
+            }
+        }
+        OverlayModel::ConfirmRemoveAgent { .. } => {
+            // Button line is at index 4: "      " (6) + "  Remove  " (10) + "    " (4) + "  Cancel  " (10).
+            let row = 4u16;
+            if row < padded.height {
+                let rm_x = padded.x + 6;
+                let cancel_x = rm_x + 10 + 4;
+                if rm_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(rm_x, padded.y + row, 10, 1),
+                        "@rm-agent:confirm".into(),
+                    ));
+                }
+                if cancel_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(cancel_x, padded.y + row, 10, 1),
+                        "@rm-agent:cancel".into(),
+                    ));
+                }
+            }
+        }
+        OverlayModel::Plugins { items, .. } => {
+            // Header takes 2 lines (0..2); each plugin item renders 2 lines (row + cmd).
+            for i in 0..items.len() {
+                let row = (2 + i * 2) as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 2.min(padded.height - row)),
+                        format!("@plugin:install:{i}"),
                     ));
                 }
             }
@@ -2695,6 +2951,14 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "type · wheel",
             "Type into terminal · scroll back with wheel",
         ),
+        (
+            "Drag  /  Shift+Drag",
+            "Select text in shell or orchestration & auto-copy (Shift overrides TUI mouse)",
+        ),
+        (
+            "Ctrl+B  y  /  P",
+            "Copy visible pane text to clipboard / open Plugins (ACP installer)",
+        ),
         ("Ctrl+Esc / Ctrl+Q", "Open Quit confirmation dialog from anywhere"),
         ("Ctrl+B  m / ? / q", "MCP info / help / quit dialog"),
     ];
@@ -2801,8 +3065,12 @@ mod tests {
             right_status: "mcp",
             toast: None,
             overlay: None,
+            overlay_scroll: 0,
             left_width: 26,
             right_width: 30,
+            selection: None,
+            plugins_installed: 0,
+            plugins_total: 0,
         };
         let backend = TestBackend::new(90, 24);
         let mut terminal = Terminal::new(backend).unwrap();

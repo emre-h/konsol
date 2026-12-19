@@ -243,6 +243,39 @@ pub struct NewThreadModel<'a> {
     pub error: Option<&'a str>,
 }
 
+/// Active mouse drag text selection inside the center pane (screen coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+}
+
+impl TextSelection {
+    /// Return endpoints ordered top-to-bottom, left-to-right as `((col, row), (col, row))`.
+    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+        if (self.start.1, self.start.0) <= (self.end.1, self.end.0) {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+
+    pub fn is_non_empty(&self) -> bool {
+        self.start != self.end
+    }
+}
+
+/// One ACP adapter / plugin entry rendered in the Plugins installer dialog.
+pub struct PluginItem<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub binary: &'a str,
+    pub install_cmd: &'a str,
+    pub installed: bool,
+    pub installing: bool,
+    pub status_note: Option<&'a str>,
+}
+
 pub enum OverlayModel<'a> {
     Help,
     AgentPicker {
@@ -307,6 +340,17 @@ pub enum OverlayModel<'a> {
         confirm_input: &'a str,
         error: Option<&'a str>,
     },
+    ConfirmRemoveAgent {
+        orch_name: &'a str,
+        agent_label: &'a str,
+        role_title: &'a str,
+        /// 0 = Remove, 1 = Cancel.
+        selected: usize,
+    },
+    Plugins {
+        selected: usize,
+        items: Vec<PluginItem<'a>>,
+    },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
@@ -330,8 +374,12 @@ pub struct ScreenModel<'a> {
     pub right_status: &'a str,
     pub toast: Option<(&'a str, Tone)>,
     pub overlay: Option<OverlayModel<'a>>,
+    pub overlay_scroll: u16,
     pub left_width: u16,
     pub right_width: u16,
+    pub selection: Option<TextSelection>,
+    pub plugins_installed: usize,
+    pub plugins_total: usize,
 }
 
 /// Interaction regions captured while rendering. The app stores these to
@@ -340,8 +388,11 @@ pub struct ScreenModel<'a> {
 pub struct UiHits {
     pub tabs: Vec<(Rect, String)>,
     pub plus: Option<Rect>,
+    pub plugins: Option<Rect>,
     pub left_rect: Option<Rect>,
     pub center_rect: Option<Rect>,
+    pub center_inner: Option<Rect>,
+    pub center_lines: Vec<String>,
     pub right_rect: Option<Rect>,
     /// Every clickable line in each panel: (absolute line index, action id).
     pub action_positions: [Vec<(u16, String)>; 2],
