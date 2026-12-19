@@ -1,0 +1,12 @@
+[package]
+name = "konsol-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+konsol-core.workspace = true
+konsol-term.workspace = true
+ratatui.workspace = true
+unicode-width.workspace = true
+vt100.workspace = true

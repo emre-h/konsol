@@ -1,0 +1,5745 @@
+//! Application state, event handling and screen-model construction.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use konsol_acp::{
+    AcpEvent, AcpHandle, AcpMcpServer, AcpPermissionOutcome, AcpSpawnRequest,
+};
+use konsol_core::{
+    ActionSpec, ActivityEvent, AgentAssignment, AgentMessage, AppCommand, Button, CommandError,
+    EffortLevel, Focus, Orchestration, Panel, PermissionDecision, PermissionOption,
+    PermissionPolicy, PermissionRequestRecord, PermissionStatus, RuntimeKind, Side, TabSpec, Task,
+    TaskSpec, TaskStatus, Tone, TranscriptEntry, TranscriptKind, VerificationResult, Widget,
+    WidgetBody, WorktreeRecord, clamp_text, display_path, expand_tilde,
+};
+use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
+use konsol_ui::Theme;
+use konsol_ui::model::{
+    AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, NavModel, NavShell,
+    NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel, PickerItem,
+    ScreenModel, TabChip, UiHits,
+};
+use ratatui::Frame;
+use ratatui::Terminal;
+use ratatui::backend::Backend;
+use ratatui::layout::Position;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
+
+use crate::config::{Config, McpInjectMode, state_dir};
+use crate::store::{PersistedState, StateStore};
+
+pub fn clock_now() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+/// Internal signals delivered to the app loop (scheduled prompt delivery,
+/// async verification gate outcomes).
+#[derive(Debug, Clone)]
+pub enum AppSignal {
+    SendPrompt {
+        tab_id: String,
+        terminal_id: String,
+        text: String,
+    },
+    PromptBlocked {
+        tab_id: String,
+        task_id: String,
+        reason: String,
+    },
+    ModelsDiscovered {
+        agent: String,
+        models: Vec<String>,
+        source: String,
+    },
+    VerificationFinished {
+        task_id: String,
+        command: String,
+        passed: bool,
+        exit_code: Option<i32>,
+        output: String,
+        attempts: u32,
+    },
+}
+
+pub struct TerminalSlot {
+    pub id: String,
+    pub program_label: String,
+    pub agent: Option<String>,
+    pub handle: Option<TerminalHandle>,
+    pub acp: Option<AcpHandle>,
+    pub transcript: Vec<TranscriptEntry>,
+    pub acp_input: String,
+    pub acp_session_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+impl TerminalSlot {
+    pub fn is_acp(&self) -> bool {
+        self.acp.is_some()
+    }
+
+    pub fn is_alive(&self) -> bool {
+        if let Some(acp) = &self.acp {
+            acp.is_alive()
+        } else {
+            self.handle.as_ref().is_some_and(|h| h.is_alive())
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        if let Some(acp) = &self.acp {
+            acp.is_busy()
+        } else {
+            self.handle
+                .as_ref()
+                .is_some_and(|h| h.is_alive() && h.runtime().idle_ms() < 1200)
+        }
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        if let Some(acp) = &self.acp {
+            acp.exit_code()
+        } else {
+            self.handle.as_ref().and_then(|h| h.runtime().exit_code)
+        }
+    }
+
+    pub fn transcript_text(&self, max_lines: usize) -> String {
+        let mut lines = Vec::new();
+        for e in &self.transcript {
+            let tag = match e.kind {
+                TranscriptKind::Prompt => "Prompt",
+                TranscriptKind::Thought => "Thought",
+                TranscriptKind::Message => "Agent",
+                TranscriptKind::ToolCall => "Tool",
+                TranscriptKind::ToolResult => "Result",
+                TranscriptKind::Permission => "Permission",
+                TranscriptKind::System => "System",
+                TranscriptKind::Error => "Error",
+            };
+            let header = match (&e.title, &e.status) {
+                (Some(t), Some(s)) => format!("[{tag}: {t} ({s})]"),
+                (Some(t), None) => format!("[{tag}: {t}]"),
+                (None, Some(s)) => format!("[{tag} ({s})]"),
+                (None, None) => format!("[{tag}]"),
+            };
+            lines.push(header);
+            for l in e.text.lines() {
+                lines.push(format!("  {l}"));
+            }
+        }
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].join("\n")
+    }
+}
+
+pub struct Tab {
+    pub id: String,
+    pub title: String,
+    pub custom_title: bool,
+    pub workspace: PathBuf,
+    pub workspace_display: String,
+    pub terminal: TerminalSlot,
+    pub left: Panel,
+    pub right: Panel,
+    pub scrollback: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewThreadStep {
+    Name,
+    Agent,
+    Prompt,
+}
+
+/// State of the "+ New" orchestration dialog (name -> agent -> prompt/options).
+#[derive(Debug, Clone)]
+pub struct NewThreadState {
+    pub step: NewThreadStep,
+    pub name: String,
+    pub agents: Vec<String>,
+    pub agent_idx: usize,
+    pub prompt: String,
+    pub worktree: bool,
+    pub worktree_enabled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameTarget {
+    Tab(String),
+    Orchestration(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Orchestration(String),
+    LegacyTask(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    Help,
+    AgentPicker { selected: usize, len: usize },
+    Rename {
+        target: RenameTarget,
+        value: String,
+    },
+    McpInfo,
+    NewThread(NewThreadState),
+    NewOrchestration {
+        step: usize,
+        name: String,
+        goal: String,
+        error: Option<String>,
+    },
+    OrchAddAgent {
+        orch_id: String,
+        selected: usize,
+        agents: Vec<String>,
+    },
+    OrchRolePicker {
+        orch_id: String,
+        agent_id: String,
+        selected: usize,
+        custom_mode: bool,
+        custom_field: usize,
+        custom_title: String,
+        custom_instructions: String,
+        error: Option<String>,
+    },
+    OrchModelPicker {
+        orch_id: String,
+        agent_id: String,
+        agent_name: String,
+        selected: usize,
+        models: Vec<String>,
+        filter: String,
+        source: String,
+        loading: bool,
+        custom_mode: bool,
+        custom_value: String,
+    },
+    OrchEffortPicker {
+        orch_id: String,
+        agent_id: String,
+        selected: usize,
+    },
+    OrchEditGoal {
+        orch_id: String,
+        value: String,
+    },
+    ConfirmDeleteOrchestration {
+        target: DeleteTarget,
+        confirm_input: String,
+        error: Option<String>,
+    },
+    ConfirmQuit {
+        /// 0 = OK (close Konsol), 1 = Cancel.
+        selected: usize,
+    },
+}
+
+pub struct Toast {
+    pub at: String,
+    pub message: String,
+    pub tone: Tone,
+    pub expires: Instant,
+}
+
+/// Result of resolving a launch specification.
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub label: String,
+    pub agent: Option<String>,
+    pub title: String,
+    pub startup_delay_ms: u64,
+    pub cwd: PathBuf,
+    pub runtime: RuntimeKind,
+    pub acp_command: Option<String>,
+    pub acp_args: Vec<String>,
+    pub mcp_inject: McpInjectMode,
+    pub ready_pattern: Option<String>,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: EffortLevel,
+    pub role_label: Option<String>,
+}
+
+/// Actions either finish immediately or are deferred as an [`AppCommand`] so
+/// the event loop can await git/PTY work without blocking input handling.
+#[allow(clippy::large_enum_variant)]
+pub enum PreparedAction {
+    Done(Value),
+    Deferred(AppCommand),
+}
+
+enum OverlayAction {
+    Spawn(usize),
+    Rename {
+        target: RenameTarget,
+        value: String,
+    },
+    StartThread {
+        name: String,
+        agent: String,
+        prompt: String,
+        worktree: bool,
+    },
+    CreateOrchestration {
+        name: String,
+        goal: String,
+    },
+    AddOrchAgent {
+        orch_id: String,
+        agent: String,
+    },
+    SetOrchRole {
+        orch_id: String,
+        agent_id: String,
+        assignment: AgentAssignment,
+    },
+    SetOrchModel {
+        orch_id: String,
+        agent_id: String,
+        model: Option<String>,
+    },
+    RefreshModels {
+        agent_name: String,
+    },
+    SetOrchEffort {
+        orch_id: String,
+        agent_id: String,
+        effort: EffortLevel,
+    },
+    SaveOrchGoal {
+        orch_id: String,
+        goal: String,
+    },
+    DeleteEntry(DeleteTarget),
+    ConfirmQuit,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub cwd: PathBuf,
+    pub theme: Theme,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub focus: Focus,
+    pub zoom: bool,
+    pub prefix: bool,
+    pub overlay: Option<Overlay>,
+    pub orchestrations: Vec<Orchestration>,
+    pub active_orchestration: Option<String>,
+    pub orch_selected_agent: HashMap<String, usize>,
+    pub orch_selected_field: HashMap<String, usize>,
+    pub orch_tab: HashMap<String, OrchestrationTab>,
+    pub orch_comms_target: HashMap<String, usize>,
+    pub orch_comms_input: HashMap<String, String>,
+    pub orch_comms_composing: HashMap<String, bool>,
+    pub orch_comms_filter: HashMap<String, CommsFilter>,
+    pub orch_scroll: HashMap<String, usize>,
+    pub discovered_models: HashMap<String, (Vec<String>, String)>,
+    pub discovering_models: HashSet<String>,
+    pub last_center_size: (u16, u16),
+    pub tasks: Vec<Task>,
+    pub worktrees: Vec<WorktreeRecord>,
+    pub messages: Vec<AgentMessage>,
+    pub activity: Vec<ActivityEvent>,
+    pub permissions: Vec<PermissionRequestRecord>,
+    pub permission_waiters:
+        HashMap<String, (Vec<PermissionOption>, oneshot::Sender<AcpPermissionOutcome>)>,
+    pub allowed_always: HashMap<String, HashSet<String>>,
+    pub toasts: Vec<Toast>,
+    pub(crate) counters: HashMap<String, u64>,
+    pub left_width: u16,
+    pub right_width: u16,
+    pub panel_selected: [Option<String>; 2],
+    pub hits: UiHits,
+    pub mcp_url: Option<String>,
+    pub term_tx: UnboundedSender<TerminalEvent>,
+    pub acp_tx: UnboundedSender<AcpEvent>,
+    pub signal_tx: UnboundedSender<AppSignal>,
+    pub store: Option<StateStore>,
+    pub needs_draw: bool,
+    pub should_quit: bool,
+    pub pending_commands: Vec<AppCommand>,
+    pub ready_queued_tasks: Vec<String>,
+}
+
+impl App {
+    pub fn new(
+        cfg: Config,
+        cwd: PathBuf,
+        mcp_url: Option<String>,
+        term_tx: UnboundedSender<TerminalEvent>,
+        acp_tx: UnboundedSender<AcpEvent>,
+        signal_tx: UnboundedSender<AppSignal>,
+    ) -> Self {
+        let left_width = cfg.ui.left_width.clamp(16, 44);
+        let right_width = cfg.ui.right_width.clamp(16, 44);
+        Self {
+            cfg,
+            cwd,
+            theme: Theme::dark(),
+            tabs: Vec::new(),
+            active: 0,
+            focus: Focus::Center,
+            zoom: false,
+            prefix: false,
+            overlay: None,
+            orchestrations: Vec::new(),
+            active_orchestration: None,
+            orch_selected_agent: HashMap::new(),
+            orch_selected_field: HashMap::new(),
+            orch_tab: HashMap::new(),
+            orch_comms_target: HashMap::new(),
+            orch_comms_input: HashMap::new(),
+            orch_comms_composing: HashMap::new(),
+            orch_comms_filter: HashMap::new(),
+            orch_scroll: HashMap::new(),
+            discovered_models: HashMap::new(),
+            discovering_models: HashSet::new(),
+            last_center_size: (40, 100),
+            tasks: Vec::new(),
+            worktrees: Vec::new(),
+            messages: Vec::new(),
+            activity: Vec::new(),
+            permissions: Vec::new(),
+            permission_waiters: HashMap::new(),
+            allowed_always: HashMap::new(),
+            toasts: Vec::new(),
+            counters: HashMap::new(),
+            left_width,
+            right_width,
+            panel_selected: [None, None],
+            hits: UiHits::default(),
+            mcp_url,
+            term_tx,
+            acp_tx,
+            signal_tx,
+            store: None,
+            needs_draw: true,
+            should_quit: false,
+            pending_commands: Vec::new(),
+            ready_queued_tasks: Vec::new(),
+        }
+    }
+
+    pub fn attach_store(&mut self, store: StateStore) {
+        self.store = Some(store);
+    }
+
+    pub fn restore_persisted_state(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        match store.load_snapshot() {
+            Ok(Some(state)) => {
+                for (k, v) in state.counters {
+                    let entry = self.counters.entry(k).or_insert(0);
+                    if v > *entry {
+                        *entry = v;
+                    }
+                }
+                if self.cfg.persist_state {
+                    self.tasks = state.tasks;
+                    self.worktrees = state.worktrees;
+                    self.messages = state.messages;
+                    self.activity = state.activity;
+                    self.permissions = state.permissions;
+                }
+                self.orchestrations = state.orchestrations;
+                if !self.orchestrations.is_empty() {
+                    self.log_activity(
+                        "orchestration",
+                        format!(
+                            "Loaded {} orchestration(s) from {}",
+                            self.orchestrations.len(),
+                            display_path(store.orchestrations_dir())
+                        ),
+                        Tone::Info,
+                        None,
+                        None,
+                    );
+                }
+                if self.cfg.persist_state && !self.tasks.is_empty() {
+                    self.log_activity(
+                        "state",
+                        format!("Restored {} task(s) from previous session", self.tasks.len()),
+                        Tone::Info,
+                        None,
+                        None,
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!("could not restore state snapshot: {err:#}");
+            }
+        }
+    }
+
+    pub fn persist_state(&self, event_kind: Option<&str>, payload: Option<Value>) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        // Always persist universal Orchestration definitions to ~/.konsol/orchestrations/
+        // so they follow their workspace path regardless of where Konsol is launched.
+        for orch in &self.orchestrations {
+            if let Err(err) = store.save_orchestration(orch) {
+                tracing::warn!("failed to save orchestration {}: {err:#}", orch.id);
+            }
+        }
+        if !self.cfg.persist_state {
+            return;
+        }
+        let snap = PersistedState {
+            version: PersistedState::CURRENT_VERSION,
+            saved_at: chrono::Local::now().to_rfc3339(),
+            counters: self.counters.clone(),
+            tasks: self.tasks.clone(),
+            worktrees: self.worktrees.clone(),
+            messages: self.messages.clone(),
+            activity: self.activity.clone(),
+            permissions: self.permissions.clone(),
+            orchestrations: self.orchestrations.clone(),
+        };
+        if let Err(err) = store.save_snapshot(&snap) {
+            tracing::warn!("failed to save state snapshot: {err:#}");
+        }
+        if let Some(kind) = event_kind {
+            let _ = store.append_event(kind, payload.unwrap_or(Value::Null));
+        }
+    }
+
+    /// Build a per-task / per-tab MCP endpoint URL so agents get automatic
+    /// caller identity without repeating `task`/`from`/`parent`.
+    pub fn mcp_url_for(&self, task_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
+        let base = self.mcp_url.as_ref()?;
+        let mut params = Vec::new();
+        if let Some(t) = task_id {
+            params.push(format!("task={t}"));
+        }
+        if let Some(tab) = tab_id {
+            params.push(format!("tab={tab}"));
+        }
+        if params.is_empty() {
+            Some(base.clone())
+        } else {
+            let sep = if base.contains('?') { '&' } else { '?' };
+            Some(format!("{base}{sep}{}", params.join("&")))
+        }
+    }
+
+    /// Build the provider webhook URL (`/hooks/event`) bound to a task/tab.
+    pub fn hook_url_for(&self, task_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
+        let base = self.mcp_url.as_ref()?;
+        let hook_base = if let Some(prefix) = base.strip_suffix("/mcp") {
+            format!("{prefix}/hooks/event")
+        } else {
+            format!("{base}/hooks/event")
+        };
+        let mut params = Vec::new();
+        if let Some(t) = task_id {
+            params.push(format!("task={t}"));
+        }
+        if let Some(tab) = tab_id {
+            params.push(format!("tab={tab}"));
+        }
+        if params.is_empty() {
+            Some(hook_base)
+        } else {
+            Some(format!("{hook_base}?{}", params.join("&")))
+        }
+    }
+
+    pub fn next_id(&mut self, prefix: &str) -> String {
+        let counter = self.counters.entry(prefix.to_string()).or_insert(0);
+        *counter += 1;
+        format!("{prefix}-{}", *counter)
+    }
+
+    // ------------------------------------------------------------------
+    // Small helpers
+    // ------------------------------------------------------------------
+
+    pub fn toast(&mut self, message: impl Into<String>, tone: Tone) {
+        self.toasts.push(Toast {
+            at: clock_now(),
+            message: message.into(),
+            tone,
+            expires: Instant::now() + Duration::from_secs(4),
+        });
+        if self.toasts.len() > 4 {
+            let excess = self.toasts.len() - 4;
+            self.toasts.drain(0..excess);
+        }
+    }
+
+    pub fn log_activity(
+        &mut self,
+        kind: &str,
+        message: impl Into<String>,
+        tone: Tone,
+        tab_id: Option<String>,
+        task_id: Option<String>,
+    ) {
+        self.activity.push(ActivityEvent {
+            at: clock_now(),
+            kind: kind.to_string(),
+            message: message.into(),
+            tone,
+            tab_id,
+            task_id,
+        });
+        if self.activity.len() > 200 {
+            let excess = self.activity.len() - 200;
+            self.activity.drain(0..excess);
+        }
+    }
+
+    /// Validate and normalize a widget, assigning missing widget/action ids.
+    pub fn normalize_widget(&mut self, mut widget: Widget) -> Result<Widget, String> {
+        let mut w_counter = self.counters.get("w").copied().unwrap_or(0);
+        let mut a_counter = self.counters.get("act").copied().unwrap_or(0);
+        let result = widget.normalize(
+            &mut || {
+                w_counter += 1;
+                format!("w-{w_counter}")
+            },
+            &mut || {
+                a_counter += 1;
+                format!("act-{a_counter}")
+            },
+        );
+        self.counters.insert("w".to_string(), w_counter);
+        self.counters.insert("act".to_string(), a_counter);
+        result.map(|_| widget)
+    }
+
+    /// Names of agent presets with `shell` first, then the rest sorted.
+    pub fn agent_names_ordered(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.cfg.agents.contains_key("shell") {
+            names.push("shell".to_string());
+        }
+        for name in self.cfg.agents.keys() {
+            if name != "shell" {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    pub(crate) fn program_available(&self, program: &str) -> bool {
+        let program = program.trim();
+        if program.is_empty() {
+            return true;
+        }
+        if program.contains('/') {
+            return Path::new(program).is_file();
+        }
+        std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn resolve_agent_command(&self, agent_name: &str, configured_cmd: &str) -> String {
+        if self.program_available(configured_cmd) {
+            return configured_cmd.to_string();
+        }
+        if agent_name.eq_ignore_ascii_case("antigravity") {
+            if configured_cmd == "antigravity" && self.program_available("agy") {
+                return "agy".to_string();
+            }
+            if configured_cmd == "agy" && self.program_available("antigravity") {
+                return "antigravity".to_string();
+            }
+        }
+        configured_cmd.to_string()
+    }
+
+    /// (name, command label, description, available on PATH)
+    pub fn picker_entries(&self) -> Vec<(String, String, String, bool)> {
+        self.agent_names_ordered()
+            .into_iter()
+            .map(|name| match self.cfg.agents.get(&name) {
+                Some(agent) if agent.is_shell_like() => {
+                    (name, "$SHELL".to_string(), agent.description.clone(), true)
+                }
+                Some(agent) => {
+                    let resolved = self.resolve_agent_command(&name, &agent.command);
+                    let avail = self.program_available(&resolved);
+                    (name, resolved, agent.description.clone(), avail)
+                }
+                None => (name, String::new(), String::new(), false),
+            })
+            .collect()
+    }
+
+    fn default_panels(&mut self) -> (Panel, Panel) {
+        // The left panel hosts global navigation (Shells + Orchestration) plus
+        // custom MCP widgets. The right panel starts empty (Activity removed) so
+        // terminals get full width; it only renders when MCP widgets or pending
+        // ACP approval widgets are added to it.
+        (Panel::new(""), Panel::new(""))
+    }
+
+    /// Agent presets offered by the orchestration dialog: the plain shell is
+    /// excluded because shells are opened from the Shells section instead.
+    pub fn orchestration_agents(&self) -> Vec<String> {
+        let agents: Vec<String> = self
+            .agent_names_ordered()
+            .into_iter()
+            .filter(|name| {
+                self.cfg
+                    .agents
+                    .get(name)
+                    .is_none_or(|agent| !agent.is_shell_like())
+            })
+            .collect();
+        if agents.is_empty() {
+            self.agent_names_ordered()
+        } else {
+            agents
+        }
+    }
+
+    pub fn in_git_repo(&self, path: &Path) -> bool {
+        path.ancestors()
+            .any(|ancestor| ancestor.join(".git").exists())
+    }
+
+    fn active_workspace(&self) -> PathBuf {
+        self.tabs
+            .get(self.active)
+            .map(|tab| tab.workspace.clone())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    pub fn active_workspace_dir(&self) -> PathBuf {
+        self.active_workspace()
+    }
+
+    pub fn open_new_thread(&mut self) {
+        let agents = self.orchestration_agents();
+        if agents.is_empty() {
+            self.toast("No agent presets configured", Tone::Warning);
+            return;
+        }
+        let agent_idx = agents
+            .iter()
+            .position(|name| name == &self.cfg.default_agent)
+            .unwrap_or(0);
+        let workspace = self.active_workspace();
+        let worktree_enabled = self.in_git_repo(&workspace);
+        self.overlay = Some(Overlay::NewThread(NewThreadState {
+            step: NewThreadStep::Name,
+            name: String::new(),
+            agents,
+            agent_idx,
+            prompt: String::new(),
+            worktree: worktree_enabled,
+            worktree_enabled,
+            error: None,
+        }));
+    }
+
+    fn start_new_thread(&mut self, name: String, agent: String, prompt: String, worktree: bool) {
+        self.overlay = None;
+        let prompt = prompt.trim().to_string();
+        let spec = TaskSpec {
+            title: name,
+            prompt: if prompt.is_empty() {
+                None
+            } else {
+                Some(prompt)
+            },
+            agent: Some(agent),
+            command: None,
+            cwd: None,
+            worktree,
+            base: None,
+            activate: Some(true),
+            parent: None,
+            ..Default::default()
+        };
+        self.pending_commands.push(AppCommand::TaskCreate {
+            spec,
+            activate: true,
+        });
+        self.focus = Focus::Center;
+    }
+
+    /// Tasks ordered as a depth-first tree rooted at tasks without a parent.
+    /// Returns (task index, depth). Delegated children appear under their
+    /// parent; orphans (unknown parent) are treated as roots.
+    pub fn task_tree_order(&self) -> Vec<(usize, usize)> {
+        fn visit(
+            tasks: &[Task],
+            idx: usize,
+            depth: usize,
+            out: &mut Vec<(usize, usize)>,
+            guard: &mut usize,
+        ) {
+            if *guard == 0 {
+                return;
+            }
+            *guard -= 1;
+            out.push((idx, depth));
+            let id = tasks[idx].id.clone();
+            for (ci, child) in tasks.iter().enumerate() {
+                if child.parent_id.as_deref() == Some(id.as_str()) {
+                    visit(tasks, ci, depth + 1, out, guard);
+                }
+            }
+        }
+        let valid_ids: Vec<&str> = self.tasks.iter().map(|t| t.id.as_str()).collect();
+        let mut out = Vec::new();
+        let mut guard = self.tasks.len() * 4 + 8;
+        for (i, task) in self.tasks.iter().enumerate() {
+            let has_known_parent = task
+                .parent_id
+                .as_deref()
+                .is_some_and(|parent| valid_ids.contains(&parent) && parent != task.id.as_str());
+            if !has_known_parent {
+                visit(&self.tasks, i, 0, &mut out, &mut guard);
+            }
+        }
+        // Safety net for cycles: append anything not visited yet.
+        if out.len() < self.tasks.len() {
+            for i in 0..self.tasks.len() {
+                if !out.iter().any(|(idx, _)| *idx == i) {
+                    out.push((i, 0));
+                }
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // Resolution helpers
+    // ------------------------------------------------------------------
+
+    pub fn resolve_tab(&self, reference: Option<&str>) -> Result<usize, CommandError> {
+        match reference {
+            None => {
+                if self.tabs.is_empty() {
+                    Err(CommandError::new("no tabs are open"))
+                } else {
+                    Ok(self.active)
+                }
+            }
+            Some(raw) => {
+                let raw = raw.trim();
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == raw) {
+                    return Ok(idx);
+                }
+                if let Some(idx) = self.tabs.iter().position(|t| t.title == raw) {
+                    return Ok(idx);
+                }
+                if let Ok(n) = raw.parse::<usize>()
+                    && n >= 1
+                    && n <= self.tabs.len()
+                {
+                    return Ok(n - 1);
+                }
+                Err(CommandError::new(format!(
+                    "tab '{raw}' not found (use a tab id like 'tab-1', an exact title, or a 1-based index)"
+                )))
+            }
+        }
+    }
+
+    pub fn resolve_task(&self, reference: &str) -> Result<usize, CommandError> {
+        let raw = reference.trim();
+        if let Some(idx) = self.tasks.iter().position(|t| t.id == raw) {
+            return Ok(idx);
+        }
+        let matches: Vec<usize> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.title == raw)
+            .map(|(i, _)| i)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0]),
+            0 => Err(CommandError::new(format!("task '{raw}' not found"))),
+            _ => Err(CommandError::new(format!(
+                "task title '{raw}' is ambiguous; use the task id instead"
+            ))),
+        }
+    }
+
+    pub fn resolve_cwd(&self, input: Option<&str>) -> Result<PathBuf, CommandError> {
+        let base = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.workspace.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+        let path = match input {
+            None => base,
+            Some(raw) => {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    base
+                } else {
+                    let expanded = expand_tilde(raw);
+                    if expanded.is_absolute() {
+                        expanded
+                    } else {
+                        base.join(expanded)
+                    }
+                }
+            }
+        };
+        if !path.exists() {
+            return Err(CommandError::new(format!(
+                "directory does not exist: {}",
+                path.display()
+            )));
+        }
+        if !path.is_dir() {
+            return Err(CommandError::new(format!(
+                "not a directory: {}",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    pub fn resolve_launch(&self, spec: &TabSpec) -> Result<Launch, CommandError> {
+        if spec.command.is_some() && spec.agent.is_some() {
+            return Err(CommandError::new(
+                "provide either `command` or `agent`, not both",
+            ));
+        }
+        let cwd = self.resolve_cwd(spec.cwd.as_deref())?;
+        let title_override = spec
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(command) = spec.command.as_deref() {
+            let command = command.trim();
+            if command.is_empty() {
+                return Err(CommandError::new("command must not be empty"));
+            }
+            let first = command.split_whitespace().next().unwrap_or("command");
+            let first = first.trim_matches(|c| c == '"' || c == '\'' || c == ';');
+            let label = first.rsplit('/').next().unwrap_or(first).to_string();
+            return Ok(Launch {
+                program: self.cfg.shell(),
+                args: vec!["-c".to_string(), command.to_string()],
+                label: label.clone(),
+                agent: None,
+                title: title_override.unwrap_or_else(|| label.clone()),
+                startup_delay_ms: 0,
+                cwd,
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: Vec::new(),
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                resume_session_id: None,
+                model: None,
+                effort: EffortLevel::Default,
+                role_label: None,
+            });
+        }
+        let agent_name = spec.agent.as_deref().unwrap_or("shell");
+        self.launch_for_agent(agent_name, title_override, cwd, Some(RuntimeKind::Pty))
+    }
+
+    pub fn launch_for_agent(
+        &self,
+        agent_name: &str,
+        title_override: Option<String>,
+        cwd: PathBuf,
+        runtime_override: Option<RuntimeKind>,
+    ) -> Result<Launch, CommandError> {
+        let preset = match self.cfg.agents.get(agent_name) {
+            Some(preset) => preset,
+            None if agent_name == "shell" => {
+                return Ok(Launch {
+                    program: self.cfg.shell(),
+                    args: Vec::new(),
+                    label: "shell".to_string(),
+                    agent: Some("shell".to_string()),
+                    title: title_override.unwrap_or_else(|| "shell".to_string()),
+                    startup_delay_ms: 0,
+                    cwd,
+                    runtime: RuntimeKind::Pty,
+                    acp_command: None,
+                    acp_args: Vec::new(),
+                    mcp_inject: McpInjectMode::None,
+                    ready_pattern: None,
+                    resume_session_id: None,
+                    model: None,
+                    effort: EffortLevel::Default,
+                    role_label: None,
+                });
+            }
+            None => {
+                return Err(CommandError::new(format!(
+                    "unknown agent preset '{agent_name}'. Available: {}",
+                    self.agent_names_ordered().join(", ")
+                )));
+            }
+        };
+        let title = title_override.unwrap_or_else(|| {
+            if agent_name == "shell" {
+                "shell".to_string()
+            } else {
+                agent_name.to_string()
+            }
+        });
+        if preset.is_shell_like() {
+            return Ok(Launch {
+                program: self.cfg.shell(),
+                args: preset.args.clone(),
+                label: "shell".to_string(),
+                agent: Some(agent_name.to_string()),
+                title,
+                startup_delay_ms: preset.startup_delay_ms,
+                cwd,
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: Vec::new(),
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                resume_session_id: None,
+                model: None,
+                effort: EffortLevel::Default,
+                role_label: None,
+            });
+        }
+        let requested_runtime = runtime_override.unwrap_or(match preset.runtime {
+            RuntimeKind::Auto => self.cfg.default_runtime,
+            other => other,
+        });
+        let acp_available = preset
+            .acp_command
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .is_some_and(|c| self.program_available(c));
+        let effective_runtime = match requested_runtime {
+            RuntimeKind::Acp => {
+                if preset
+                    .acp_command
+                    .as_deref()
+                    .is_none_or(|c| c.trim().is_empty())
+                {
+                    return Err(CommandError::new(format!(
+                        "agent '{agent_name}' has no acp_command configured in config.toml"
+                    )));
+                }
+                RuntimeKind::Acp
+            }
+            RuntimeKind::Pty => RuntimeKind::Pty,
+            RuntimeKind::Auto => {
+                if acp_available {
+                    RuntimeKind::Acp
+                } else {
+                    RuntimeKind::Pty
+                }
+            }
+        };
+        let resolved_program = self.resolve_agent_command(agent_name, &preset.command);
+        Ok(Launch {
+            program: resolved_program,
+            args: preset.args.clone(),
+            label: if effective_runtime == RuntimeKind::Acp {
+                format!("{agent_name} [acp]")
+            } else {
+                agent_name.to_string()
+            },
+            agent: Some(agent_name.to_string()),
+            title,
+            startup_delay_ms: preset.startup_delay_ms,
+            cwd,
+            runtime: effective_runtime,
+            acp_command: preset.acp_command.clone(),
+            acp_args: preset.acp_args.clone(),
+            mcp_inject: preset.mcp_inject,
+            ready_pattern: preset.ready_pattern.clone(),
+            resume_session_id: None,
+            model: None,
+            effort: EffortLevel::Default,
+            role_label: None,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Tabs
+    // ------------------------------------------------------------------
+
+    pub fn open_initial(&mut self, initial: Option<(String, Vec<String>)>) {
+        let launch = match initial {
+            Some((program, args)) => {
+                let label = program.rsplit('/').next().unwrap_or(&program).to_string();
+                Launch {
+                    program,
+                    args,
+                    label: label.clone(),
+                    agent: None,
+                    title: label,
+                    startup_delay_ms: 0,
+                    cwd: self.cwd.clone(),
+                    runtime: RuntimeKind::Pty,
+                    acp_command: None,
+                    acp_args: Vec::new(),
+                    mcp_inject: McpInjectMode::None,
+                    ready_pattern: None,
+                    resume_session_id: None,
+                    model: None,
+                    effort: EffortLevel::Default,
+                    role_label: None,
+                }
+            }
+            None => {
+                let spec = TabSpec {
+                    title: None,
+                    command: None,
+                    agent: None,
+                    cwd: None,
+                };
+                match self.resolve_launch(&spec) {
+                    Ok(launch) => launch,
+                    Err(err) => {
+                        self.toast(err.to_string(), Tone::Danger);
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(err) = self.create_tab(launch, true, None) {
+            self.toast(err.to_string(), Tone::Danger);
+        }
+    }
+
+    pub fn create_tab(
+        &mut self,
+        launch: Launch,
+        activate: bool,
+        task_id: Option<String>,
+    ) -> Result<(usize, Value), CommandError> {
+        let tab_id = self.next_id("tab");
+        let term_id = self.next_id("term");
+        let per_task_mcp = self.mcp_url_for(task_id.as_deref(), Some(&tab_id));
+        let hook_url = self.hook_url_for(task_id.as_deref(), Some(&tab_id));
+
+        let (pty_handle, acp_handle) = if launch.runtime == RuntimeKind::Acp {
+            let acp_prog = launch.acp_command.clone().ok_or_else(|| {
+                CommandError::new(format!("no acp_command configured for '{}'", launch.label))
+            })?;
+            let mut env = vec![
+                ("KONSOL".to_string(), "1".to_string()),
+                ("KONSOL_TAB_ID".to_string(), tab_id.clone()),
+            ];
+            if let Some(url) = &per_task_mcp {
+                env.push(("KONSOL_MCP_URL".to_string(), url.clone()));
+            }
+            if let Some(hurl) = &hook_url {
+                env.push(("KONSOL_HOOK_URL".to_string(), hurl.clone()));
+            }
+            if let Some(tid) = &task_id {
+                env.push(("KONSOL_TASK_ID".to_string(), tid.clone()));
+            }
+            if let Some(model) = &launch.model {
+                env.push(("KONSOL_AGENT_MODEL".to_string(), model.clone()));
+            }
+            if launch.effort != EffortLevel::Default {
+                env.push((
+                    "KONSOL_AGENT_EFFORT".to_string(),
+                    launch.effort.as_str().to_string(),
+                ));
+            }
+            if let Some(role) = &launch.role_label {
+                env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
+            }
+            let mut mcp_servers = Vec::new();
+            if let Some(url) = &per_task_mcp {
+                let mut headers = vec![("X-Konsol-Tab-Id".to_string(), tab_id.clone())];
+                if let Some(tid) = &task_id {
+                    headers.push(("X-Konsol-Task-Id".to_string(), tid.clone()));
+                }
+                mcp_servers.push(AcpMcpServer::Http {
+                    name: "konsol".to_string(),
+                    url: url.clone(),
+                    headers,
+                });
+            }
+            let acp = AcpHandle::spawn(
+                AcpSpawnRequest {
+                    tag: term_id.clone(),
+                    program: acp_prog.clone(),
+                    args: launch.acp_args.clone(),
+                    cwd: launch.cwd.clone(),
+                    env,
+                    mcp_servers,
+                    resume_session_id: launch.resume_session_id.clone(),
+                    client_version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+                self.acp_tx.clone(),
+            )
+            .map_err(|err| {
+                CommandError::new(format!("failed to start ACP agent '{acp_prog}': {err:#}"))
+            })?;
+            (None, Some(acp))
+        } else {
+            let mut args = launch.args.clone();
+            append_model_effort_args(
+                &mut args,
+                launch.agent.as_deref(),
+                launch.model.as_deref(),
+                launch.effort,
+            );
+            let mut extra_env: Vec<(String, String)> = Vec::new();
+            if let Some(model) = &launch.model {
+                extra_env.push(("KONSOL_AGENT_MODEL".to_string(), model.clone()));
+            }
+            if launch.effort != EffortLevel::Default {
+                extra_env.push((
+                    "KONSOL_AGENT_EFFORT".to_string(),
+                    launch.effort.as_str().to_string(),
+                ));
+            }
+            if let Some(role) = &launch.role_label {
+                extra_env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
+            }
+            if let Some(url) = &per_task_mcp {
+                match launch.mcp_inject {
+                    McpInjectMode::ClaudeConfig => {
+                        let cfg_dir = state_dir().join("mcp-configs");
+                        if std::fs::create_dir_all(&cfg_dir).is_ok() {
+                            let cfg_file = cfg_dir.join(format!("{tab_id}.json"));
+                            let payload = json!({
+                                "mcpServers": {
+                                    "konsol": {
+                                        "type": "http",
+                                        "url": url,
+                                    }
+                                }
+                            });
+                            if std::fs::write(
+                                &cfg_file,
+                                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                            )
+                            .is_ok()
+                            {
+                                args.push("--mcp-config".to_string());
+                                args.push(cfg_file.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                    McpInjectMode::CodexFlag => {
+                        args.push("-c".to_string());
+                        args.push(format!("mcp_servers.konsol.url=\"{url}\""));
+                    }
+                    McpInjectMode::OpenCodeEnv => {
+                        let oc_cfg = json!({
+                            "mcp": {
+                                "konsol": {
+                                    "type": "remote",
+                                    "url": url,
+                                }
+                            }
+                        });
+                        extra_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_cfg.to_string()));
+                    }
+                    McpInjectMode::AntigravityConfig => {
+                        #[cfg(not(test))]
+                        if let Some(home) = dirs::home_dir() {
+                            let agy_mcp = home.join(".gemini").join("config").join("mcp_config.json");
+                            let base_url = self.mcp_url.as_deref().unwrap_or(url.as_str());
+                            let _ = crate::models::upsert_antigravity_mcp_config(&agy_mcp, base_url);
+                        }
+                    }
+                    McpInjectMode::EnvOnly | McpInjectMode::None => {}
+                }
+            }
+            let mut req = SpawnRequest::new(&term_id, &launch.program, launch.cwd.clone())
+                .size(self.last_center_size.0, self.last_center_size.1)
+                .args(args.iter().cloned());
+            req.scrollback = self.cfg.scrollback_lines;
+            req.env.push(("KONSOL_TAB_ID".to_string(), tab_id.clone()));
+            if let Some(url) = &per_task_mcp {
+                req.env.push(("KONSOL_MCP_URL".to_string(), url.clone()));
+            }
+            if let Some(hurl) = &hook_url {
+                req.env.push(("KONSOL_HOOK_URL".to_string(), hurl.clone()));
+            }
+            if let Some(tid) = &task_id {
+                req.env.push(("KONSOL_TASK_ID".to_string(), tid.clone()));
+            }
+            req.env.extend(extra_env);
+            let handle = TerminalHandle::spawn(req, self.term_tx.clone()).map_err(|err| {
+                CommandError::new(format!("failed to start '{}': {err:#}", launch.program))
+            })?;
+            (Some(handle), None)
+        };
+        let (left, right) = self.default_panels();
+        // User-opened tabs get a unique title ("shell", "shell 2", ...);
+        // orchestration task tabs keep their task title.
+        let mut title = launch.title.clone();
+        if task_id.is_none() {
+            let base = title.clone();
+            let mut n = 1;
+            while self.tabs.iter().any(|t| t.title == title) {
+                n += 1;
+                title = format!("{base} {n}");
+            }
+        }
+        let runtime_label = if acp_handle.is_some() { "acp" } else { "pty" };
+        let tab = Tab {
+            id: tab_id.clone(),
+            title: title.clone(),
+            custom_title: false,
+            workspace: launch.cwd.clone(),
+            workspace_display: display_path(&launch.cwd),
+            terminal: TerminalSlot {
+                id: term_id.clone(),
+                program_label: launch.label.clone(),
+                agent: launch.agent.clone(),
+                handle: pty_handle,
+                acp: acp_handle,
+                transcript: Vec::new(),
+                acp_input: String::new(),
+                acp_session_id: launch.resume_session_id.clone(),
+                task_id: task_id.clone(),
+            },
+            left,
+            right,
+            scrollback: 0,
+        };
+        let idx = self.tabs.len();
+        let was_empty = self.tabs.is_empty();
+        self.tabs.push(tab);
+        if activate || was_empty {
+            self.active = idx;
+            self.panel_selected = [None, None];
+            if activate {
+                self.active_orchestration = None;
+            }
+        }
+        self.log_activity(
+            "tab",
+            format!("Opened tab '{}' ({})", title, launch.label),
+            Tone::Info,
+            Some(tab_id.clone()),
+            task_id,
+        );
+        let value = json!({
+            "tab_id": tab_id,
+            "terminal_id": term_id,
+            "title": title,
+            "program": launch.label,
+            "runtime": runtime_label,
+            "workspace": launch.cwd.to_string_lossy(),
+            "cwd": launch.cwd.to_string_lossy(),
+            "active": self.tabs.get(self.active).is_some_and(|t| t.id == tab_id),
+            "index": idx + 1,
+        });
+        Ok((idx, value))
+    }
+
+    pub fn select_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active_orchestration = None;
+        if idx == self.active {
+            return;
+        }
+        self.active = idx;
+        self.panel_selected = [None, None];
+    }
+
+    fn select_relative(&mut self, delta: i32) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let len = self.tabs.len() as i32;
+        let next = (self.active as i32 + delta).rem_euclid(len) as usize;
+        self.select_tab(next);
+    }
+
+    pub fn open_rename_tab(&mut self, tab_id: &str) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            self.overlay = Some(Overlay::Rename {
+                target: RenameTarget::Tab(tab.id.clone()),
+                value: tab.title.clone(),
+            });
+        }
+    }
+
+    pub(crate) fn rename_tab(&mut self, idx: usize, title: &str) -> Result<Value, CommandError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(CommandError::new("tab title must not be empty"));
+        }
+        if title.chars().count() > 80 {
+            return Err(CommandError::new(
+                "tab title is too long (max 80 characters)",
+            ));
+        }
+        let tab = self
+            .tabs
+            .get_mut(idx)
+            .ok_or_else(|| CommandError::new("tab not found"))?;
+        tab.title = title.to_string();
+        tab.custom_title = true;
+        let id = tab.id.clone();
+        Ok(json!({ "tab_id": id, "title": title }))
+    }
+
+    pub(crate) fn close_tab(&mut self, idx: usize) -> Result<Value, CommandError> {
+        if idx >= self.tabs.len() {
+            return Err(CommandError::new("tab not found"));
+        }
+        let (tab_id, tab_title, handle, acp) = {
+            let tab = &self.tabs[idx];
+            (
+                tab.id.clone(),
+                tab.title.clone(),
+                tab.terminal.handle.clone(),
+                tab.terminal.acp.clone(),
+            )
+        };
+        let mut attached: Vec<usize> = Vec::new();
+        for (i, task) in self.tasks.iter_mut().enumerate() {
+            if task.tab_id.as_deref() == Some(tab_id.as_str()) {
+                if !task.status.is_terminal() {
+                    task.status = TaskStatus::Cancelled;
+                    if task.note.is_none() {
+                        task.note = Some("tab closed".to_string());
+                    }
+                    task.updated_at = clock_now();
+                }
+                task.tab_id = None;
+                task.terminal_id = None;
+                attached.push(i);
+            }
+        }
+        for orch in &mut self.orchestrations {
+            for member in &mut orch.agents {
+                if member.tab_id.as_deref() == Some(tab_id.as_str()) {
+                    member.tab_id = None;
+                }
+            }
+        }
+        if let Some(handle) = &handle {
+            handle.kill();
+        }
+        if let Some(acp) = &acp {
+            acp.kill();
+        }
+        self.tabs.remove(idx);
+        drop(handle);
+        drop(acp);
+        // Closing a task's tab by hand cancels it; let its parent know.
+        for i in attached {
+            self.notify_parent_if_needed(i);
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.panel_selected = [None, None];
+            self.log_activity(
+                "tab",
+                format!("Closed tab '{tab_title}'"),
+                Tone::Muted,
+                None,
+                None,
+            );
+            let spec = TabSpec {
+                title: None,
+                command: None,
+                agent: None,
+                cwd: None,
+            };
+            let launch = self.resolve_launch(&spec)?;
+            self.create_tab(launch, true, None)?;
+            self.focus = Focus::Center;
+        } else {
+            if idx < self.active {
+                self.active -= 1;
+            } else if idx == self.active {
+                self.active = idx.min(self.tabs.len() - 1);
+                self.panel_selected = [None, None];
+            }
+            self.log_activity(
+                "tab",
+                format!("Closed tab '{tab_title}'"),
+                Tone::Muted,
+                None,
+                None,
+            );
+        }
+        Ok(json!({
+            "closed_tab": tab_id,
+            "title": tab_title,
+            "active_tab": self.tabs.get(self.active).map(|t| t.id.clone()),
+        }))
+    }
+
+    fn open_agent_picker(&mut self) {
+        let len = self.agent_names_ordered().len();
+        if len == 0 {
+            self.toast("No agent presets configured", Tone::Warning);
+            return;
+        }
+        self.overlay = Some(Overlay::AgentPicker { selected: 0, len });
+    }
+
+    fn spawn_from_picker(&mut self, index: usize) {
+        let Some(name) = self.agent_names_ordered().into_iter().nth(index) else {
+            return;
+        };
+        let spec = TabSpec {
+            title: Some(name.clone()),
+            command: None,
+            agent: Some(name.clone()),
+            cwd: None,
+        };
+        match self.resolve_launch(&spec) {
+            Ok(launch) => match self.create_tab(launch, true, None) {
+                Ok(_) => {
+                    self.focus = Focus::Center;
+                    self.panel_selected = [None, None];
+                }
+                Err(err) => self.toast(err.to_string(), Tone::Danger),
+            },
+            Err(err) => self.toast(err.to_string(), Tone::Danger),
+        }
+    }
+
+    fn new_shell_tab(&mut self) {
+        let spec = TabSpec {
+            title: None,
+            command: None,
+            agent: Some("shell".to_string()),
+            cwd: None,
+        };
+        match self.resolve_launch(&spec) {
+            Ok(launch) => match self.create_tab(launch, true, None) {
+                Ok(_) => {
+                    self.focus = Focus::Center;
+                    self.panel_selected = [None, None];
+                }
+                Err(err) => self.toast(err.to_string(), Tone::Danger),
+            },
+            Err(err) => self.toast(err.to_string(), Tone::Danger),
+        }
+    }
+
+    fn resize_panel(&mut self, side: Side, delta: i16) {
+        let width = match side {
+            Side::Left => &mut self.left_width,
+            Side::Right => &mut self.right_width,
+        };
+        let next = (*width as i16 + delta).clamp(16, 46) as u16;
+        *width = next;
+    }
+
+    // ------------------------------------------------------------------
+    // Terminal I/O
+    // ------------------------------------------------------------------
+
+    pub fn write_terminal(
+        &mut self,
+        tab_idx: usize,
+        text: &str,
+        submit: bool,
+    ) -> Result<(), CommandError> {
+        let tab = self
+            .tabs
+            .get_mut(tab_idx)
+            .ok_or_else(|| CommandError::new("tab not found"))?;
+        let title = tab.title.clone();
+        if let Some(acp) = tab.terminal.acp.clone() {
+            if !acp.is_alive() {
+                return Err(CommandError::new(format!(
+                    "ACP agent of tab '{title}' has exited"
+                )));
+            }
+            tab.scrollback = 0;
+            if submit {
+                tab.terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::Prompt,
+                    title: None,
+                    text: text.to_string(),
+                    tone: Tone::Accent,
+                    status: None,
+                    call_id: None,
+                });
+                acp.send_prompt(text.to_string());
+            } else {
+                tab.terminal.acp_input.push_str(text);
+            }
+            return Ok(());
+        }
+        let handle = tab
+            .terminal
+            .handle
+            .clone()
+            .ok_or_else(|| CommandError::new(format!("tab '{title}' has no terminal")))?;
+        if !handle.is_alive() {
+            return Err(CommandError::new(format!(
+                "terminal of tab '{title}' has exited"
+            )));
+        }
+        tab.scrollback = 0;
+        handle.set_scrollback(0);
+        handle
+            .write_text(text, submit)
+            .map_err(|e| CommandError::new(format!("failed to write to terminal '{title}': {e}")))
+    }
+
+    pub fn terminal_read_value(
+        &self,
+        tab_idx: usize,
+        include_scrollback: bool,
+        max_lines: usize,
+    ) -> Result<Value, CommandError> {
+        let tab = self
+            .tabs
+            .get(tab_idx)
+            .ok_or_else(|| CommandError::new("tab not found"))?;
+        if let Some(acp) = &tab.terminal.acp {
+            let text = tab.terminal.transcript_text(max_lines);
+            return Ok(json!({
+                "tab_id": tab.id,
+                "terminal_id": tab.terminal.id,
+                "title": tab.title,
+                "workspace": tab.workspace.to_string_lossy(),
+                "program": tab.terminal.program_label,
+                "agent": tab.terminal.agent,
+                "runtime": "acp",
+                "acp_session_id": tab.terminal.acp_session_id,
+                "alive": acp.is_alive(),
+                "busy": acp.is_busy(),
+                "exit_code": acp.exit_code(),
+                "bytes_read": text.len() as u64,
+                "idle_ms": if acp.is_busy() { 0 } else { 5000 },
+                "text": text,
+            }));
+        }
+        let handle = tab
+            .terminal
+            .handle
+            .as_ref()
+            .ok_or_else(|| CommandError::new(format!("tab '{}' has no terminal", tab.title)))?;
+        let rt = handle.runtime();
+        let text = handle.screen_text(include_scrollback, max_lines);
+        Ok(json!({
+            "tab_id": tab.id,
+            "terminal_id": tab.terminal.id,
+            "title": tab.title,
+            "workspace": tab.workspace.to_string_lossy(),
+            "program": tab.terminal.program_label,
+            "agent": tab.terminal.agent,
+            "runtime": "pty",
+            "alive": rt.alive,
+            "exit_code": rt.exit_code,
+            "bytes_read": rt.bytes_read,
+            "idle_ms": rt.idle_ms(),
+            "text": text,
+        }))
+    }
+
+    pub(crate) fn mark_task_active_for_tab(&mut self, tab_idx: usize) {
+        let Some(tab_id) = self.tabs.get(tab_idx).map(|t| t.id.clone()) else {
+            return;
+        };
+        for task in self.tasks.iter_mut() {
+            if task.tab_id.as_deref() == Some(tab_id.as_str())
+                && matches!(task.status, TaskStatus::Waiting | TaskStatus::Starting)
+            {
+                task.status = TaskStatus::Working;
+                task.updated_at = clock_now();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    pub fn find_action(&self, action_id: &str) -> Option<(usize, ActionSpec)> {
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            for panel in [&tab.left, &tab.right] {
+                for widget in &panel.widgets {
+                    if let WidgetBody::Actions { buttons } = &widget.body {
+                        for button in buttons {
+                            if button.id.as_deref() == Some(action_id) {
+                                return Some((ti, button.action.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn prepare_action(
+        &mut self,
+        origin: usize,
+        action: ActionSpec,
+    ) -> Result<PreparedAction, CommandError> {
+        match action {
+            ActionSpec::TerminalInput { text, submit } => {
+                self.write_terminal(origin, &text, submit)?;
+                self.mark_task_active_for_tab(origin);
+                let tab_id = self.tabs.get(origin).map(|t| t.id.clone());
+                Ok(PreparedAction::Done(json!({
+                    "ok": true,
+                    "kind": "terminal_input",
+                    "tab_id": tab_id,
+                    "submitted": submit,
+                })))
+            }
+            ActionSpec::Notify { message, level } => {
+                let tone = level.unwrap_or(Tone::Info);
+                self.toast(message.clone(), tone);
+                self.log_activity("notify", message.clone(), tone, None, None);
+                Ok(PreparedAction::Done(json!({
+                    "ok": true,
+                    "kind": "notify",
+                    "message": message,
+                })))
+            }
+            ActionSpec::SelectTab { tab } => {
+                let idx = self.resolve_tab(Some(&tab))?;
+                self.select_tab(idx);
+                self.focus = Focus::Center;
+                Ok(PreparedAction::Done(json!({
+                    "ok": true,
+                    "kind": "select_tab",
+                    "active_tab": self.tabs[idx].id,
+                })))
+            }
+            ActionSpec::OpenTab {
+                title,
+                agent,
+                command,
+                cwd,
+            } => Ok(PreparedAction::Deferred(AppCommand::TabCreate {
+                spec: TabSpec {
+                    title,
+                    command,
+                    agent,
+                    cwd,
+                },
+                activate: true,
+            })),
+            ActionSpec::RunCommand {
+                title,
+                command,
+                cwd,
+                worktree,
+                activate,
+            } => Ok(PreparedAction::Deferred(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title,
+                    prompt: None,
+                    agent: None,
+                    command: Some(command),
+                    cwd,
+                    worktree,
+                    base: None,
+                    activate: Some(activate),
+                    parent: None,
+                    ..Default::default()
+                },
+                activate,
+            })),
+            ActionSpec::AgentTask {
+                title,
+                prompt,
+                agent,
+                cwd,
+                worktree,
+                base,
+                activate,
+            } => Ok(PreparedAction::Deferred(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title,
+                    prompt: Some(prompt),
+                    agent,
+                    command: None,
+                    cwd,
+                    worktree,
+                    base,
+                    activate: Some(activate),
+                    parent: None,
+                    ..Default::default()
+                },
+                activate,
+            })),
+            ActionSpec::PermissionRespond {
+                request_id,
+                decision,
+            } => Ok(PreparedAction::Deferred(AppCommand::PermissionRespond {
+                request_id,
+                decision,
+            })),
+        }
+    }
+
+    /// Handle the pseudo actions of the left navigation (shells, tasks,
+    /// "+ New shell", "+ New" orchestration). Returns true when `id` was a
+    /// navigation id.
+    fn activate_nav_pseudo(&mut self, id: &str) -> bool {
+        if let Some(orch_id) = id.strip_prefix("@orch:") {
+            self.select_orchestration(orch_id);
+            return true;
+        }
+        if let Some(rest) = id.strip_prefix("@orch-agent:") {
+            if let Some((orch_id, agent_id)) = rest.split_once(':') {
+                self.select_orchestration(orch_id);
+                if let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id)
+                    && let Some(pos) = orch.agents.iter().position(|a| a.id == agent_id)
+                {
+                    self.orch_selected_agent.insert(orch_id.to_string(), pos);
+                }
+            }
+            return true;
+        }
+        if let Some(tab_id) = id.strip_prefix("@tab:") {
+            match self.tabs.iter().position(|t| t.id == tab_id) {
+                Some(idx) => {
+                    self.active_orchestration = None;
+                    self.select_tab(idx);
+                    self.focus = Focus::Center;
+                }
+                None => self.toast("That tab is no longer open", Tone::Warning),
+            }
+            return true;
+        }
+        if let Some(task_id) = id.strip_prefix("@task:") {
+            match self.tasks.iter().find(|t| t.id == task_id) {
+                Some(task) => match task.tab_id.as_deref() {
+                    Some(tab_id) => match self.tabs.iter().position(|t| t.id == tab_id) {
+                        Some(idx) => {
+                            self.active_orchestration = None;
+                            self.select_tab(idx);
+                            self.focus = Focus::Center;
+                        }
+                        None => self.toast("That task's tab is no longer open", Tone::Warning),
+                    },
+                    None => self.toast(
+                        format!("Task '{}' has no open tab", task.title),
+                        Tone::Warning,
+                    ),
+                },
+                None => self.toast("That task no longer exists", Tone::Warning),
+            }
+            return true;
+        }
+        match id {
+            "@new-shell" => {
+                self.new_shell_tab();
+                true
+            }
+            "@new-orchestration" => {
+                self.open_new_orchestration_dialog();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Synchronous path used by keyboard/mouse interaction.
+    pub fn activate_ui_action(&mut self, id: &str) {
+        if self.activate_nav_pseudo(id) {
+            return;
+        }
+        match self.find_action(id) {
+            None => self.toast(format!("Action '{id}' not found"), Tone::Warning),
+            Some((origin, action)) => match self.prepare_action(origin, action) {
+                Ok(PreparedAction::Done(_)) => {}
+                Ok(PreparedAction::Deferred(cmd)) => self.pending_commands.push(cmd),
+                Err(err) => self.toast(err.to_string(), Tone::Danger),
+            },
+        }
+    }
+
+    /// Async path used by the MCP `action_invoke` tool: deferred actions are
+    /// awaited before returning.
+    pub async fn invoke_action_async(&mut self, id: &str) -> Result<Value, CommandError> {
+        if let Some(tab_id) = id.strip_prefix("@tab:") {
+            let idx = self
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id)
+                .ok_or_else(|| CommandError::new(format!("tab '{tab_id}' is not open")))?;
+            self.select_tab(idx);
+            self.focus = Focus::Center;
+            return Ok(json!({
+                "ok": true,
+                "kind": "select_tab",
+                "active_tab": tab_id,
+            }));
+        }
+        if let Some(task_id) = id.strip_prefix("@task:") {
+            let task = self
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .cloned()
+                .ok_or_else(|| CommandError::new(format!("task '{task_id}' not found")))?;
+            let tab_id = task.tab_id.ok_or_else(|| {
+                CommandError::new(format!("task '{}' has no open tab", task.title))
+            })?;
+            let idx = self
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id)
+                .ok_or_else(|| CommandError::new(format!("tab '{tab_id}' is not open")))?;
+            self.select_tab(idx);
+            self.focus = Focus::Center;
+            return Ok(
+                json!({ "ok": true, "kind": "select_task", "task_id": task_id, "active_tab": tab_id }),
+            );
+        }
+        match id {
+            "@new-shell" => {
+                let spec = TabSpec {
+                    title: None,
+                    command: None,
+                    agent: Some("shell".to_string()),
+                    cwd: None,
+                };
+                return self
+                    .execute_command(AppCommand::TabCreate {
+                        spec,
+                        activate: true,
+                    })
+                    .await;
+            }
+            "@new-orchestration" => {
+                return Err(CommandError::new(
+                    "the + New orchestration dialog is interactive; use task_create / delegate_task instead",
+                ));
+            }
+            _ => {}
+        }
+        let (origin, action) = self
+            .find_action(id)
+            .ok_or_else(|| CommandError::new(format!("action '{id}' not found")))?;
+        match self.prepare_action(origin, action)? {
+            PreparedAction::Done(value) => Ok(value),
+            PreparedAction::Deferred(cmd) => self.execute_command(cmd).await,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Internal signals, terminal events, ticks
+    // ------------------------------------------------------------------
+
+    pub fn handle_signal(&mut self, signal: AppSignal) {
+        match signal {
+            AppSignal::SendPrompt {
+                tab_id,
+                terminal_id,
+                text,
+            } => {
+                let Some(idx) = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == tab_id && t.terminal.id == terminal_id)
+                else {
+                    return;
+                };
+                if let Err(err) = self.write_terminal(idx, &text, true) {
+                    self.toast(err.to_string(), Tone::Danger);
+                    return;
+                }
+                for task in self.tasks.iter_mut() {
+                    if task.terminal_id.as_deref() == Some(terminal_id.as_str())
+                        && matches!(task.status, TaskStatus::Starting | TaskStatus::Waiting)
+                    {
+                        task.status = TaskStatus::Working;
+                        if task
+                            .note
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("awaiting "))
+                        {
+                            task.note = None;
+                        }
+                        task.updated_at = clock_now();
+                    }
+                }
+            }
+            AppSignal::PromptBlocked {
+                tab_id,
+                task_id,
+                reason,
+            } => {
+                let mut task_title = task_id.clone();
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task_title = task.title.clone();
+                    if !task.status.is_terminal() {
+                        task.status = TaskStatus::Waiting;
+                        task.note = Some(format!("awaiting {reason} — open tab & confirm"));
+                        task.updated_at = clock_now();
+                    }
+                }
+                self.toast(
+                    format!("{task_title}: {reason} — switch to tab & confirm"),
+                    Tone::Warning,
+                );
+                self.log_activity(
+                    "trust",
+                    format!("Paused prompt for '{task_title}': waiting for {reason}"),
+                    Tone::Warning,
+                    Some(tab_id),
+                    Some(task_id),
+                );
+            }
+            AppSignal::ModelsDiscovered {
+                agent,
+                models,
+                source,
+            } => {
+                self.discovering_models.remove(&agent);
+                self.discovered_models
+                    .insert(agent.clone(), (models, source.clone()));
+                // If the Model picker is currently open for this agent, refresh it live!
+                if let Some(Overlay::OrchModelPicker {
+                    orch_id,
+                    agent_id,
+                    agent_name,
+                    selected,
+                    models: picker_models,
+                    source: picker_source,
+                    loading,
+                    ..
+                }) = self.overlay.as_mut()
+                    && *agent_name == agent
+                {
+                    let cur = self
+                        .orchestrations
+                        .iter()
+                        .find(|o| o.id == *orch_id)
+                        .and_then(|o| o.agents.iter().find(|a| a.id == *agent_id))
+                        .and_then(|a| a.model.clone());
+                    let mut next = vec!["default".to_string()];
+                    if let Some((live, _)) = self.discovered_models.get(&agent) {
+                        for m in live {
+                            if !next.contains(m) {
+                                next.push(m.clone());
+                            }
+                        }
+                    }
+                    if let Some(c) = cur
+                        && !c.trim().is_empty()
+                        && !next.contains(&c)
+                    {
+                        next.push(c);
+                    }
+                    *picker_models = next;
+                    *picker_source = source;
+                    *loading = false;
+                    if *selected > picker_models.len() {
+                        *selected = 0;
+                    }
+                }
+            }
+            AppSignal::VerificationFinished {
+                task_id,
+                command,
+                passed,
+                exit_code,
+                output,
+                attempts,
+            } => {
+                self.handle_verification_finished(
+                    &task_id,
+                    command,
+                    passed,
+                    exit_code,
+                    output,
+                    attempts,
+                );
+            }
+        }
+    }
+
+    pub fn handle_verification_finished(
+        &mut self,
+        task_id: &str,
+        command: String,
+        passed: bool,
+        exit_code: Option<i32>,
+        output: String,
+        attempts: u32,
+    ) {
+        let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return;
+        };
+        let result = VerificationResult {
+            command: command.clone(),
+            passed,
+            exit_code,
+            output: output.clone(),
+            attempts,
+            ran_at: clock_now(),
+        };
+        let (title, max_retries, tab_id) = {
+            let task = &mut self.tasks[idx];
+            task.verification = Some(result);
+            task.updated_at = clock_now();
+            (
+                task.title.clone(),
+                task.max_verify_retries,
+                task.tab_id.clone(),
+            )
+        };
+        if passed {
+            {
+                let task = &mut self.tasks[idx];
+                task.status = TaskStatus::Done;
+                if task.note.is_none() {
+                    task.note = Some(format!("verified ({command})"));
+                }
+                task.updated_at = clock_now();
+            }
+            if let Some(tid) = &tab_id
+                && let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == tid)
+                && tab.terminal.is_acp()
+            {
+                tab.terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::System,
+                    title: Some(format!("Verification passed: {command}")),
+                    text: clamp_text(&output, 400),
+                    tone: Tone::Success,
+                    status: Some("passed".into()),
+                    call_id: None,
+                });
+            }
+            self.log_activity(
+                "verify",
+                format!("Verification passed for '{title}' ({command})"),
+                Tone::Success,
+                tab_id,
+                Some(task_id.to_string()),
+            );
+            self.notify_parent_if_needed(idx);
+            self.schedule_dependents();
+            self.persist_state(
+                Some("task_verified"),
+                Some(json!({"task_id": task_id, "passed": true, "command": command})),
+            );
+            return;
+        }
+
+        // Verification failed: retry automatically by feeding failure output
+        // back to the live agent if retry budget allows.
+        let tab_idx = tab_id
+            .as_deref()
+            .and_then(|tid| self.tabs.iter().position(|t| t.id == tid));
+        let alive = tab_idx.is_some_and(|ti| self.tabs[ti].terminal.is_alive());
+        if attempts <= max_retries
+            && alive
+            && let Some(ti) = tab_idx
+        {
+            let tail: String = {
+                let chars: Vec<char> = output.chars().collect();
+                let start = chars.len().saturating_sub(2000);
+                chars[start..].iter().collect()
+            };
+            let feedback = format!(
+                "[konsol verification failed (attempt {attempts}/{max_retries})]\nCommand: `{command}` (exit {})\nOutput:\n{tail}\n\nPlease fix the failures and re-verify (or call task_complete again once passing).",
+                exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into())
+            );
+            let _ = self.write_terminal(ti, &feedback, true);
+            let task = &mut self.tasks[idx];
+            task.status = TaskStatus::Working;
+            task.note = Some(format!(
+                "verify failed (attempt {attempts}/{max_retries}); fixing"
+            ));
+            task.parent_notified = false;
+            task.updated_at = clock_now();
+            self.log_activity(
+                "verify",
+                format!(
+                    "Verification failed for '{title}' — sent retry {attempts}/{max_retries}"
+                ),
+                Tone::Warning,
+                tab_id,
+                Some(task_id.to_string()),
+            );
+            self.persist_state(
+                Some("task_verify_retry"),
+                Some(json!({"task_id": task_id, "attempt": attempts})),
+            );
+            return;
+        }
+
+        // Retries exhausted or process exited: mark task failed.
+        {
+            let task = &mut self.tasks[idx];
+            task.status = TaskStatus::Failed;
+            task.exit_code = exit_code;
+            task.note = Some(format!("verification failed: {command}"));
+            task.updated_at = clock_now();
+        }
+        self.log_activity(
+            "verify",
+            format!("Verification failed for '{title}' ({command})"),
+            Tone::Danger,
+            tab_id,
+            Some(task_id.to_string()),
+        );
+        self.notify_parent_if_needed(idx);
+        self.schedule_dependents();
+        self.persist_state(
+            Some("task_verified"),
+            Some(json!({"task_id": task_id, "passed": false, "command": command})),
+        );
+    }
+
+    pub fn spawn_verification_gate(&self, task_id: String, cwd: PathBuf, command: String, attempts: u32) {
+        let signal_tx = self.signal_tx.clone();
+        let shell = self.cfg.shell();
+        tokio::spawn(async move {
+            let output = tokio::process::Command::new(&shell)
+                .args(["-c", &command])
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+            match output {
+                Ok(out) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.trim().is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    let _ = signal_tx.send(AppSignal::VerificationFinished {
+                        task_id,
+                        command,
+                        passed: out.status.success(),
+                        exit_code: out.status.code(),
+                        output: combined,
+                        attempts,
+                    });
+                }
+                Err(err) => {
+                    let _ = signal_tx.send(AppSignal::VerificationFinished {
+                        task_id,
+                        command,
+                        passed: false,
+                        exit_code: None,
+                        output: format!("failed to run verification command: {err}"),
+                        attempts,
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn handle_acp_event(&mut self, event: AcpEvent) {
+        match event {
+            AcpEvent::SessionReady {
+                tag,
+                session_id,
+                agent_name,
+                agent_version,
+            } => {
+                let mut tab_id = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    tab.terminal.acp_session_id = Some(session_id.clone());
+                    tab_id = Some(tab.id.clone());
+                    let label = match (agent_name.as_deref(), agent_version.as_deref()) {
+                        (Some(n), Some(v)) => format!("{n} {v}"),
+                        (Some(n), None) => n.to_string(),
+                        _ => tab.terminal.program_label.clone(),
+                    };
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::System,
+                        title: Some("ACP session ready".into()),
+                        text: format!("{label} · session {session_id}"),
+                        tone: Tone::Success,
+                        status: Some("ready".into()),
+                        call_id: None,
+                    });
+                }
+                if let Some(task) = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
+                {
+                    task.acp_session_id = Some(session_id.clone());
+                    if task.status == TaskStatus::Starting {
+                        task.status = TaskStatus::Working;
+                    }
+                    task.updated_at = clock_now();
+                    let tid = task.id.clone();
+                    self.log_activity(
+                        "acp",
+                        format!("ACP session ready: {session_id}"),
+                        Tone::Success,
+                        tab_id,
+                        Some(tid),
+                    );
+                }
+                self.persist_state(
+                    Some("acp_session_ready"),
+                    Some(json!({"terminal_id": tag, "session_id": session_id})),
+                );
+            }
+            AcpEvent::SessionFailed { tag, error } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::Error,
+                        title: Some("ACP handshake failed".into()),
+                        text: error.clone(),
+                        tone: Tone::Danger,
+                        status: Some("failed".into()),
+                        call_id: None,
+                    });
+                }
+                if let Some(idx) = self
+                    .tasks
+                    .iter()
+                    .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
+                {
+                    self.tasks[idx].status = TaskStatus::Failed;
+                    self.tasks[idx].note = Some(clamp_text(&error, 160));
+                    self.tasks[idx].updated_at = clock_now();
+                    self.notify_parent_if_needed(idx);
+                    self.schedule_dependents();
+                }
+                self.toast(format!("ACP failed: {}", clamp_text(&error, 60)), Tone::Danger);
+            }
+            AcpEvent::MessageChunk { tag, text } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    if let Some(last) = tab.terminal.transcript.last_mut()
+                        && last.kind == TranscriptKind::Message
+                    {
+                        last.text.push_str(&text);
+                    } else {
+                        tab.terminal.transcript.push(TranscriptEntry {
+                            at: clock_now(),
+                            kind: TranscriptKind::Message,
+                            title: None,
+                            text,
+                            tone: Tone::Neutral,
+                            status: None,
+                            call_id: None,
+                        });
+                    }
+                }
+            }
+            AcpEvent::ThoughtChunk { tag, text } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    if let Some(last) = tab.terminal.transcript.last_mut()
+                        && last.kind == TranscriptKind::Thought
+                    {
+                        last.text.push_str(&text);
+                    } else {
+                        tab.terminal.transcript.push(TranscriptEntry {
+                            at: clock_now(),
+                            kind: TranscriptKind::Thought,
+                            title: None,
+                            text,
+                            tone: Tone::Muted,
+                            status: None,
+                            call_id: None,
+                        });
+                    }
+                }
+            }
+            AcpEvent::ToolCall {
+                tag,
+                call_id,
+                title,
+                kind,
+                status,
+                detail,
+                path,
+            } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    let body = match (&path, &detail) {
+                        (Some(p), Some(d)) => format!("{p} — {d}"),
+                        (Some(p), None) => p.clone(),
+                        (None, Some(d)) => d.clone(),
+                        (None, None) => kind.clone(),
+                    };
+                    let tone = match status.as_str() {
+                        "completed" => Tone::Success,
+                        "failed" | "error" => Tone::Danger,
+                        _ => Tone::Info,
+                    };
+                    if let Some(existing) = tab
+                        .terminal
+                        .transcript
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.call_id.as_deref() == Some(call_id.as_str()))
+                    {
+                        existing.status = Some(status);
+                        existing.tone = tone;
+                        if !body.is_empty() {
+                            existing.text = body;
+                        }
+                    } else {
+                        tab.terminal.transcript.push(TranscriptEntry {
+                            at: clock_now(),
+                            kind: TranscriptKind::ToolCall,
+                            title: Some(title),
+                            text: body,
+                            tone,
+                            status: Some(status),
+                            call_id: Some(call_id),
+                        });
+                    }
+                }
+            }
+            AcpEvent::Plan { tag, entries } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    let text = entries
+                        .iter()
+                        .map(|(c, s)| format!("[{s}] {c}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::System,
+                        title: Some("Plan".into()),
+                        text,
+                        tone: Tone::Info,
+                        status: None,
+                        call_id: None,
+                    });
+                }
+            }
+            AcpEvent::PermissionRequested {
+                tag,
+                session_id,
+                tool_name,
+                title,
+                detail,
+                path,
+                kind,
+                options,
+                reply,
+            } => {
+                self.handle_acp_permission(
+                    tag, session_id, tool_name, title, detail, path, kind, options, reply,
+                );
+            }
+            AcpEvent::PromptCompleted { tag, stop_reason } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::System,
+                        title: Some("Turn complete".into()),
+                        text: format!("stopReason: {stop_reason}"),
+                        tone: if stop_reason == "cancelled" {
+                            Tone::Warning
+                        } else {
+                            Tone::Success
+                        },
+                        status: Some(stop_reason.clone()),
+                        call_id: None,
+                    });
+                }
+                if let Some(idx) = self
+                    .tasks
+                    .iter()
+                    .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
+                {
+                    if self.tasks[idx].status.is_terminal() {
+                        return;
+                    }
+                    let has_queued = !self.tasks[idx].queue.is_empty();
+                    let verify_cmd = self.tasks[idx].verify_cmd.clone();
+                    let already_verified = self.tasks[idx]
+                        .verification
+                        .as_ref()
+                        .is_some_and(|v| v.passed);
+                    if !has_queued
+                        && self.cfg.auto_verify
+                        && stop_reason != "cancelled"
+                        && let Some(cmd) = verify_cmd
+                        && !already_verified
+                    {
+                        let attempts = self.tasks[idx]
+                            .verification
+                            .as_ref()
+                            .map(|v| v.attempts + 1)
+                            .unwrap_or(1);
+                        let task_id = self.tasks[idx].id.clone();
+                        let cwd = PathBuf::from(&self.tasks[idx].cwd);
+                        self.tasks[idx].note = Some(format!("verifying ({cmd})..."));
+                        self.tasks[idx].updated_at = clock_now();
+                        self.spawn_verification_gate(task_id, cwd, cmd, attempts);
+                        return;
+                    }
+                    let task = &mut self.tasks[idx];
+                    if stop_reason == "cancelled" {
+                        task.status = TaskStatus::Waiting;
+                        task.note = Some("turn cancelled".into());
+                    } else if task.completion.is_some() {
+                        task.status = TaskStatus::Done;
+                    } else {
+                        task.status = TaskStatus::Waiting;
+                    }
+                    task.updated_at = clock_now();
+                    if task.status.is_terminal() {
+                        self.notify_parent_if_needed(idx);
+                        self.schedule_dependents();
+                    }
+                    self.persist_state(
+                        Some("acp_turn_complete"),
+                        Some(json!({"task_id": self.tasks[idx].id, "stop_reason": stop_reason})),
+                    );
+                }
+            }
+            AcpEvent::PromptFailed { tag, error } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::Error,
+                        title: Some("Prompt failed".into()),
+                        text: error.clone(),
+                        tone: Tone::Danger,
+                        status: Some("error".into()),
+                        call_id: None,
+                    });
+                }
+                if let Some(idx) = self
+                    .tasks
+                    .iter()
+                    .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
+                    && !self.tasks[idx].status.is_terminal()
+                {
+                    self.tasks[idx].status = TaskStatus::Failed;
+                    self.tasks[idx].note = Some(clamp_text(&error, 160));
+                    self.tasks[idx].updated_at = clock_now();
+                    self.notify_parent_if_needed(idx);
+                    self.schedule_dependents();
+                }
+            }
+            AcpEvent::Stderr { tag, line } => {
+                tracing::debug!("acp[{tag}] stderr: {line}");
+            }
+            AcpEvent::Exited {
+                tag,
+                exit_code,
+                success,
+            } => {
+                if let Some(idx) = self
+                    .tasks
+                    .iter()
+                    .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
+                {
+                    if !self.tasks[idx].status.is_terminal() {
+                        let status = if success {
+                            TaskStatus::Done
+                        } else if exit_code == Some(130) {
+                            TaskStatus::Cancelled
+                        } else {
+                            TaskStatus::Failed
+                        };
+                        self.tasks[idx].status = status;
+                        self.tasks[idx].exit_code = exit_code;
+                        self.tasks[idx].updated_at = clock_now();
+                        let title = self.tasks[idx].title.clone();
+                        let tid = self.tasks[idx].id.clone();
+                        self.log_activity(
+                            "acp",
+                            format!("ACP task '{}' exited ({})", title, status.label()),
+                            status.tone(),
+                            self.tasks[idx].tab_id.clone(),
+                            Some(tid),
+                        );
+                    }
+                    self.notify_parent_if_needed(idx);
+                    self.schedule_dependents();
+                    self.persist_state(Some("acp_exited"), Some(json!({"terminal_id": tag})));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_acp_permission(
+        &mut self,
+        tag: String,
+        session_id: String,
+        tool_name: String,
+        title: String,
+        detail: Option<String>,
+        path: Option<String>,
+        kind: String,
+        options: Vec<PermissionOption>,
+        reply: oneshot::Sender<AcpPermissionOutcome>,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.terminal.id == tag) else {
+            let _ = reply.send(AcpPermissionOutcome::Cancelled);
+            return;
+        };
+        let tab_id = self.tabs[tab_idx].id.clone();
+        let tab_cwd = self.tabs[tab_idx].workspace.clone();
+        let task_idx = self
+            .tasks
+            .iter()
+            .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()));
+        let task_id = task_idx.map(|i| self.tasks[i].id.clone());
+        let policy = task_idx
+            .map(|i| self.tasks[i].permission_policy)
+            .unwrap_or(self.cfg.default_permission_policy);
+        let scope = task_idx.and_then(|i| self.tasks[i].scope.clone());
+        let worktree_root = task_idx
+            .and_then(|i| self.tasks[i].worktree.as_ref())
+            .map(|w| PathBuf::from(&w.path))
+            .unwrap_or(tab_cwd);
+
+        let is_read_only_op = matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "read" | "search" | "fetch" | "think"
+        );
+        let always_key = format!("{kind}:{tool_name}");
+        let remembered_always = task_id.as_deref().is_some_and(|tid| {
+            self.allowed_always
+                .get(tid)
+                .is_some_and(|set| set.contains(&always_key))
+        });
+
+        let destructive_cmd = detail.as_deref().is_some_and(|d| {
+            let low = d.to_ascii_lowercase();
+            low.contains("git push") || low.contains("rm -rf /") || low.contains("sudo ")
+        });
+        let path_in_bounds = path.as_deref().is_none_or(|p| {
+            let candidate = if Path::new(p).is_absolute() {
+                PathBuf::from(p)
+            } else {
+                worktree_root.join(p)
+            };
+            let inside_root = konsol_acp::resolve_scoped_path(&worktree_root, p).is_ok()
+                || candidate.starts_with(&worktree_root);
+            if !inside_root {
+                return false;
+            }
+            if let Some(sc) = &scope {
+                if !sc.readonly.is_empty()
+                    && sc
+                        .readonly
+                        .iter()
+                        .any(|ro| p.starts_with(ro.trim_end_matches("/**")))
+                {
+                    return false;
+                }
+                if !sc.writable.is_empty() {
+                    return sc
+                        .writable
+                        .iter()
+                        .any(|w| p.starts_with(w.trim_end_matches("/**")) || p == w);
+                }
+            }
+            true
+        });
+
+        enum PolicyVerdict {
+            Allow,
+            Reject,
+            Ask,
+        }
+
+        let verdict = if remembered_always {
+            PolicyVerdict::Allow
+        } else {
+            match policy {
+                PermissionPolicy::AutoAll => PolicyVerdict::Allow,
+                PermissionPolicy::ReadOnly => {
+                    if is_read_only_op {
+                        PolicyVerdict::Allow
+                    } else {
+                        PolicyVerdict::Reject
+                    }
+                }
+                PermissionPolicy::AutoInWorktree => {
+                    if is_read_only_op || (!destructive_cmd && path_in_bounds) {
+                        PolicyVerdict::Allow
+                    } else {
+                        PolicyVerdict::Ask
+                    }
+                }
+                PermissionPolicy::AskUser => PolicyVerdict::Ask,
+            }
+        };
+
+        let perm_id = self.next_id("perm");
+        let now = clock_now();
+
+        match verdict {
+            PolicyVerdict::Allow => {
+                let outcome = pick_allow_option(&options, false);
+                let _ = reply.send(outcome);
+                let rec = PermissionRequestRecord {
+                    id: perm_id.clone(),
+                    task_id: task_id.clone(),
+                    tab_id: tab_id.clone(),
+                    session_id,
+                    tool_name,
+                    title: title.clone(),
+                    detail,
+                    path,
+                    kind,
+                    options,
+                    status: PermissionStatus::AutoApproved,
+                    created_at: now.clone(),
+                    resolved_at: Some(now),
+                };
+                self.permissions.push(rec);
+                self.tabs[tab_idx].terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::Permission,
+                    title: Some(title),
+                    text: format!("Auto-approved by policy ({})", policy.as_str()),
+                    tone: Tone::Success,
+                    status: Some("auto_approved".into()),
+                    call_id: Some(perm_id),
+                });
+            }
+            PolicyVerdict::Reject => {
+                let outcome = pick_reject_option(&options);
+                let _ = reply.send(outcome);
+                let rec = PermissionRequestRecord {
+                    id: perm_id.clone(),
+                    task_id: task_id.clone(),
+                    tab_id: tab_id.clone(),
+                    session_id,
+                    tool_name,
+                    title: title.clone(),
+                    detail,
+                    path,
+                    kind,
+                    options,
+                    status: PermissionStatus::Rejected,
+                    created_at: now.clone(),
+                    resolved_at: Some(now),
+                };
+                self.permissions.push(rec);
+                self.tabs[tab_idx].terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::Permission,
+                    title: Some(title.clone()),
+                    text: format!("Blocked by policy ({})", policy.as_str()),
+                    tone: Tone::Danger,
+                    status: Some("rejected".into()),
+                    call_id: Some(perm_id),
+                });
+                self.log_activity(
+                    "permission",
+                    format!("Policy blocked '{title}'"),
+                    Tone::Warning,
+                    Some(tab_id),
+                    task_id,
+                );
+            }
+            PolicyVerdict::Ask => {
+                let rec = PermissionRequestRecord {
+                    id: perm_id.clone(),
+                    task_id: task_id.clone(),
+                    tab_id: tab_id.clone(),
+                    session_id,
+                    tool_name,
+                    title: title.clone(),
+                    detail: detail.clone(),
+                    path: path.clone(),
+                    kind,
+                    options: options.clone(),
+                    status: PermissionStatus::Pending,
+                    created_at: now,
+                    resolved_at: None,
+                };
+                self.permissions.push(rec);
+                self.permission_waiters
+                    .insert(perm_id.clone(), (options, reply));
+                let body = match (&path, &detail) {
+                    (Some(p), Some(d)) => format!("{p} — {d}"),
+                    (Some(p), None) => p.clone(),
+                    (None, Some(d)) => d.clone(),
+                    (None, None) => "Awaiting approval".to_string(),
+                };
+                self.tabs[tab_idx].terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::Permission,
+                    title: Some(title.clone()),
+                    text: format!("{body} (id: {perm_id})"),
+                    tone: Tone::Warning,
+                    status: Some("pending".into()),
+                    call_id: Some(perm_id.clone()),
+                });
+                if let Some(ti) = task_idx {
+                    self.tasks[ti].status = TaskStatus::Waiting;
+                    self.tasks[ti].note = Some(format!("awaiting approval: {title}"));
+                    self.tasks[ti].updated_at = clock_now();
+                }
+                self.sync_permission_widget(tab_idx);
+                self.toast(
+                    format!("Approval needed: {}", clamp_text(&title, 40)),
+                    Tone::Warning,
+                );
+                self.log_activity(
+                    "permission",
+                    format!("Approval needed ({perm_id}): {title}"),
+                    Tone::Warning,
+                    Some(tab_id),
+                    task_id,
+                );
+            }
+        }
+    }
+
+    pub fn resolve_permission(
+        &mut self,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<Value, CommandError> {
+        let idx = self
+            .permissions
+            .iter()
+            .position(|p| p.id == request_id)
+            .ok_or_else(|| {
+                CommandError::new(format!("permission request '{request_id}' not found"))
+            })?;
+        if !self.permissions[idx].status.is_pending() {
+            return Err(CommandError::new(format!(
+                "permission request '{request_id}' is already resolved"
+            )));
+        }
+        let (tab_id, task_id, always_key, title) = {
+            let p = &self.permissions[idx];
+            (
+                p.tab_id.clone(),
+                p.task_id.clone(),
+                format!("{}:{}", p.kind, p.tool_name),
+                p.title.clone(),
+            )
+        };
+        if let Some((options, reply)) = self.permission_waiters.remove(request_id) {
+            let outcome = match decision {
+                PermissionDecision::AllowOnce => pick_allow_option(&options, false),
+                PermissionDecision::AllowAlways => pick_allow_option(&options, true),
+                PermissionDecision::Reject => pick_reject_option(&options),
+            };
+            let _ = reply.send(outcome);
+        }
+        if decision == PermissionDecision::AllowAlways
+            && let Some(tid) = &task_id
+        {
+            self.allowed_always
+                .entry(tid.clone())
+                .or_default()
+                .insert(always_key);
+        }
+        let new_status = match decision {
+            PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => {
+                PermissionStatus::Approved
+            }
+            PermissionDecision::Reject => PermissionStatus::Rejected,
+        };
+        {
+            let p = &mut self.permissions[idx];
+            p.status = new_status;
+            p.resolved_at = Some(clock_now());
+        }
+        if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            if let Some(entry) = self.tabs[tab_idx]
+                .terminal
+                .transcript
+                .iter_mut()
+                .rev()
+                .find(|e| e.call_id.as_deref() == Some(request_id))
+            {
+                entry.status = Some(decision.as_str().to_string());
+                entry.tone = if decision == PermissionDecision::Reject {
+                    Tone::Danger
+                } else {
+                    Tone::Success
+                };
+            }
+            self.sync_permission_widget(tab_idx);
+        }
+        if let Some(tid) = &task_id
+            && let Some(task) = self.tasks.iter_mut().find(|t| &t.id == tid)
+            && !task.status.is_terminal()
+        {
+            task.status = TaskStatus::Working;
+            task.note = None;
+            task.updated_at = clock_now();
+        }
+        self.log_activity(
+            "permission",
+            format!("Permission {request_id} ({title}) -> {}", decision.as_str()),
+            if decision == PermissionDecision::Reject {
+                Tone::Warning
+            } else {
+                Tone::Success
+            },
+            Some(tab_id),
+            task_id,
+        );
+        self.persist_state(
+            Some("permission_resolved"),
+            Some(json!({"request_id": request_id, "decision": decision.as_str()})),
+        );
+        Ok(json!({
+            "resolved": true,
+            "request": self.permissions[idx].clone(),
+            "decision": decision.as_str(),
+        }))
+    }
+
+    fn sync_permission_widget(&mut self, tab_idx: usize) {
+        let Some(tab_id) = self.tabs.get(tab_idx).map(|t| t.id.clone()) else {
+            return;
+        };
+        let widget_id = format!("konsol-approvals-{tab_id}");
+        let pending: Vec<PermissionRequestRecord> = self
+            .permissions
+            .iter()
+            .filter(|p| p.tab_id == tab_id && p.status.is_pending())
+            .cloned()
+            .collect();
+        self.tabs[tab_idx]
+            .right
+            .widgets
+            .retain(|w| w.id.as_deref() != Some(widget_id.as_str()));
+        if pending.is_empty() {
+            return;
+        }
+        let mut buttons = Vec::new();
+        for p in pending.iter().take(5) {
+            buttons.push(Button {
+                id: Some(format!("perm-allow-{}", p.id)),
+                label: format!("✓ Allow: {}", clamp_text(&p.title, 28)),
+                description: p.path.clone().or_else(|| p.detail.clone()),
+                tone: Some(Tone::Success),
+                action: ActionSpec::PermissionRespond {
+                    request_id: p.id.clone(),
+                    decision: PermissionDecision::AllowOnce,
+                },
+            });
+            buttons.push(Button {
+                id: Some(format!("perm-reject-{}", p.id)),
+                label: format!("✗ Reject: {}", clamp_text(&p.title, 26)),
+                description: None,
+                tone: Some(Tone::Danger),
+                action: ActionSpec::PermissionRespond {
+                    request_id: p.id.clone(),
+                    decision: PermissionDecision::Reject,
+                },
+            });
+        }
+        let widget = Widget {
+            id: Some(widget_id),
+            title: Some(format!("Approvals ({})", pending.len())),
+            subtitle: Some("ACP permission requests".to_string()),
+            body: WidgetBody::Actions { buttons },
+        };
+        if let Ok(norm) = self.normalize_widget(widget) {
+            self.tabs[tab_idx].right.widgets.insert(0, norm);
+        }
+    }
+
+    pub fn handle_terminal_event(&mut self, event: TerminalEvent) {
+        match event {
+            TerminalEvent::Output { .. } => {}
+            TerminalEvent::TitleChanged { terminal_id, title } => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.terminal.id == terminal_id)
+                    && !tab.custom_title
+                    && tab.terminal.task_id.is_none()
+                {
+                    let clean = clamp_text(title.trim(), 80);
+                    if !clean.is_empty() && tab.title != clean {
+                        tab.title = clean;
+                        self.needs_draw = true;
+                    }
+                }
+            }
+            TerminalEvent::Exited {
+                terminal_id,
+                exit_code,
+                success,
+            } => {
+                if let Some(idx) = self
+                    .tasks
+                    .iter()
+                    .position(|t| t.terminal_id.as_deref() == Some(terminal_id.as_str()))
+                {
+                    if !self.tasks[idx].status.is_terminal() {
+                        let status = if success {
+                            TaskStatus::Done
+                        } else if exit_code == Some(130) {
+                            TaskStatus::Cancelled
+                        } else {
+                            TaskStatus::Failed
+                        };
+                        let (title, task_id) = {
+                            let task = &mut self.tasks[idx];
+                            task.status = status;
+                            task.exit_code = exit_code;
+                            task.updated_at = clock_now();
+                            (task.title.clone(), task.id.clone())
+                        };
+                        let (message, tone) = match status {
+                            TaskStatus::Done => (format!("Task finished: {title}"), Tone::Success),
+                            TaskStatus::Cancelled => {
+                                (format!("Task stopped: {title}"), Tone::Muted)
+                            }
+                            _ => (
+                                format!(
+                                    "Task failed (exit {}): {title}",
+                                    exit_code
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| "?".into())
+                                ),
+                                Tone::Danger,
+                            ),
+                        };
+                        self.log_activity("task", message, tone, None, Some(task_id));
+                    }
+                    self.notify_parent_if_needed(idx);
+                    self.schedule_dependents();
+                    self.persist_state(
+                        Some("task_exited"),
+                        Some(json!({"task_id": self.tasks[idx].id, "exit_code": exit_code})),
+                    );
+                }
+                // Close the tab when its process exits, depending on the
+                // configured policy: user shells close by default; task tabs
+                // stay open for review unless `close_task_tabs_on_exit` is set.
+                if let Some(tab_idx) = self.tabs.iter().position(|t| t.terminal.id == terminal_id) {
+                    let is_task_tab = self
+                        .tasks
+                        .iter()
+                        .any(|t| t.terminal_id.as_deref() == Some(terminal_id.as_str()));
+                    let close = if is_task_tab {
+                        self.cfg.ui.close_task_tabs_on_exit
+                    } else {
+                        self.cfg.ui.close_shell_on_exit
+                    };
+                    if close {
+                        let title = self.tabs[tab_idx].title.clone();
+                        match self.close_tab(tab_idx) {
+                            Ok(_) => self.needs_draw = true,
+                            Err(err) => self.toast(
+                                format!("Could not close exited tab '{title}': {err}"),
+                                Tone::Warning,
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_tick(&mut self) -> bool {
+        let now = Instant::now();
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.expires > now);
+        let mut changed = self.toasts.len() != before;
+
+        let idle_after = self.cfg.idle_after_ms;
+        let mut updates: Vec<(usize, TaskStatus, Option<Option<i32>>)> = Vec::new();
+        for (i, task) in self.tasks.iter().enumerate() {
+            if !matches!(task.status, TaskStatus::Working | TaskStatus::Starting) {
+                continue;
+            }
+            let Some(tab) = task
+                .tab_id
+                .as_ref()
+                .and_then(|id| self.tabs.iter().find(|t| &t.id == id))
+            else {
+                continue;
+            };
+            let Some(handle) = &tab.terminal.handle else {
+                continue;
+            };
+            let rt = handle.runtime();
+            if !rt.alive {
+                let status = if rt.exit_code == Some(0) {
+                    TaskStatus::Done
+                } else if rt.exit_code == Some(130) {
+                    TaskStatus::Cancelled
+                } else {
+                    TaskStatus::Failed
+                };
+                updates.push((i, status, Some(rt.exit_code)));
+            } else if rt.idle_ms() >= idle_after
+                && matches!(task.status, TaskStatus::Working | TaskStatus::Starting)
+            {
+                updates.push((i, TaskStatus::Waiting, None));
+            }
+        }
+        for (i, status, exit_code) in updates {
+            let Some(task) = self.tasks.get_mut(i) else {
+                continue;
+            };
+            if task.status.is_terminal() || task.status == status {
+                continue;
+            }
+            task.status = status;
+            task.updated_at = clock_now();
+            if let Some(code) = exit_code {
+                task.exit_code = code;
+            }
+            let (title, task_id, exit_code) = (task.title.clone(), task.id.clone(), task.exit_code);
+            changed = true;
+            match status {
+                TaskStatus::Waiting => self.log_activity(
+                    "task",
+                    format!("Task waiting (idle): {title}"),
+                    Tone::Warning,
+                    None,
+                    Some(task_id),
+                ),
+                TaskStatus::Done => self.log_activity(
+                    "task",
+                    format!("Task finished: {title}"),
+                    Tone::Success,
+                    None,
+                    Some(task_id),
+                ),
+                TaskStatus::Cancelled => self.log_activity(
+                    "task",
+                    format!("Task stopped: {title}"),
+                    Tone::Muted,
+                    None,
+                    Some(task_id),
+                ),
+                TaskStatus::Failed => self.log_activity(
+                    "task",
+                    format!(
+                        "Task failed (exit {}): {title}",
+                        exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "?".into())
+                    ),
+                    Tone::Danger,
+                    None,
+                    Some(task_id),
+                ),
+                _ => {}
+            }
+        }
+
+        // Deliver queued follow-up prompts / wake prompts once the target
+        // terminal has been idle for `queue_idle_ms` (or ACP turn is idle).
+        let queue_idle = self.cfg.queue_idle_ms;
+        let mut deliveries: Vec<(usize, String)> = Vec::new();
+        for (i, task) in self.tasks.iter().enumerate() {
+            if task.queue.is_empty() || task.status == TaskStatus::Cancelled {
+                continue;
+            }
+            let Some(tab) = task
+                .tab_id
+                .as_ref()
+                .and_then(|tid| self.tabs.iter().find(|t| &t.id == tid))
+            else {
+                continue;
+            };
+            let ready = if let Some(acp) = &tab.terminal.acp {
+                acp.is_alive() && !acp.is_busy()
+            } else if let Some(handle) = &tab.terminal.handle {
+                let rt = handle.runtime();
+                rt.alive && rt.idle_ms() >= queue_idle
+            } else {
+                false
+            };
+            if ready {
+                deliveries.push((i, task.queue[0].clone()));
+            }
+        }
+        for (i, prompt) in deliveries {
+            let (tab_id, title, task_id) = {
+                let task = &self.tasks[i];
+                (task.tab_id.clone(), task.title.clone(), task.id.clone())
+            };
+            let Some(tab_idx) = tab_id
+                .as_deref()
+                .and_then(|tid| self.tabs.iter().position(|t| t.id == tid))
+            else {
+                continue;
+            };
+            if self.write_terminal(tab_idx, &prompt, true).is_ok() {
+                {
+                    let task = &mut self.tasks[i];
+                    if !task.queue.is_empty() {
+                        task.queue.remove(0);
+                    }
+                    task.status = TaskStatus::Working;
+                    task.parent_notified = false;
+                    task.updated_at = clock_now();
+                }
+                self.log_activity(
+                    "task",
+                    format!("Delivered queued prompt to '{title}'"),
+                    Tone::Info,
+                    tab_id.clone(),
+                    Some(task_id),
+                );
+                changed = true;
+            }
+        }
+
+        // Announce results of delegated tasks to their parents and schedule DAG dependents.
+        let mut any_terminal = false;
+        for i in 0..self.tasks.len() {
+            if self.tasks[i].status.is_terminal() && !self.tasks[i].parent_notified {
+                self.notify_parent_if_needed(i);
+                any_terminal = true;
+                changed = true;
+            }
+        }
+        if any_terminal && self.schedule_dependents() {
+            changed = true;
+        }
+        changed
+    }
+
+    pub async fn drain_pending(&mut self) {
+        loop {
+            let commands = std::mem::take(&mut self.pending_commands);
+            let queued = std::mem::take(&mut self.ready_queued_tasks);
+            if commands.is_empty() && queued.is_empty() {
+                break;
+            }
+            for cmd in commands {
+                if let Err(err) = self.execute_command(cmd).await {
+                    self.toast(err.to_string(), Tone::Danger);
+                }
+            }
+            for task_id in queued {
+                if let Err(err) = self.start_queued_task(&task_id).await {
+                    self.toast(err.to_string(), Tone::Danger);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard / mouse handling
+    // ------------------------------------------------------------------
+
+    pub fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                self.handle_key(key);
+            }
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Paste(text) => self.handle_paste(&text),
+            Event::Resize(_, _) => {
+                self.needs_draw = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn request_quit(&mut self) {
+        self.prefix = false;
+        self.overlay = Some(Overlay::ConfirmQuit { selected: 0 });
+    }
+
+    /// Terminate every running child process (PTY process groups and ACP
+    /// adapters) cleanly before exiting Konsol.
+    pub async fn shutdown_all(&mut self) {
+        for (_, (_, reply)) in self.permission_waiters.drain() {
+            let _ = reply.send(AcpPermissionOutcome::Cancelled);
+        }
+        let tabs = std::mem::take(&mut self.tabs);
+        for tab in tabs {
+            if let Some(handle) = tab.terminal.handle {
+                handle.kill();
+                drop(handle);
+            }
+            if let Some(acp) = tab.terminal.acp {
+                acp.shutdown().await;
+            }
+            // Remove temporary per-tab Claude MCP config if generated.
+            let tmp_mcp = state_dir()
+                .join("mcp-configs")
+                .join(format!("{}.json", tab.id));
+            let _ = std::fs::remove_file(tmp_mcp);
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        // Ctrl+Esc or Ctrl+Q opens the Quit confirmation dialog from anywhere.
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let is_quit_shortcut = is_ctrl
+            && matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q')
+            );
+        if is_quit_shortcut {
+            if !matches!(self.overlay, Some(Overlay::ConfirmQuit { .. })) {
+                self.request_quit();
+            }
+            return;
+        }
+        if self.overlay.is_some() {
+            self.handle_overlay_key(key);
+            return;
+        }
+        if self.prefix {
+            self.prefix = false;
+            self.handle_prefix_key(key);
+            return;
+        }
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.prefix = true;
+            return;
+        }
+        match self.focus {
+            Focus::Center => self.forward_key_to_terminal(key),
+            Focus::Left => self.handle_panel_key(Side::Left, key),
+            Focus::Right => self.handle_panel_key(Side::Right, key),
+        }
+    }
+
+    fn forward_key_to_terminal(&mut self, key: KeyEvent) {
+        if self.active_orchestration.is_some() {
+            self.handle_orchestration_key(key);
+            return;
+        }
+        let is_acp = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.terminal.is_acp());
+        if is_acp {
+            self.handle_acp_key(key);
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(handle) = tab.terminal.handle.clone() else {
+            return;
+        };
+        if tab.scrollback > 0 {
+            tab.scrollback = 0;
+            handle.set_scrollback(0);
+        }
+        let app_cursor = handle.with_screen(|s| s.application_cursor());
+        let bytes = encode::encode_key_with_mode(&key, app_cursor);
+        if !bytes.is_empty() {
+            let _ = handle.write(&bytes);
+        }
+    }
+
+    fn handle_acp_key(&mut self, key: KeyEvent) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(acp) = &tab.terminal.acp {
+                    acp.cancel();
+                }
+                self.toast("Sent ACP session/cancel", Tone::Warning);
+            }
+            KeyCode::Enter => {
+                let text = std::mem::take(&mut tab.terminal.acp_input);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let active = self.active;
+                if let Err(err) = self.write_terminal(active, trimmed, true) {
+                    self.toast(err.to_string(), Tone::Danger);
+                } else {
+                    self.mark_task_active_for_tab(active);
+                }
+            }
+            KeyCode::Backspace => {
+                tab.terminal.acp_input.pop();
+            }
+            KeyCode::PageUp => {
+                tab.scrollback = tab.scrollback.saturating_add(10);
+            }
+            KeyCode::PageDown => {
+                tab.scrollback = tab.scrollback.saturating_sub(10);
+            }
+            KeyCode::End => {
+                tab.scrollback = 0;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tab.terminal.acp_input.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        if self.prefix {
+            return;
+        }
+        let clean_single_line = |raw: &str| -> String {
+            raw.chars()
+                .map(|c| {
+                    if c == '\n' || c == '\r' || c == '\t' {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .filter(|c| !c.is_control())
+                .collect()
+        };
+        match self.overlay.as_mut() {
+            Some(Overlay::NewThread(state)) => {
+                let cleaned = clean_single_line(text);
+                match state.step {
+                    NewThreadStep::Name => {
+                        let room = 80usize.saturating_sub(state.name.chars().count());
+                        state.name.extend(cleaned.chars().take(room));
+                    }
+                    NewThreadStep::Prompt => {
+                        let room = 4000usize.saturating_sub(state.prompt.chars().count());
+                        state.prompt.extend(cleaned.chars().take(room));
+                    }
+                    NewThreadStep::Agent => {}
+                }
+                return;
+            }
+            Some(Overlay::NewOrchestration {
+                step,
+                name,
+                goal,
+                error,
+            }) => {
+                let cleaned = clean_single_line(text);
+                if *step == 0 {
+                    let room = 80usize.saturating_sub(name.chars().count());
+                    name.extend(cleaned.chars().take(room));
+                } else {
+                    let room = 2000usize.saturating_sub(goal.chars().count());
+                    goal.extend(cleaned.chars().take(room));
+                }
+                *error = None;
+                return;
+            }
+            Some(Overlay::OrchRolePicker {
+                custom_mode: true,
+                custom_field,
+                custom_title,
+                custom_instructions,
+                error,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                if *custom_field == 0 {
+                    let room = 60usize.saturating_sub(custom_title.chars().count());
+                    custom_title.extend(cleaned.chars().take(room));
+                } else {
+                    let room = 4000usize.saturating_sub(custom_instructions.chars().count());
+                    custom_instructions.extend(cleaned.chars().take(room));
+                }
+                *error = None;
+                return;
+            }
+            Some(Overlay::OrchModelPicker {
+                custom_mode: true,
+                custom_value,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                let room = 120usize.saturating_sub(custom_value.chars().count());
+                custom_value.extend(cleaned.chars().take(room));
+                return;
+            }
+            Some(Overlay::OrchModelPicker {
+                custom_mode: false,
+                filter,
+                selected,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                let room = 80usize.saturating_sub(filter.chars().count());
+                filter.extend(cleaned.chars().take(room));
+                *selected = 0;
+                return;
+            }
+            Some(Overlay::OrchEditGoal { value, .. }) => {
+                let cleaned = clean_single_line(text);
+                let room = 2000usize.saturating_sub(value.chars().count());
+                value.extend(cleaned.chars().take(room));
+                return;
+            }
+            Some(Overlay::Rename { value, .. }) => {
+                let cleaned = clean_single_line(text);
+                let room = 80usize.saturating_sub(value.chars().count());
+                value.extend(cleaned.chars().take(room));
+                return;
+            }
+            Some(Overlay::ConfirmDeleteOrchestration {
+                confirm_input,
+                error,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                let room = 32usize.saturating_sub(confirm_input.chars().count());
+                confirm_input.extend(cleaned.chars().take(room));
+                *error = None;
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
+        if self.focus == Focus::Center
+            && let Some(orch_id) = self.active_orchestration.clone()
+        {
+            if self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms)
+                && self.orch_comms_composing.get(&orch_id).copied().unwrap_or(false)
+            {
+                let cleaned = clean_single_line(text);
+                let buf = self.orch_comms_input.entry(orch_id).or_default();
+                let room = 4000usize.saturating_sub(buf.chars().count());
+                buf.extend(cleaned.chars().take(room));
+            }
+            return;
+        }
+        if self.focus != Focus::Center {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.terminal.is_acp() {
+            tab.terminal.acp_input.push_str(text);
+            return;
+        }
+        let Some(handle) = tab.terminal.handle.clone() else {
+            return;
+        };
+        if tab.scrollback > 0 {
+            tab.scrollback = 0;
+            handle.set_scrollback(0);
+        }
+        let _ = handle.write_text(text, false);
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent) {
+        let Some(mut overlay) = self.overlay.take() else {
+            return;
+        };
+        let mut action: Option<OverlayAction> = None;
+        let mut keep_open = true;
+
+        match &mut overlay {
+            Overlay::Help | Overlay::McpInfo => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc
+                        | KeyCode::Enter
+                        | KeyCode::Char('q')
+                        | KeyCode::Char('?')
+                        | KeyCode::Char('m')
+                ) {
+                    keep_open = false;
+                }
+            }
+            Overlay::AgentPicker { selected, len } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < *len {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => action = Some(OverlayAction::Spawn(*selected)),
+                _ => {}
+            },
+            Overlay::Rename { target, value } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Enter => {
+                    action = Some(OverlayAction::Rename {
+                        target: target.clone(),
+                        value: value.trim().to_string(),
+                    });
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && value.chars().count() < 80 =>
+                {
+                    value.push(c);
+                }
+                _ => {}
+            },
+            Overlay::ConfirmQuit { selected } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
+                KeyCode::Char('y') | KeyCode::Char('Y') => action = Some(OverlayAction::ConfirmQuit),
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *selected = if *selected == 0 { 1 } else { 0 };
+                }
+                KeyCode::Enter => {
+                    if *selected == 0 {
+                        action = Some(OverlayAction::ConfirmQuit);
+                    } else {
+                        keep_open = false;
+                    }
+                }
+                _ => {}
+            },
+            Overlay::NewThread(state) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match state.step {
+                    NewThreadStep::Name => match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Enter => {
+                            let name = state.name.trim().to_string();
+                            if name.is_empty() {
+                                state.error =
+                                    Some("Please enter a name for the thread".to_string());
+                            } else {
+                                state.error = None;
+                                state.step = NewThreadStep::Agent;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            state.name.pop();
+                            state.error = None;
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && state.name.chars().count() < 80 => {
+                            state.name.push(c);
+                            state.error = None;
+                        }
+                        _ => {}
+                    },
+                    NewThreadStep::Agent => match key.code {
+                        KeyCode::Esc => {
+                            state.step = NewThreadStep::Name;
+                            state.error = None;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            state.agent_idx = state.agent_idx.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if state.agent_idx + 1 < state.agents.len() {
+                                state.agent_idx += 1;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            state.step = NewThreadStep::Prompt;
+                            let workspace = self.active_workspace();
+                            state.worktree_enabled = self.in_git_repo(&workspace);
+                            state.worktree = state.worktree_enabled;
+                            state.error = None;
+                        }
+                        _ => {}
+                    },
+                    NewThreadStep::Prompt => match key.code {
+                        KeyCode::Esc => {
+                            state.step = NewThreadStep::Agent;
+                            state.error = None;
+                        }
+                        KeyCode::Tab => {
+                            if state.worktree_enabled {
+                                state.worktree = !state.worktree;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let name = state.name.trim().to_string();
+                            let agent = state
+                                .agents
+                                .get(state.agent_idx)
+                                .cloned()
+                                .unwrap_or_else(|| "shell".to_string());
+                            action = Some(OverlayAction::StartThread {
+                                name,
+                                agent,
+                                prompt: state.prompt.clone(),
+                                worktree: state.worktree && state.worktree_enabled,
+                            });
+                        }
+                        KeyCode::Backspace => {
+                            state.prompt.pop();
+                        }
+                        KeyCode::Char(c)
+                            if !ctrl && !alt && state.prompt.chars().count() < 4000 =>
+                        {
+                            state.prompt.push(c);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            Overlay::NewOrchestration {
+                step,
+                name,
+                goal,
+                error,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if *step == 0 {
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Enter => {
+                            if name.trim().is_empty() {
+                                *error = Some("Please enter an orchestration name".to_string());
+                            } else {
+                                *error = None;
+                                *step = 1;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            name.pop();
+                            *error = None;
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && name.chars().count() < 80 => {
+                            name.push(c);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *step = 0;
+                            *error = None;
+                        }
+                        KeyCode::Enter => {
+                            action = Some(OverlayAction::CreateOrchestration {
+                                name: name.trim().to_string(),
+                                goal: goal.trim().to_string(),
+                            });
+                        }
+                        KeyCode::Backspace => {
+                            goal.pop();
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && goal.chars().count() < 2000 => {
+                            goal.push(c);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Overlay::OrchAddAgent {
+                orch_id,
+                selected,
+                agents,
+            } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < agents.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(agent) = agents.get(*selected).cloned() {
+                        action = Some(OverlayAction::AddOrchAgent {
+                            orch_id: orch_id.clone(),
+                            agent,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            Overlay::OrchRolePicker {
+                orch_id,
+                agent_id,
+                selected,
+                custom_mode,
+                custom_field,
+                custom_title,
+                custom_instructions,
+                error,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                let presets = AgentAssignment::built_in_presets();
+                if *custom_mode {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *custom_mode = false;
+                            *error = None;
+                        }
+                        KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                            *custom_field = if *custom_field == 0 { 1 } else { 0 };
+                            *error = None;
+                        }
+                        KeyCode::Enter => {
+                            if *custom_field == 0 && custom_instructions.trim().is_empty() {
+                                if custom_title.trim().is_empty() {
+                                    *error = Some("Please enter a custom role title".to_string());
+                                } else {
+                                    *custom_field = 1;
+                                    *error = None;
+                                }
+                            } else {
+                                let title = custom_title.trim().to_string();
+                                let instructions = custom_instructions.trim().to_string();
+                                if title.is_empty() {
+                                    *error = Some("Please enter a custom role title".to_string());
+                                    *custom_field = 0;
+                                } else if instructions.is_empty() {
+                                    *error = Some(
+                                        "Please enter instructions / description for this agent"
+                                            .to_string(),
+                                    );
+                                    *custom_field = 1;
+                                } else {
+                                    action = Some(OverlayAction::SetOrchRole {
+                                        orch_id: orch_id.clone(),
+                                        agent_id: agent_id.clone(),
+                                        assignment: AgentAssignment::Custom {
+                                            title,
+                                            instructions,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if *custom_field == 0 {
+                                custom_title.pop();
+                            } else {
+                                custom_instructions.pop();
+                            }
+                            *error = None;
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            if *custom_field == 0 {
+                                if custom_title.chars().count() < 60 {
+                                    custom_title.push(c);
+                                }
+                            } else if custom_instructions.chars().count() < 4000 {
+                                custom_instructions.push(c);
+                            }
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let max_idx = presets.len(); // last item is "+ Custom..."
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *selected < max_idx {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if *selected < presets.len() {
+                                action = Some(OverlayAction::SetOrchRole {
+                                    orch_id: orch_id.clone(),
+                                    agent_id: agent_id.clone(),
+                                    assignment: presets[*selected].clone(),
+                                });
+                            } else {
+                                *custom_mode = true;
+                                *custom_field = 0;
+                                *error = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Overlay::OrchModelPicker {
+                orch_id,
+                agent_id,
+                agent_name,
+                selected,
+                models,
+                filter,
+                loading,
+                custom_mode,
+                custom_value,
+                ..
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if *custom_mode {
+                    match key.code {
+                        KeyCode::Esc => *custom_mode = false,
+                        KeyCode::Enter => {
+                            let val = custom_value.trim().to_string();
+                            action = Some(OverlayAction::SetOrchModel {
+                                orch_id: orch_id.clone(),
+                                agent_id: agent_id.clone(),
+                                model: if val.is_empty() { None } else { Some(val) },
+                            });
+                        }
+                        KeyCode::Backspace => {
+                            custom_value.pop();
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && custom_value.chars().count() < 120 => {
+                            custom_value.push(c);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let filtered = filter_model_list(models, filter);
+                    let max_idx = filtered.len(); // last item is "+ Custom model..."
+                    if *selected > max_idx {
+                        *selected = max_idx;
+                    }
+                    match key.code {
+                        KeyCode::Esc => {
+                            if !filter.is_empty() {
+                                filter.clear();
+                                *selected = 0;
+                            } else {
+                                keep_open = false;
+                            }
+                        }
+                        KeyCode::Char('r') if ctrl => {
+                            *loading = true;
+                            action = Some(OverlayAction::RefreshModels {
+                                agent_name: agent_name.clone(),
+                            });
+                        }
+                        KeyCode::Up => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if *selected < max_idx {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::PageUp => {
+                            *selected = selected.saturating_sub(8);
+                        }
+                        KeyCode::PageDown => {
+                            *selected = (*selected + 8).min(max_idx);
+                        }
+                        KeyCode::Backspace => {
+                            filter.pop();
+                            *selected = 0;
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && filter.chars().count() < 80 => {
+                            filter.push(c);
+                            *selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            if *selected < filtered.len() {
+                                let picked = filtered[*selected].to_string();
+                                action = Some(OverlayAction::SetOrchModel {
+                                    orch_id: orch_id.clone(),
+                                    agent_id: agent_id.clone(),
+                                    model: if picked == "default" {
+                                        None
+                                    } else {
+                                        Some(picked)
+                                    },
+                                });
+                            } else {
+                                *custom_mode = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Overlay::OrchEffortPicker {
+                orch_id,
+                agent_id,
+                selected,
+            } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < EffortLevel::ALL.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    let effort = EffortLevel::ALL
+                        .get(*selected)
+                        .copied()
+                        .unwrap_or(EffortLevel::Default);
+                    action = Some(OverlayAction::SetOrchEffort {
+                        orch_id: orch_id.clone(),
+                        agent_id: agent_id.clone(),
+                        effort,
+                    });
+                }
+                _ => {}
+            },
+            Overlay::OrchEditGoal { orch_id, value } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc => keep_open = false,
+                    KeyCode::Enter => {
+                        action = Some(OverlayAction::SaveOrchGoal {
+                            orch_id: orch_id.clone(),
+                            goal: value.trim().to_string(),
+                        });
+                    }
+                    KeyCode::Backspace => {
+                        value.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt && value.chars().count() < 2000 => {
+                        value.push(c);
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::ConfirmDeleteOrchestration {
+                target,
+                confirm_input,
+                error,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc => keep_open = false,
+                    KeyCode::Backspace => {
+                        confirm_input.pop();
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        if confirm_input.trim().eq_ignore_ascii_case("delete") {
+                            action = Some(OverlayAction::DeleteEntry(target.clone()));
+                        } else {
+                            *error = Some("Type \"delete\" to confirm".to_string());
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt && confirm_input.chars().count() < 32 => {
+                        confirm_input.push(c);
+                        *error = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !keep_open {
+            self.overlay = None;
+            return;
+        }
+        // Put the overlay back unless the action consumes it.
+        let keep_for_refresh = matches!(action, Some(OverlayAction::RefreshModels { .. }));
+        let consumed = action.is_some() && !keep_for_refresh;
+        if !consumed {
+            self.overlay = Some(overlay);
+        }
+        match action {
+            Some(OverlayAction::Spawn(index)) => {
+                self.overlay = None;
+                self.spawn_from_picker(index);
+            }
+            Some(OverlayAction::Rename { target, value }) => {
+                self.overlay = None;
+                if !value.is_empty() {
+                    match target {
+                        RenameTarget::Tab(tab_id) => {
+                            if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id)
+                                && let Err(err) = self.rename_tab(idx, &value)
+                            {
+                                self.toast(err.to_string(), Tone::Danger);
+                            }
+                        }
+                        RenameTarget::Orchestration(orch_id) => {
+                            if let Err(err) = self.rename_orchestration(&orch_id, &value) {
+                                self.toast(err.to_string(), Tone::Danger);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(OverlayAction::StartThread {
+                name,
+                agent,
+                prompt,
+                worktree,
+            }) => {
+                self.start_new_thread(name, agent, prompt, worktree);
+            }
+            Some(OverlayAction::CreateOrchestration { name, goal }) => {
+                self.overlay = None;
+                self.create_orchestration(name, if goal.is_empty() { None } else { Some(goal) });
+            }
+            Some(OverlayAction::AddOrchAgent { orch_id, agent }) => {
+                self.overlay = None;
+                self.add_agent_to_orchestration(&orch_id, &agent);
+            }
+            Some(OverlayAction::SetOrchRole {
+                orch_id,
+                agent_id,
+                assignment,
+            }) => {
+                self.overlay = None;
+                self.apply_orch_role(&orch_id, &agent_id, assignment);
+            }
+            Some(OverlayAction::SetOrchModel {
+                orch_id,
+                agent_id,
+                model,
+            }) => {
+                self.overlay = None;
+                self.apply_orch_model(&orch_id, &agent_id, model);
+            }
+            Some(OverlayAction::RefreshModels { agent_name }) => {
+                self.trigger_model_discovery(&agent_name, true);
+            }
+            Some(OverlayAction::SetOrchEffort {
+                orch_id,
+                agent_id,
+                effort,
+            }) => {
+                self.overlay = None;
+                self.apply_orch_effort(&orch_id, &agent_id, effort);
+            }
+            Some(OverlayAction::SaveOrchGoal { orch_id, goal }) => {
+                self.overlay = None;
+                if let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) {
+                    orch.goal = if goal.is_empty() { None } else { Some(goal) };
+                    self.toast("Updated orchestration goal", Tone::Info);
+                    self.persist_state(None, None);
+                }
+            }
+            Some(OverlayAction::DeleteEntry(target)) => {
+                self.overlay = None;
+                match target {
+                    DeleteTarget::Orchestration(orch_id) => self.delete_orchestration(&orch_id),
+                    DeleteTarget::LegacyTask(task_id) => self.delete_legacy_task(&task_id),
+                }
+            }
+            Some(OverlayAction::ConfirmQuit) => {
+                self.overlay = None;
+                self.should_quit = true;
+            }
+            None => {}
+        }
+    }
+
+    fn handle_prefix_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c) => match c.to_ascii_lowercase() {
+                'c' => self.new_shell_tab(),
+                'o' | 'a' => self.open_agent_picker(),
+                't' => self.open_new_thread(),
+                'x' => match self.close_tab(self.active) {
+                    Ok(value) => {
+                        if let Some(title) = value.get("title").and_then(Value::as_str) {
+                            self.toast(format!("Closed tab '{title}'"), Tone::Muted);
+                        }
+                    }
+                    Err(err) => self.toast(err.to_string(), Tone::Danger),
+                },
+                'r' => {
+                    if let Some(orch_id) = self.active_orchestration.clone() {
+                        self.open_rename_orchestration(&orch_id);
+                    } else if let Some(tab) = self.tabs.get(self.active) {
+                        let tab_id = tab.id.clone();
+                        self.open_rename_tab(&tab_id);
+                    }
+                }
+                'h' => self.set_focus(Focus::Left),
+                'l' => {
+                    if self.hits.right_rect.is_some() {
+                        self.set_focus(Focus::Right);
+                    } else {
+                        self.set_focus(Focus::Center);
+                    }
+                }
+                'n' => self.select_relative(1),
+                'p' => self.select_relative(-1),
+                'z' => self.zoom = !self.zoom,
+                '?' => self.overlay = Some(Overlay::Help),
+                'm' => self.overlay = Some(Overlay::McpInfo),
+                'q' => self.request_quit(),
+                '[' => self.resize_panel(Side::Left, -2),
+                ']' => self.resize_panel(Side::Left, 2),
+                '{' => self.resize_panel(Side::Right, -2),
+                '}' => self.resize_panel(Side::Right, 2),
+                '1'..='9' => {
+                    let idx = (c as u8 - b'1') as usize;
+                    if idx < self.tabs.len() {
+                        self.select_tab(idx);
+                    } else {
+                        self.toast(format!("No tab {}", idx + 1), Tone::Warning);
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Left => self.set_focus(Focus::Left),
+            KeyCode::Right => self.set_focus(Focus::Right),
+            KeyCode::Up => self.select_relative(-1),
+            KeyCode::Down => self.select_relative(1),
+            _ => {}
+        }
+    }
+
+    fn handle_panel_key(&mut self, side: Side, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.move_panel_selection(side, -1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_panel_selection(side, 1),
+            KeyCode::Enter => {
+                if let Some(id) = self.panel_selected[side.index()].clone() {
+                    self.activate_ui_action(&id);
+                }
+            }
+            KeyCode::PageUp => self.scroll_panel(side, -6),
+            KeyCode::PageDown => self.scroll_panel(side, 6),
+            KeyCode::Home => {
+                self.set_panel_scroll(side, 0);
+                self.move_panel_selection_to_edge(side, true);
+            }
+            KeyCode::End => {
+                let max = self.hits.max_scroll[side.index()];
+                self.set_panel_scroll(side, max);
+                self.move_panel_selection_to_edge(side, false);
+            }
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Esc => self.set_focus(Focus::Center),
+            _ => {}
+        }
+    }
+
+    fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let has_right = self.hits.right_rect.is_some();
+        let next = if forward {
+            self.focus.next()
+        } else {
+            self.focus.prev()
+        };
+        self.focus = if !has_right && next == Focus::Right {
+            if forward { next.next() } else { next.prev() }
+        } else {
+            next
+        };
+    }
+
+    fn move_panel_selection(&mut self, side: Side, delta: i32) {
+        let idx = side.index();
+        let order = self.hits.action_order[idx].clone();
+        if order.is_empty() {
+            return;
+        }
+        let cur = self.panel_selected[idx]
+            .as_ref()
+            .and_then(|id| order.iter().position(|x| x == id))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(order.len() as i32) as usize;
+        let id = order[next].clone();
+        self.panel_selected[idx] = Some(id.clone());
+        self.ensure_selection_visible(side, &id);
+    }
+
+    fn move_panel_selection_to_edge(&mut self, side: Side, first: bool) {
+        let idx = side.index();
+        let Some(order) = self.hits.action_order[idx]
+            .clone()
+            .into_iter()
+            .next_back()
+            .map(|last| {
+                if first {
+                    self.hits.action_order[idx].first().cloned().unwrap_or(last)
+                } else {
+                    last
+                }
+            })
+        else {
+            return;
+        };
+        self.panel_selected[idx] = Some(order.clone());
+        self.ensure_selection_visible(side, &order);
+    }
+
+    fn ensure_selection_visible(&mut self, side: Side, id: &str) {
+        let idx = side.index();
+        let Some((line, _)) = self.hits.action_positions[idx]
+            .iter()
+            .find(|(_, aid)| aid == id)
+            .cloned()
+        else {
+            return;
+        };
+        let view_h = self.hits.view_height[idx];
+        if view_h == 0 {
+            return;
+        }
+        let mut scroll = self.hits.applied_scroll[idx];
+        if line < scroll {
+            scroll = line;
+        } else if line >= scroll + view_h {
+            scroll = line - view_h + 1;
+        }
+        scroll = scroll.min(self.hits.max_scroll[idx]);
+        self.set_panel_scroll(side, scroll);
+    }
+
+    fn set_panel_scroll(&mut self, side: Side, scroll: u16) {
+        let idx = side.index();
+        let scroll = scroll.min(self.hits.max_scroll[idx]);
+        self.hits.applied_scroll[idx] = scroll;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            match side {
+                Side::Left => tab.left.scroll = scroll,
+                Side::Right => tab.right.scroll = scroll,
+            }
+        }
+    }
+
+    fn scroll_panel(&mut self, side: Side, delta: i16) {
+        let idx = side.index();
+        let current = self.hits.applied_scroll[idx] as i32;
+        let max = self.hits.max_scroll[idx] as i32;
+        let next = (current + delta as i32).clamp(0, max) as u16;
+        self.set_panel_scroll(side, next);
+    }
+
+    fn forward_mouse_to_pty(&self, mouse: MouseEvent) -> bool {
+        if self.active_orchestration.is_some() {
+            return false;
+        }
+        let Some(rect) = self.hits.center_rect else {
+            return false;
+        };
+        let inner_x = rect.x.saturating_add(1);
+        let inner_y = rect.y.saturating_add(1);
+        let inner_r = rect.right().saturating_sub(1);
+        let inner_b = rect.bottom().saturating_sub(1);
+        if mouse.column < inner_x
+            || mouse.column >= inner_r
+            || mouse.row < inner_y
+            || mouse.row >= inner_b
+        {
+            return false;
+        }
+        let Some(handle) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.terminal.handle.as_ref())
+        else {
+            return false;
+        };
+        handle.send_mouse(
+            mouse.kind,
+            mouse.modifiers,
+            mouse.column - inner_x,
+            mouse.row - inner_y,
+        )
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let pos = Position::new(mouse.column, mouse.row);
+        if self.overlay.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.handle_overlay_click(pos);
+            }
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Right) => {
+                // Right-click on top bar tab -> rename tab
+                if let Some((_, id)) = self.hits.tabs.iter().find(|(rect, _)| rect.contains(pos)) {
+                    let id = id.clone();
+                    self.open_rename_tab(&id);
+                    return;
+                }
+                // Right-click on left sidebar shell or orchestration -> rename
+                if let Some(action_id) = self
+                    .hits
+                    .action_at(Side::Left, mouse.column, mouse.row)
+                    .map(str::to_string)
+                {
+                    if let Some(tab_id) = action_id.strip_prefix("@tab:") {
+                        self.open_rename_tab(tab_id);
+                        return;
+                    }
+                    if let Some(orch_id) = action_id.strip_prefix("@orch:") {
+                        self.open_rename_orchestration(orch_id);
+                        return;
+                    }
+                }
+                if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
+                    self.focus = Focus::Center;
+                    let _ = self.forward_mouse_to_pty(mouse);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Close / delete buttons take priority over row selection / tab clicks.
+                if let Some((_, target)) = self
+                    .hits
+                    .close_tab_rects
+                    .iter()
+                    .find(|(rect, _)| rect.contains(pos))
+                {
+                    let target = target.clone();
+                    if let Some(orch_id) = target.strip_prefix("@orch:") {
+                        self.request_delete_orchestration(orch_id);
+                        return;
+                    }
+                    if let Some(task_id) = target.strip_prefix("@task:") {
+                        self.request_delete_legacy_task(task_id);
+                        return;
+                    }
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == target) {
+                        match self.close_tab(idx) {
+                            Ok(_) => {}
+                            Err(err) => self.toast(err.to_string(), Tone::Danger),
+                        }
+                    }
+                    return;
+                }
+                if let Some((_, id)) = self.hits.tabs.iter().find(|(rect, _)| rect.contains(pos)) {
+                    let id = id.clone();
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                        self.select_tab(idx);
+                    }
+                    return;
+                }
+                if self.hits.plus.is_some_and(|rect| rect.contains(pos)) {
+                    self.open_agent_picker();
+                    return;
+                }
+                for side in [Side::Left, Side::Right] {
+                    if let Some(id) = self
+                        .hits
+                        .action_at(side, mouse.column, mouse.row)
+                        .map(str::to_string)
+                    {
+                        self.panel_selected[side.index()] = Some(id.clone());
+                        self.focus = match side {
+                            Side::Left => Focus::Left,
+                            Side::Right => Focus::Right,
+                        };
+                        self.activate_ui_action(&id);
+                        return;
+                    }
+                    let rect_opt = match side {
+                        Side::Left => self.hits.left_rect,
+                        Side::Right => self.hits.right_rect,
+                    };
+                    if rect_opt.is_some_and(|rect| rect.contains(pos)) {
+                        self.focus = match side {
+                            Side::Left => Focus::Left,
+                            Side::Right => Focus::Right,
+                        };
+                        return;
+                    }
+                }
+                if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
+                    self.focus = Focus::Center;
+                    if let Some((_, token)) = self
+                        .hits
+                        .center_hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                    {
+                        let token = token.clone();
+                        self.handle_orchestration_click(&token);
+                    } else {
+                        let _ = self.forward_mouse_to_pty(mouse);
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => self.mouse_scroll(mouse, true),
+            MouseEventKind::ScrollDown => self.mouse_scroll(mouse, false),
+            MouseEventKind::Down(MouseButton::Middle)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Moved => {
+                let _ = self.forward_mouse_to_pty(mouse);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_overlay_click(&mut self, pos: Position) {
+        let Some(token) = self
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(rect, _)| rect.contains(pos))
+            .map(|(_, token)| token.clone())
+        else {
+            return;
+        };
+        if token == "@quit:ok" {
+            self.overlay = None;
+            self.should_quit = true;
+        } else if token == "@quit:cancel" {
+            self.overlay = None;
+        } else if token == "@del-orch:confirm" {
+            let confirmed = match self.overlay.as_mut() {
+                Some(Overlay::ConfirmDeleteOrchestration {
+                    target,
+                    confirm_input,
+                    error,
+                }) => {
+                    if confirm_input.trim().eq_ignore_ascii_case("delete") {
+                        Some(target.clone())
+                    } else {
+                        *error = Some("Type \"delete\" to confirm".to_string());
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(target) = confirmed {
+                self.overlay = None;
+                match target {
+                    DeleteTarget::Orchestration(orch_id) => self.delete_orchestration(&orch_id),
+                    DeleteTarget::LegacyTask(task_id) => self.delete_legacy_task(&task_id),
+                }
+            }
+        } else if token == "@del-orch:cancel" {
+            self.overlay = None;
+        } else if let Some(index) = token
+            .strip_prefix("@picker:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            self.overlay = None;
+            self.spawn_from_picker(index);
+        } else if let Some(index) = token
+            .strip_prefix("@dialog-agent:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let enabled = self
+                .tabs
+                .get(self.active)
+                .map(|tab| self.in_git_repo(&tab.workspace))
+                .unwrap_or(false);
+            if let Some(Overlay::NewThread(state)) = self.overlay.as_mut()
+                && index < state.agents.len()
+            {
+                state.agent_idx = index;
+                state.step = NewThreadStep::Prompt;
+                state.worktree_enabled = enabled;
+                state.worktree = enabled;
+                state.error = None;
+            }
+        } else if let Some(index) = token
+            .strip_prefix("@orch-add:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if let Some(Overlay::OrchAddAgent {
+                orch_id, agents, ..
+            }) = self.overlay.take()
+                && let Some(agent) = agents.get(index).cloned()
+            {
+                self.add_agent_to_orchestration(&orch_id, &agent);
+            }
+        } else if let Some(index) = token
+            .strip_prefix("@orch-role:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let presets = AgentAssignment::built_in_presets();
+            if index < presets.len() {
+                if let Some(Overlay::OrchRolePicker {
+                    orch_id, agent_id, ..
+                }) = self.overlay.take()
+                {
+                    self.apply_orch_role(&orch_id, &agent_id, presets[index].clone());
+                }
+            } else if let Some(Overlay::OrchRolePicker {
+                selected,
+                custom_mode,
+                custom_field,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = presets.len();
+                *custom_mode = true;
+                *custom_field = 0;
+                *error = None;
+            }
+        } else if let Some(index) = token
+            .strip_prefix("@orch-model:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let filtered_len = match &self.overlay {
+                Some(Overlay::OrchModelPicker { models, filter, .. }) => {
+                    filter_model_list(models, filter).len()
+                }
+                _ => 0,
+            };
+            if index >= filtered_len {
+                if let Some(Overlay::OrchModelPicker {
+                    selected,
+                    custom_mode,
+                    ..
+                }) = self.overlay.as_mut()
+                {
+                    *selected = filtered_len;
+                    *custom_mode = true;
+                }
+            } else if let Some(Overlay::OrchModelPicker {
+                orch_id,
+                agent_id,
+                models,
+                filter,
+                ..
+            }) = self.overlay.take()
+            {
+                let picked = filter_model_list(&models, &filter)
+                    .get(index)
+                    .map(|s| (*s).to_string());
+                if let Some(picked) = picked {
+                    self.apply_orch_model(
+                        &orch_id,
+                        &agent_id,
+                        if picked == "default" {
+                            None
+                        } else {
+                            Some(picked)
+                        },
+                    );
+                }
+            }
+        } else if let Some(index) = token
+            .strip_prefix("@orch-effort:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(Overlay::OrchEffortPicker {
+                orch_id, agent_id, ..
+            }) = self.overlay.take()
+            && let Some(effort) = EffortLevel::ALL.get(index).copied()
+        {
+            self.apply_orch_effort(&orch_id, &agent_id, effort);
+        }
+    }
+
+    fn mouse_scroll(&mut self, mouse: MouseEvent, up: bool) {
+        let pos = Position::new(mouse.column, mouse.row);
+        if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
+            if let Some(orch_id) = self.active_orchestration.clone() {
+                let is_comms = self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms);
+                let cur = self.orch_scroll.get(&orch_id).copied().unwrap_or(0);
+                let next = if is_comms {
+                    // Comms view scrolls upward from latest bottom (0).
+                    if up {
+                        cur.saturating_add(3)
+                    } else {
+                        cur.saturating_sub(3)
+                    }
+                } else if up {
+                    cur.saturating_sub(3)
+                } else {
+                    cur.saturating_add(3)
+                };
+                self.orch_scroll.insert(orch_id, next);
+                return;
+            }
+            if self.forward_mouse_to_pty(mouse) {
+                return;
+            }
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if let Some(handle) = &tab.terminal.handle {
+                    let (alt_screen, app_cursor) =
+                        handle.with_screen(|s| (s.alternate_screen(), s.application_cursor()));
+                    if alt_screen {
+                        let seq: &[u8] = match (up, app_cursor) {
+                            (true, true) => b"\x1bOA",
+                            (true, false) => b"\x1b[A",
+                            (false, true) => b"\x1bOB",
+                            (false, false) => b"\x1b[B",
+                        };
+                        for _ in 0..3 {
+                            let _ = handle.write(seq);
+                        }
+                        return;
+                    }
+                    let next = if up {
+                        tab.scrollback + 3
+                    } else {
+                        tab.scrollback.saturating_sub(3)
+                    };
+                    handle.set_scrollback(next);
+                    tab.scrollback = handle.scrollback();
+                } else {
+                    tab.scrollback = if up {
+                        tab.scrollback + 3
+                    } else {
+                        tab.scrollback.saturating_sub(3)
+                    };
+                }
+            }
+            return;
+        }
+        for side in [Side::Left, Side::Right] {
+            let rect_opt = match side {
+                Side::Left => self.hits.left_rect,
+                Side::Right => self.hits.right_rect,
+            };
+            if rect_opt.is_some_and(|rect| rect.contains(pos)) {
+                let idx = side.index();
+                let current = self.hits.applied_scroll[idx] as i32;
+                let max = self.hits.max_scroll[idx] as i32;
+                let next = (current + if up { -3 } else { 3 }).clamp(0, max) as u16;
+                self.set_panel_scroll(side, next);
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Snapshots
+    // ------------------------------------------------------------------
+
+    fn agents_json(&self) -> Value {
+        Value::Array(
+            self.cfg
+                .agents
+                .iter()
+                .map(|(name, agent)| {
+                    let acp_available = agent
+                        .acp_command
+                        .as_deref()
+                        .filter(|c| !c.trim().is_empty())
+                        .is_some_and(|c| self.program_available(c));
+                    let resolved_cmd = if agent.is_shell_like() {
+                        "$SHELL".to_string()
+                    } else {
+                        self.resolve_agent_command(name, &agent.command)
+                    };
+                    json!({
+                        "name": name,
+                        "command": resolved_cmd,
+                        "args": agent.args,
+                        "description": agent.description,
+                        "startup_delay_ms": agent.startup_delay_ms,
+                        "runtime": agent.runtime.as_str(),
+                        "acp_command": agent.acp_command,
+                        "acp_args": agent.acp_args,
+                        "acp_available": acp_available,
+                        "mcp_inject": agent.mcp_inject,
+                        "available": agent.is_shell_like() || self.program_available(&resolved_cmd) || acp_available,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn tabs_json(&self) -> Value {
+        Value::Array(
+            self.tabs
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| {
+                    let rt = tab.terminal.handle.as_ref().map(|h| h.runtime());
+                    let is_acp = tab.terminal.is_acp();
+                    json!({
+                        "id": tab.id,
+                        "index": i + 1,
+                        "title": tab.title,
+                        "active": i == self.active,
+                        "workspace": tab.workspace.to_string_lossy(),
+                        "scrollback_offset": tab.scrollback,
+                        "terminal": {
+                            "id": tab.terminal.id,
+                            "program": tab.terminal.program_label,
+                            "agent": tab.terminal.agent,
+                            "runtime": if is_acp { "acp" } else { "pty" },
+                            "acp_session_id": tab.terminal.acp_session_id,
+                            "transcript_entries": tab.terminal.transcript.len(),
+                            "alive": tab.terminal.is_alive(),
+                            "busy": tab.terminal.is_busy(),
+                            "exit_code": tab.terminal.exit_code(),
+                            "bytes_read": rt.as_ref().map(|r| r.bytes_read).unwrap_or(0),
+                            "task_id": tab.terminal.task_id,
+                        },
+                        "left": { "title": tab.left.title, "widgets": tab.left.widgets },
+                        "right": { "title": tab.right.title, "widgets": tab.right.widgets },
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    pub fn tab_list_json(&self) -> Value {
+        json!({ "tabs": self.tabs_json(), "active_tab": self.tabs.get(self.active).map(|t| t.id.clone()) })
+    }
+
+    fn overlay_json(&self) -> Value {
+        match &self.overlay {
+            None => Value::Null,
+            Some(Overlay::Help) => json!("help"),
+            Some(Overlay::AgentPicker { .. }) => json!("agent_picker"),
+            Some(Overlay::Rename { .. }) => json!("rename"),
+            Some(Overlay::McpInfo) => json!("mcp_info"),
+            Some(Overlay::ConfirmQuit { selected }) => json!({
+                "kind": "confirm_quit",
+                "selected": if *selected == 0 { "ok" } else { "cancel" },
+            }),
+            Some(Overlay::NewThread(state)) => json!({
+                "kind": "new_thread",
+                "step": match state.step {
+                    NewThreadStep::Name => "name",
+                    NewThreadStep::Agent => "agent",
+                    NewThreadStep::Prompt => "prompt",
+                },
+                "name": state.name,
+                "agents": state.agents,
+                "worktree": state.worktree,
+                "worktree_enabled": state.worktree_enabled,
+            }),
+            Some(Overlay::NewOrchestration {
+                step, name, goal, ..
+            }) => json!({
+                "kind": "new_orchestration",
+                "step": step,
+                "name": name,
+                "goal": goal,
+            }),
+            Some(Overlay::OrchAddAgent {
+                orch_id,
+                selected,
+                agents,
+            }) => json!({
+                "kind": "orch_add_agent",
+                "orch_id": orch_id,
+                "selected": selected,
+                "agents": agents,
+            }),
+            Some(Overlay::OrchRolePicker {
+                orch_id,
+                agent_id,
+                selected,
+                custom_mode,
+                ..
+            }) => json!({
+                "kind": "orch_role_picker",
+                "orch_id": orch_id,
+                "agent_id": agent_id,
+                "selected": selected,
+                "custom_mode": custom_mode,
+            }),
+            Some(Overlay::OrchModelPicker {
+                orch_id,
+                agent_id,
+                selected,
+                custom_mode,
+                ..
+            }) => json!({
+                "kind": "orch_model_picker",
+                "orch_id": orch_id,
+                "agent_id": agent_id,
+                "selected": selected,
+                "custom_mode": custom_mode,
+            }),
+            Some(Overlay::OrchEffortPicker {
+                orch_id,
+                agent_id,
+                selected,
+            }) => json!({
+                "kind": "orch_effort_picker",
+                "orch_id": orch_id,
+                "agent_id": agent_id,
+                "selected": selected,
+            }),
+            Some(Overlay::OrchEditGoal { orch_id, value }) => json!({
+                "kind": "orch_edit_goal",
+                "orch_id": orch_id,
+                "value": value,
+            }),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target,
+                confirm_input,
+                ..
+            }) => match target {
+                DeleteTarget::Orchestration(orch_id) => json!({
+                    "kind": "confirm_delete_orchestration",
+                    "orch_id": orch_id,
+                    "confirm_input": confirm_input,
+                }),
+                DeleteTarget::LegacyTask(task_id) => json!({
+                    "kind": "confirm_delete_orchestration",
+                    "task_id": task_id,
+                    "confirm_input": confirm_input,
+                }),
+            },
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        json!({
+            "overlay": self.overlay_json(),
+            "app": "konsol",
+            "version": env!("CARGO_PKG_VERSION"),
+            "active_tab": self.tabs.get(self.active).map(|t| t.id.clone()),
+            "active_orchestration": self.active_orchestration,
+            "focus": match self.focus { Focus::Left => "left", Focus::Center => "center", Focus::Right => "right" },
+            "zoom": self.zoom,
+            "prefix_pending": self.prefix,
+            "mcp": {
+                "url": self.mcp_url,
+                "hook_url": self.hook_url_for(None, None),
+                "transport": "streamable-http",
+                "endpoint_path": "/mcp"
+            },
+            "config": {
+                "default_agent": self.cfg.default_agent,
+                "default_runtime": self.cfg.default_runtime.as_str(),
+                "default_permission_policy": self.cfg.default_permission_policy.as_str(),
+                "auto_verify": self.cfg.auto_verify,
+                "persist_state": self.cfg.persist_state,
+                "idle_after_ms": self.cfg.idle_after_ms,
+                "worktree_root": self.cfg.worktree_root().to_string_lossy(),
+                "default_shell": self.cfg.shell(),
+            },
+            "agents": self.agents_json(),
+            "orchestrations": self.orchestrations,
+            "tabs": self.tabs_json(),
+            "tasks": self.tasks,
+            "permissions": self.permissions,
+            "worktrees": self.worktrees,
+            "messages": self.messages,
+            "activity": self.activity,
+            "toasts": self.toasts.iter().map(|t| json!({"at": t.at, "message": t.message, "tone": t.tone})).collect::<Vec<_>>(),
+            "help": "Use ui_add_widget / ui_update_widget / ui_remove_widget with a tab id and side (left|right) to customize sidebars. Read resource konsol://help for examples.",
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    fn render_frame(&self, frame: &mut Frame) -> UiHits {
+        let active_tab = self.tabs.get(self.active);
+        let agents_view: Vec<AgentView<'_>> = self
+            .cfg
+            .agents
+            .iter()
+            .map(|(name, cfg)| AgentView {
+                name: name.as_str(),
+                command: if cfg.is_shell_like() {
+                    "$SHELL"
+                } else {
+                    cfg.command.as_str()
+                },
+            })
+            .collect();
+        let chips: Vec<TabChip<'_>> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TabChip {
+                id: t.id.as_str(),
+                title: t.title.as_str(),
+                alive: t.terminal.is_alive(),
+                active: self.active_orchestration.is_none() && i == self.active,
+            })
+            .collect();
+
+        let panel_data = active_tab.map(|tab| PanelData {
+            tasks: &self.tasks,
+            activity: &self.activity,
+            workspace: &tab.workspace_display,
+            tab_title: &tab.title,
+            terminal_program: &tab.terminal.program_label,
+            mcp_url: self.mcp_url.as_deref(),
+            agents: &agents_view,
+        });
+        // Global navigation shown at the top of the left panel: user-opened
+        // shells first, then Orchestration workspaces & standalone tasks.
+        let nav = NavModel {
+            shells: self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.terminal.task_id.is_none())
+                .map(|(i, tab)| NavShell {
+                    tab_id: tab.id.as_str(),
+                    title: tab.title.as_str(),
+                    alive: tab.terminal.is_alive(),
+                    active: self.active_orchestration.is_none() && i == self.active,
+                })
+                .collect(),
+            orchestrations: self.build_nav_orchestrations(),
+            tasks: self
+                .task_tree_order()
+                .into_iter()
+                .filter(|(ti, _)| self.tasks[*ti].orchestration_id.is_none())
+                .map(|(ti, depth)| {
+                    let task = &self.tasks[ti];
+                    let open_tab = task
+                        .tab_id
+                        .as_deref()
+                        .filter(|tid| self.tabs.iter().any(|t| t.id == *tid));
+                    let pending_perms = self
+                        .permissions
+                        .iter()
+                        .filter(|p| {
+                            p.task_id.as_deref() == Some(task.id.as_str()) && p.status.is_pending()
+                        })
+                        .count();
+                    NavTask {
+                        task_id: task.id.as_str(),
+                        title: task.title.as_str(),
+                        status: task.status,
+                        depth,
+                        tab_id: open_tab,
+                        active: self.active_orchestration.is_none()
+                            && open_tab.is_some_and(|tid| {
+                                self.tabs.get(self.active).is_some_and(|t| t.id == tid)
+                            }),
+                        queued: task.queue.len(),
+                        is_acp: task.runtime == RuntimeKind::Acp,
+                        pending_perms,
+                    }
+                })
+                .collect(),
+        };
+        let left = active_tab.zip(panel_data).map(|(tab, data)| PanelModel {
+            side: Side::Left,
+            title: &tab.left.title,
+            widgets: &tab.left.widgets,
+            data,
+            scroll: tab.left.scroll,
+            selected: self.panel_selected[0].as_deref(),
+            focused: self.focus == Focus::Left,
+            nav: Some(nav),
+        });
+        // Right panel is hidden by default (Activity removed) so terminals get
+        // full horizontal width; it only renders when MCP widgets or pending
+        // ACP approval widgets are present on the active tab.
+        let right = active_tab
+            .zip(panel_data)
+            .filter(|(tab, _)| !tab.right.widgets.is_empty())
+            .map(|(tab, data)| PanelModel {
+                side: Side::Right,
+                title: &tab.right.title,
+                widgets: &tab.right.widgets,
+                data,
+                scroll: tab.right.scroll,
+                selected: self.panel_selected[1].as_deref(),
+                focused: self.focus == Focus::Right,
+                nav: None,
+            });
+
+        let mut orch_cwd_storage = String::new();
+        let mut orch_target_storage = String::new();
+        let orch_view =
+            self.build_active_orchestration_view(&mut orch_cwd_storage, &mut orch_target_storage);
+        let mut status_text = String::new();
+        let mut status_tone = Tone::Muted;
+        let center = if let Some(orch) = orch_view {
+            let active_count = orch.stats.running + orch.stats.waiting;
+            status_text = format!(
+                "{}/{} active",
+                active_count, orch.stats.total_agents
+            );
+            status_tone = if orch.stats.failed > 0 {
+                Tone::Danger
+            } else if active_count > 0 {
+                Tone::Success
+            } else {
+                Tone::Info
+            };
+            let title = orch.name;
+            Some(CenterModel {
+                title,
+                program: "Orchestration",
+                handle: None,
+                transcript: None,
+                orchestration: Some(orch),
+                error: None,
+                focused: self.focus == Focus::Center,
+                status_text: &status_text,
+                status_tone,
+            })
+        } else {
+            if let Some(tab) = active_tab {
+                let (text, tone) = if let Some(acp) = &tab.terminal.acp {
+                    if acp.is_alive() {
+                        if acp.is_busy() {
+                            ("acp working".to_string(), Tone::Accent)
+                        } else if tab.terminal.acp_session_id.is_some() {
+                            ("acp ready".to_string(), Tone::Success)
+                        } else {
+                            ("acp init".to_string(), Tone::Info)
+                        }
+                    } else {
+                        (
+                            format!(
+                                "acp exit {}",
+                                acp.exit_code()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "?".into())
+                            ),
+                            if acp.exit_code() == Some(0) {
+                                Tone::Muted
+                            } else {
+                                Tone::Danger
+                            },
+                        )
+                    }
+                } else if let Some(handle) = &tab.terminal.handle {
+                    let rt = handle.runtime();
+                    if rt.alive {
+                        if rt.idle_ms() < 1200 {
+                            ("working".to_string(), Tone::Accent)
+                        } else {
+                            ("ready".to_string(), Tone::Success)
+                        }
+                    } else {
+                        (
+                            format!(
+                                "exit {}",
+                                rt.exit_code
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "?".into())
+                            ),
+                            if rt.exit_code == Some(0) {
+                                Tone::Muted
+                            } else {
+                                Tone::Danger
+                            },
+                        )
+                    }
+                } else {
+                    ("starting".to_string(), Tone::Info)
+                };
+                status_text = if tab.scrollback > 0 {
+                    format!("{text} ↑{}", tab.scrollback)
+                } else {
+                    text
+                };
+                status_tone = tone;
+            }
+            active_tab.map(|tab| {
+                let transcript = if tab.terminal.is_acp() {
+                    let pending_permissions = self
+                        .permissions
+                        .iter()
+                        .filter(|p| p.tab_id == tab.id && p.status.is_pending())
+                        .count();
+                    Some(AcpTranscriptView {
+                        entries: &tab.terminal.transcript,
+                        scroll: tab.scrollback,
+                        input: &tab.terminal.acp_input,
+                        pending_permissions,
+                        session_id: tab.terminal.acp_session_id.as_deref(),
+                    })
+                } else {
+                    None
+                };
+                CenterModel {
+                    title: &tab.title,
+                    program: &tab.terminal.program_label,
+                    handle: tab.terminal.handle.as_ref(),
+                    transcript,
+                    orchestration: None,
+                    error: None,
+                    focused: self.focus == Focus::Center,
+                    status_text: &status_text,
+                    status_tone,
+                }
+            })
+        };
+
+        // Overlay data must outlive the ScreenModel that borrows it.
+        let picker_owned: Vec<(String, String, String, bool)> = match &self.overlay {
+            Some(Overlay::AgentPicker { .. }) => self.picker_entries(),
+            Some(Overlay::NewThread(state)) => {
+                let all = self.picker_entries();
+                state
+                    .agents
+                    .iter()
+                    .filter_map(|name| all.iter().find(|(n, ..)| n == name).cloned())
+                    .collect()
+            }
+            Some(Overlay::OrchAddAgent { agents, .. }) => {
+                let all = self.picker_entries();
+                agents
+                    .iter()
+                    .filter_map(|name| all.iter().find(|(n, ..)| n == name).cloned())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let picker_items: Vec<PickerItem<'_>> = picker_owned
+            .iter()
+            .map(|(name, cmd, desc, available)| PickerItem {
+                name: name.as_str(),
+                command: cmd.as_str(),
+                description: desc.as_str(),
+                available: *available,
+            })
+            .collect();
+        let role_presets_owned = AgentAssignment::built_in_presets();
+        let overlay_label_owned: String = match &self.overlay {
+            Some(Overlay::Rename {
+                target: RenameTarget::Tab(tab_id),
+                ..
+            }) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == *tab_id)
+                .map(|t| t.title.clone())
+                .unwrap_or_default(),
+            Some(Overlay::Rename {
+                target: RenameTarget::Orchestration(orch_id),
+                ..
+            })
+            | Some(Overlay::OrchAddAgent { orch_id, .. })
+            | Some(Overlay::OrchEditGoal { orch_id, .. }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .map(|o| o.name.clone())
+                .unwrap_or_default(),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::Orchestration(orch_id),
+                ..
+            }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .map(|o| o.name.clone())
+                .unwrap_or_default(),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::LegacyTask(task_id),
+                ..
+            }) => self
+                .tasks
+                .iter()
+                .find(|t| t.id == *task_id)
+                .map(|t| t.title.clone())
+                .unwrap_or_default(),
+            Some(Overlay::OrchRolePicker {
+                orch_id, agent_id, ..
+            })
+            | Some(Overlay::OrchModelPicker {
+                orch_id, agent_id, ..
+            })
+            | Some(Overlay::OrchEffortPicker {
+                orch_id, agent_id, ..
+            }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .and_then(|o| o.agents.iter().find(|a| a.id == *agent_id))
+                .map(|a| a.agent.clone())
+                .unwrap_or_else(|| "agent".to_string()),
+            _ => String::new(),
+        };
+        let delete_orch_cwd_owned: String = match &self.overlay {
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::Orchestration(orch_id),
+                ..
+            }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .map(|o| display_path(Path::new(&o.cwd)))
+                .unwrap_or_default(),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::LegacyTask(task_id),
+                ..
+            }) => self
+                .tasks
+                .iter()
+                .find(|t| t.id == *task_id)
+                .map(|t| display_path(Path::new(&t.cwd)))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let overlay_model = match &self.overlay {
+            None => None,
+            Some(Overlay::Help) => Some(OverlayModel::Help),
+            Some(Overlay::AgentPicker { selected, .. }) => Some(OverlayModel::AgentPicker {
+                selected: *selected,
+                items: picker_items,
+            }),
+            Some(Overlay::Rename { target, value }) => Some(OverlayModel::Rename {
+                heading: match target {
+                    RenameTarget::Tab(_) => "Rename shell / tab",
+                    RenameTarget::Orchestration(_) => "Rename orchestration",
+                },
+                current_name: overlay_label_owned.as_str(),
+                value: value.as_str(),
+            }),
+            Some(Overlay::McpInfo) => Some(OverlayModel::McpInfo {
+                url: self.mcp_url.as_deref(),
+                lines: Vec::new(),
+            }),
+            Some(Overlay::ConfirmQuit { selected }) => {
+                let running_processes = self.tabs.iter().filter(|t| t.terminal.is_alive()).count();
+                Some(OverlayModel::ConfirmQuit {
+                    selected: *selected,
+                    open_tabs: self.tabs.len(),
+                    running_processes,
+                })
+            }
+            Some(Overlay::NewOrchestration {
+                step,
+                name,
+                goal,
+                error,
+            }) => Some(OverlayModel::NewOrchestration {
+                step: *step,
+                name: name.as_str(),
+                goal: goal.as_str(),
+                error: error.as_deref(),
+            }),
+            Some(Overlay::OrchAddAgent { selected, .. }) => Some(OverlayModel::OrchAddAgent {
+                orch_name: overlay_label_owned.as_str(),
+                selected: *selected,
+                items: picker_items,
+            }),
+            Some(Overlay::OrchRolePicker {
+                selected,
+                custom_mode,
+                custom_field,
+                custom_title,
+                custom_instructions,
+                error,
+                ..
+            }) => {
+                let items: Vec<(&str, &str, Tone)> = role_presets_owned
+                    .iter()
+                    .map(|p| (p.title(), p.short_description(), p.tone()))
+                    .collect();
+                Some(OverlayModel::OrchRolePicker {
+                    agent_label: overlay_label_owned.as_str(),
+                    selected: *selected,
+                    items,
+                    custom_mode: *custom_mode,
+                    custom_field: *custom_field,
+                    custom_title: custom_title.as_str(),
+                    custom_instructions: custom_instructions.as_str(),
+                    error: error.as_deref(),
+                })
+            }
+            Some(Overlay::OrchModelPicker {
+                selected,
+                models,
+                filter,
+                source,
+                loading,
+                custom_mode,
+                custom_value,
+                ..
+            }) => Some(OverlayModel::OrchModelPicker {
+                agent_label: overlay_label_owned.as_str(),
+                selected: *selected,
+                models: filter_model_list(models, filter),
+                filter: filter.as_str(),
+                source: source.as_str(),
+                loading: *loading,
+                custom_mode: *custom_mode,
+                custom_value: custom_value.as_str(),
+            }),
+            Some(Overlay::OrchEffortPicker { selected, .. }) => {
+                Some(OverlayModel::OrchEffortPicker {
+                    agent_label: overlay_label_owned.as_str(),
+                    selected: *selected,
+                })
+            }
+            Some(Overlay::OrchEditGoal { value, .. }) => Some(OverlayModel::OrchEditGoal {
+                orch_name: overlay_label_owned.as_str(),
+                value: value.as_str(),
+            }),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target,
+                confirm_input,
+                error,
+            }) => {
+                let (agent_count, running_count, is_legacy_task) = match target {
+                    DeleteTarget::Orchestration(orch_id) => {
+                        let (ac, rc) = self
+                            .orchestrations
+                            .iter()
+                            .find(|o| o.id == *orch_id)
+                            .map(|o| {
+                                let running = o
+                                    .agents
+                                    .iter()
+                                    .filter(|a| {
+                                        a.tab_id.as_deref().is_some_and(|tid| {
+                                            self.tabs
+                                                .iter()
+                                                .any(|t| t.id == tid && t.terminal.is_alive())
+                                        })
+                                    })
+                                    .count();
+                                (o.agents.len(), running)
+                            })
+                            .unwrap_or((0, 0));
+                        (ac, rc, false)
+                    }
+                    DeleteTarget::LegacyTask(_) => (0, 0, true),
+                };
+                Some(OverlayModel::ConfirmDeleteOrchestration {
+                    orch_name: overlay_label_owned.as_str(),
+                    cwd: delete_orch_cwd_owned.as_str(),
+                    agent_count,
+                    running_count,
+                    is_legacy_task,
+                    confirm_input: confirm_input.as_str(),
+                    error: error.as_deref(),
+                })
+            }
+            Some(Overlay::NewThread(state)) => {
+                let step = match state.step {
+                    NewThreadStep::Name => DialogStep::Name,
+                    NewThreadStep::Agent => DialogStep::Agent,
+                    NewThreadStep::Prompt => DialogStep::Prompt,
+                };
+                let agent = state
+                    .agents
+                    .get(state.agent_idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                Some(OverlayModel::NewThread(NewThreadModel {
+                    step,
+                    name: &state.name,
+                    prompt: &state.prompt,
+                    agent,
+                    selected_agent: state.agent_idx,
+                    items: picker_items,
+                    worktree: state.worktree,
+                    worktree_enabled: state.worktree_enabled,
+                    error: state.error.as_deref(),
+                }))
+            }
+        };
+
+        let hint: &str = if self.prefix {
+            "c new tab · o new agent · x close · r rename · h/l focus · z zoom · ? help · m mcp · q quit"
+        } else {
+            match &self.overlay {
+                Some(Overlay::AgentPicker { .. }) => "↑↓ choose · Enter open · Esc cancel",
+                Some(Overlay::Rename { .. }) => "Type a new name · Enter save · Esc cancel",
+                Some(Overlay::NewOrchestration { step, .. }) => {
+                    if *step == 0 {
+                        "Type orchestration name · Enter next · Esc cancel"
+                    } else {
+                        "Type optional goal · Enter create workspace · Esc back"
+                    }
+                }
+                Some(Overlay::OrchAddAgent { .. }) => {
+                    "↑↓ choose agent · Enter add to orchestration · Esc cancel"
+                }
+                Some(Overlay::OrchRolePicker { custom_mode, .. }) => {
+                    if *custom_mode {
+                        "Tab switch Title / Instructions · Enter save · Esc back"
+                    } else {
+                        "↑↓ choose Task & Role (or + Custom...) · Enter select · Esc cancel"
+                    }
+                }
+                Some(Overlay::OrchModelPicker { custom_mode, .. }) => {
+                    if *custom_mode {
+                        "Type custom model ID · Enter save · Esc back"
+                    } else {
+                        "Type to filter · ↑↓ choose · Ctrl+R refresh live models · Enter select · Esc cancel"
+                    }
+                }
+                Some(Overlay::OrchEffortPicker { .. }) => {
+                    "↑↓ choose effort level · Enter select · Esc cancel"
+                }
+                Some(Overlay::OrchEditGoal { .. }) => "Type goal · Enter save · Esc cancel",
+                Some(Overlay::ConfirmDeleteOrchestration { .. }) => {
+                    "Type 'delete' then press Enter to confirm · Esc cancel (folder is NOT deleted)"
+                }
+                Some(Overlay::NewThread(state)) => match state.step {
+                    NewThreadStep::Name => "Type a name · Enter next · Esc cancel",
+                    NewThreadStep::Agent => "↑↓ choose an agent · Enter next · Esc back",
+                    NewThreadStep::Prompt => {
+                        if state.worktree_enabled {
+                            "Type a prompt (optional) · Enter start · Tab toggle worktree · Esc back"
+                        } else {
+                            "Type a prompt (optional) · Enter start · Esc back"
+                        }
+                    }
+                },
+                Some(Overlay::Help) | Some(Overlay::McpInfo) => "Esc close",
+                Some(Overlay::ConfirmQuit { .. }) => {
+                    "←→ / Tab choose OK or Cancel · Enter confirm · Esc cancel"
+                }
+                None => match self.focus {
+                    Focus::Center if self.active_orchestration.is_some() => {
+                        let in_comms = self
+                            .active_orchestration
+                            .as_deref()
+                            .and_then(|id| self.orch_tab.get(id).copied())
+                            == Some(OrchestrationTab::Comms);
+                        if in_comms {
+                            "i compose · Tab target · Enter send live · ↑↓ scroll · 1/Esc Overview · Ctrl+Esc quit"
+                        } else {
+                            "↑↓ agent · ←→/Tab field · Enter edit/open · n rename · a add · s/S start/stop · C Comms · Ctrl+Esc quit"
+                        }
+                    }
+                    Focus::Center => {
+                        "Click tabs · Right-click rename · × closes · Ctrl+B menu · Ctrl+Esc / Ctrl+Q quit"
+                    }
+                    Focus::Left | Focus::Right => {
+                        "↑↓ select · Enter open · Tab focus · Ctrl+B menu · Ctrl+Esc / Ctrl+Q quit"
+                    }
+                },
+            }
+        };
+
+        let mcp_label = match &self.mcp_url {
+            Some(url) => {
+                let port = url
+                    .strip_prefix("http://")
+                    .unwrap_or(url)
+                    .split('/')
+                    .next()
+                    .and_then(|authority| authority.rsplit_once(':').map(|(_, p)| p.to_string()))
+                    .unwrap_or_default();
+                if port.is_empty() {
+                    "● mcp on".to_string()
+                } else {
+                    format!("● mcp :{port}")
+                }
+            }
+            None => "○ mcp off".to_string(),
+        };
+        let right_status = format!(
+            "{mcp_label} · {} task{}",
+            self.tasks.len(),
+            if self.tasks.len() == 1 { "" } else { "s" },
+        );
+        let toast = self.toasts.last().map(|t| (t.message.as_str(), t.tone));
+
+        let model = ScreenModel {
+            theme: &self.theme,
+            brand: "konsol",
+            tabs: chips,
+            active_tab: self.active,
+            left,
+            right,
+            center,
+            focus: self.focus,
+            prefix: self.prefix,
+            zoom: self.zoom,
+            hint,
+            right_status: &right_status,
+            toast,
+            overlay: overlay_model,
+            left_width: self.left_width,
+            right_width: self.right_width,
+        };
+        konsol_ui::draw(frame, &model)
+    }
+
+    fn apply_hits(&mut self, hits: UiHits) {
+        if let Some(cr) = hits.center_rect {
+            self.last_center_size = (
+                cr.height.saturating_sub(2).max(10),
+                cr.width.saturating_sub(2).max(20),
+            );
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.left.scroll = hits.applied_scroll[0];
+            tab.right.scroll = hits.applied_scroll[1];
+        }
+        let active_pseudo = if let Some(orch_id) = &self.active_orchestration {
+            Some(format!("@orch:{orch_id}"))
+        } else {
+            self.tabs
+                .get(self.active)
+                .map(|tab| format!("@tab:{}", tab.id))
+        };
+        for side in 0..2 {
+            let order = &hits.action_order[side];
+            let still_valid = self.panel_selected[side]
+                .as_ref()
+                .is_some_and(|id| order.contains(id));
+            if !still_valid {
+                // Prefer the entry of the active tab in the left navigation.
+                let preferred = if side == 0 {
+                    active_pseudo
+                        .as_ref()
+                        .and_then(|pseudo| order.iter().find(|id| *id == pseudo).cloned())
+                } else {
+                    None
+                };
+                self.panel_selected[side] = preferred.or_else(|| order.first().cloned());
+            }
+        }
+        self.hits = hits;
+    }
+
+    pub fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> anyhow::Result<()>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let mut captured: Option<UiHits> = None;
+        terminal.draw(|frame| {
+            captured = Some(self.render_frame(frame));
+        })?;
+        if let Some(hits) = captured {
+            self.apply_hits(hits);
+        }
+        Ok(())
+    }
+}
+
+fn pick_allow_option(options: &[PermissionOption], always: bool) -> AcpPermissionOutcome {
+    let preferred = if always {
+        ["allow_always", "allow_once"]
+    } else {
+        ["allow_once", "allow_always"]
+    };
+    for want in preferred {
+        if let Some(opt) = options.iter().find(|o| o.kind == want) {
+            return AcpPermissionOutcome::Selected {
+                option_id: opt.option_id.clone(),
+            };
+        }
+    }
+    if let Some(opt) = options.iter().find(|o| o.kind.starts_with("allow")) {
+        return AcpPermissionOutcome::Selected {
+            option_id: opt.option_id.clone(),
+        };
+    }
+    if let Some(first) = options.first() {
+        return AcpPermissionOutcome::Selected {
+            option_id: first.option_id.clone(),
+        };
+    }
+    AcpPermissionOutcome::Cancelled
+}
+
+fn pick_reject_option(options: &[PermissionOption]) -> AcpPermissionOutcome {
+    if let Some(opt) = options
+        .iter()
+        .find(|o| o.kind.starts_with("reject") || o.kind.starts_with("deny"))
+    {
+        return AcpPermissionOutcome::Selected {
+            option_id: opt.option_id.clone(),
+        };
+    }
+    AcpPermissionOutcome::Cancelled
+}
+
+fn filter_model_list<'a>(models: &'a [String], filter: &str) -> Vec<&'a str> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return models.iter().map(String::as_str).collect();
+    }
+    models
+        .iter()
+        .filter(|m| m.to_ascii_lowercase().contains(&q))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Append CLI arguments for the selected `model` and `effort` level for known
+/// coding-agent CLIs. Unknown CLIs and unsupported effort flags are passed via
+/// `KONSOL_AGENT_MODEL` / `KONSOL_AGENT_EFFORT` env vars instead so agents
+/// never fail to start on an unrecognized flag.
+pub(crate) fn append_model_effort_args(
+    args: &mut Vec<String>,
+    agent: Option<&str>,
+    model: Option<&str>,
+    effort: EffortLevel,
+) {
+    let Some(agent_name) = agent else {
+        return;
+    };
+    let clean_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default");
+    match agent_name {
+        "claude" => {
+            if let Some(m) = clean_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            if effort != EffortLevel::Default {
+                args.push("--effort".to_string());
+                args.push(effort.as_str().to_string());
+            }
+        }
+        "codex" => {
+            if let Some(m) = clean_model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            if effort != EffortLevel::Default {
+                let codex_effort = match effort {
+                    EffortLevel::Max => "xhigh",
+                    other => other.as_str(),
+                };
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort=\"{codex_effort}\""));
+            }
+        }
+        "opencode" => {
+            if let Some(m) = clean_model {
+                let value = if effort != EffortLevel::Default && !m.contains('#') {
+                    format!("{m}#{}", effort.as_str())
+                } else {
+                    m.to_string()
+                };
+                args.push("-m".to_string());
+                args.push(value);
+            }
+        }
+        "antigravity" | "agy" => {
+            if let Some(m) = clean_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            if effort != EffortLevel::Default {
+                args.push("--effort".to_string());
+                args.push(effort.as_str().to_string());
+            }
+        }
+        _ => {}
+    }
+}

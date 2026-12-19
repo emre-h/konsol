@@ -1,0 +1,931 @@
+//! Pseudo-terminal sessions with an embedded VT100 emulator.
+//!
+//! Each tab owns one [`TerminalHandle`]. The handle is cheap to clone and safe
+//! to share: the reader thread feeds output into a `vt100::Parser`, the UI
+//! renders from that parser's screen, and the MCP layer reads it as text.
+
+pub mod encode;
+
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use crossterm::event::{KeyModifiers, MouseEventKind};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::mpsc::UnboundedSender;
+use vt100::{Callbacks, MouseProtocolMode, Parser, Screen};
+
+/// Notifications emitted by terminal background threads to the app loop.
+#[derive(Debug, Clone)]
+pub enum TerminalEvent {
+    /// New bytes were parsed into the screen.
+    Output { terminal_id: String },
+    /// The child process updated the terminal window title via OSC 0 or OSC 2.
+    TitleChanged { terminal_id: String, title: String },
+    /// The child process exited.
+    Exited {
+        terminal_id: String,
+        exit_code: Option<i32>,
+        success: bool,
+    },
+}
+
+/// VT100 parser callbacks that track OSC 0/2 window titles and answer standard
+/// terminal capability/color/cursor queries so modern TUIs (OpenCode, Claude
+/// Code, Codex, vim, htop) behave identically to native terminals.
+struct TerminalCallbacks {
+    terminal_id: String,
+    events: UnboundedSender<TerminalEvent>,
+    title: Option<String>,
+    pending_replies: Vec<Vec<u8>>,
+}
+
+impl TerminalCallbacks {
+    fn new(terminal_id: String, events: UnboundedSender<TerminalEvent>) -> Self {
+        Self {
+            terminal_id,
+            events,
+            title: None,
+            pending_replies: Vec::new(),
+        }
+    }
+
+    fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_replies)
+    }
+}
+
+fn sanitize_title(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        let clamped: String = cleaned.chars().take(120).collect();
+        Some(clamped)
+    }
+}
+
+impl Callbacks for TerminalCallbacks {
+    fn set_window_title(&mut self, _screen: &mut Screen, title: &[u8]) {
+        if let Some(clean) = sanitize_title(title)
+            && self.title.as_deref() != Some(clean.as_str())
+        {
+            self.title = Some(clean.clone());
+            let _ = self.events.send(TerminalEvent::TitleChanged {
+                terminal_id: self.terminal_id.clone(),
+                title: clean,
+            });
+        }
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params
+            .first()
+            .and_then(|s| s.first())
+            .copied()
+            .unwrap_or(0);
+        match (i1, i2, c) {
+            // DSR: CSI 6 n (Cursor Position Report) / CSI 5 n (Operating Status)
+            (None, None, 'n') if first == 6 => {
+                let (r, col) = screen.cursor_position();
+                self.pending_replies
+                    .push(format!("\x1b[{};{}R", r + 1, col + 1).into_bytes());
+            }
+            (None, None, 'n') if first == 5 => {
+                self.pending_replies.push(b"\x1b[0n".to_vec());
+            }
+            // Primary Device Attributes (DA1): CSI c / CSI 0 c
+            (None, None, 'c') if first == 0 => {
+                self.pending_replies.push(b"\x1b[?62;22c".to_vec());
+            }
+            // Secondary Device Attributes (DA2): CSI > c / CSI > 0 c
+            (Some(b'>'), None, 'c') if first == 0 => {
+                self.pending_replies.push(b"\x1b[>1;10;0c".to_vec());
+            }
+            // Kitty keyboard protocol query: CSI ? u
+            (Some(b'?'), None, 'u') => {
+                self.pending_replies.push(b"\x1b[?0u".to_vec());
+            }
+            // DECRQM private mode queries: CSI ? Pm $ p
+            (Some(b'?'), Some(b'$'), 'p') => {
+                let status = match first {
+                    2026 => 2, // Synchronized output supported (currently reset)
+                    2004 => {
+                        if screen.bracketed_paste() { 1 } else { 2 }
+                    }
+                    1049 => {
+                        if screen.alternate_screen() { 1 } else { 2 }
+                    }
+                    1000 | 1002 | 1003 | 1006 => 2,
+                    _ => 0, // Not recognized
+                };
+                self.pending_replies
+                    .push(format!("\x1b[?{first};{status}$y").into_bytes());
+            }
+            // XTWINOPS: CSI 18 t -> report terminal size in characters
+            (None, None, 't') if first == 18 => {
+                let (rows, cols) = screen.size();
+                self.pending_replies
+                    .push(format!("\x1b[8;{};{}t", rows.get(), cols.get()).into_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    fn unhandled_osc(&mut self, _screen: &mut Screen, params: &[&[u8]]) {
+        // Answer OSC 10/11/12 color queries so TUIs (OpenCode, Claude Code, Codex,
+        // bat, delta) accurately detect dark background without stalling.
+        if params.len() == 2 && params[1] == b"?" {
+            match params[0] {
+                b"10" => self
+                    .pending_replies
+                    .push(b"\x1b]10;rgb:e6e6/eded/f3f3\x1b\\".to_vec()),
+                b"11" => self
+                    .pending_replies
+                    .push(b"\x1b]11;rgb:0d0d/1111/1717\x1b\\".to_vec()),
+                b"12" => self
+                    .pending_replies
+                    .push(b"\x1b]12;rgb:e6e6/eded/f3f3\x1b\\".to_vec()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Everything needed to spawn a program inside a new PTY.
+#[derive(Debug, Clone)]
+pub struct SpawnRequest {
+    pub id: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    /// Extra environment variables (on top of TERM/KONSOL defaults).
+    pub env: Vec<(String, String)>,
+    /// Environment variables to remove before spawning.
+    pub remove_env: Vec<String>,
+    pub rows: u16,
+    pub cols: u16,
+    pub scrollback: usize,
+}
+
+impl SpawnRequest {
+    pub fn new(id: impl Into<String>, program: impl Into<String>, cwd: PathBuf) -> Self {
+        Self {
+            id: id.into(),
+            program: program.into(),
+            args: Vec::new(),
+            cwd,
+            env: Vec::new(),
+            remove_env: vec![
+                // Allow launching an agent from inside another instance of it.
+                "CLAUDECODE".into(),
+                "CLAUDE_CODE_ENTRYPOINT".into(),
+                "CLAUDE_CODE_SSE_PORT".into(),
+            ],
+            rows: 40,
+            cols: 120,
+            scrollback: 5_000,
+        }
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn size(mut self, rows: u16, cols: u16) -> Self {
+        self.rows = rows.max(1);
+        self.cols = cols.max(1);
+        self
+    }
+}
+
+/// Point-in-time runtime information about a terminal's child process.
+#[derive(Debug, Clone)]
+pub struct TerminalRuntime {
+    pub alive: bool,
+    pub exit_code: Option<i32>,
+    pub last_output: Option<Instant>,
+    pub bytes_read: u64,
+    pub started: Instant,
+}
+
+impl TerminalRuntime {
+    pub fn idle_ms(&self) -> u64 {
+        self.last_output
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or_else(|| self.started.elapsed().as_millis() as u64)
+    }
+}
+
+struct RuntimeState {
+    alive: bool,
+    exit_code: Option<i32>,
+    last_output: Option<Instant>,
+    bytes_read: u64,
+}
+
+struct TerminalInner {
+    id: String,
+    parser: Mutex<Parser<TerminalCallbacks>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    size: Mutex<(u16, u16)>,
+    runtime: Mutex<RuntimeState>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    child_pid: Option<u32>,
+    started: Instant,
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    let pgid = format!("-{pid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-HUP", &pgid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pgid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    thread::sleep(std::time::Duration::from_millis(25));
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pgid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+impl Drop for TerminalInner {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child_pid {
+            kill_process_group(pid);
+        }
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
+        }
+        // Dropping the master fd hangs up the slave side on Unix; the reader
+        // thread unblocks and exits.
+    }
+}
+
+/// Cloneable handle to a running terminal session.
+#[derive(Clone)]
+pub struct TerminalHandle {
+    inner: Arc<TerminalInner>,
+}
+
+impl TerminalHandle {
+    /// Spawn `req.program` inside a new PTY and start pumping its output.
+    pub fn spawn(req: SpawnRequest, events: UnboundedSender<TerminalEvent>) -> Result<Self> {
+        let rows = NonZeroU16::new(req.rows.max(1)).context("rows must be non-zero")?;
+        let cols = NonZeroU16::new(req.cols.max(1)).context("cols must be non-zero")?;
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: rows.get(),
+                cols: cols.get(),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("failed to open a pseudo terminal")?;
+
+        let mut cmd = CommandBuilder::new(&req.program);
+        cmd.args(&req.args);
+        if req.cwd.exists() {
+            cmd.cwd(&req.cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("KONSOL", "1");
+        cmd.env("KONSOL_TERMINAL_ID", &req.id);
+        for (k, v) in &req.env {
+            cmd.env(k, v);
+        }
+        for key in &req.remove_env {
+            cmd.env_remove(key);
+        }
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("failed to spawn '{}'", req.program))?;
+        // The slave side is no longer needed in the parent.
+        drop(pair.slave);
+
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .context("failed to clone PTY reader")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("failed to take PTY writer")?;
+        let child_pid = child.process_id();
+        let killer = child.clone_killer();
+
+        let callbacks = TerminalCallbacks::new(req.id.clone(), events.clone());
+        let inner = Arc::new(TerminalInner {
+            id: req.id.clone(),
+            parser: Mutex::new(Parser::new_with_callbacks(
+                rows,
+                cols,
+                req.scrollback,
+                callbacks,
+            )),
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            size: Mutex::new((rows.get(), cols.get())),
+            runtime: Mutex::new(RuntimeState {
+                alive: true,
+                exit_code: None,
+                last_output: None,
+                bytes_read: 0,
+            }),
+            killer: Mutex::new(killer),
+            child_pid,
+            started: Instant::now(),
+        });
+
+        // Reader thread: pump PTY output into the emulator, coalescing
+        // Synchronized Output (CSI ? 2026 h ... CSI ? 2026 l) frames even when
+        // markers are split across read() chunks, and answering terminal queries.
+        {
+            const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+            const SYNC_END: &[u8] = b"\x1b[?2026l";
+            const MAX_SYNC_BYTES: usize = 256 * 1024;
+
+            fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+                haystack.windows(needle.len()).position(|w| w == needle)
+            }
+
+            /// Length of the longest suffix of `data` that is a strict prefix of `marker`.
+            fn trailing_prefix_len(data: &[u8], marker: &[u8]) -> usize {
+                let max = data.len().min(marker.len().saturating_sub(1));
+                for k in (1..=max).rev() {
+                    if data[data.len() - k..] == marker[..k] {
+                        return k;
+                    }
+                }
+                0
+            }
+
+            let inner = Arc::clone(&inner);
+            let events = events.clone();
+            thread::Builder::new()
+                .name(format!("konsol-reader-{}", req.id))
+                .spawn(move || {
+                    let mut reader = reader;
+                    let mut buf = [0u8; 16 * 1024];
+                    let mut in_sync = false;
+                    let mut sync_buf: Vec<u8> = Vec::new();
+                    let mut carry: Vec<u8> = Vec::new();
+
+                    let flush = |data: &[u8],
+                                 inner: &Arc<TerminalInner>,
+                                 events: &UnboundedSender<TerminalEvent>|
+                     -> bool {
+                        if data.is_empty() {
+                            return true;
+                        }
+                        let replies = {
+                            let mut parser = inner
+                                .parser
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            parser.process(data);
+                            parser.callbacks_mut().take_replies()
+                        };
+                        if !replies.is_empty()
+                            && let Ok(mut writer) = inner.writer.lock()
+                        {
+                            for reply in replies {
+                                let _ = writer.write_all(&reply);
+                            }
+                            let _ = writer.flush();
+                        }
+                        {
+                            let mut rt = inner
+                                .runtime
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            rt.last_output = Some(Instant::now());
+                            rt.bytes_read += data.len() as u64;
+                        }
+                        events
+                            .send(TerminalEvent::Output {
+                                terminal_id: inner.id.clone(),
+                            })
+                            .is_ok()
+                    };
+
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => {
+                                if !carry.is_empty() {
+                                    let _ = flush(&carry, &inner, &events);
+                                }
+                                if !sync_buf.is_empty() {
+                                    let _ = flush(&sync_buf, &inner, &events);
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let chunk_owned: Vec<u8>;
+                                let mut slice: &[u8] = if carry.is_empty() {
+                                    &buf[..n]
+                                } else {
+                                    let mut merged = std::mem::take(&mut carry);
+                                    merged.extend_from_slice(&buf[..n]);
+                                    chunk_owned = merged;
+                                    &chunk_owned
+                                };
+                                while !slice.is_empty() {
+                                    if !in_sync {
+                                        if let Some(pos) = find_subslice(slice, SYNC_BEGIN) {
+                                            if !flush(&slice[..pos], &inner, &events) {
+                                                return;
+                                            }
+                                            in_sync = true;
+                                            sync_buf.clear();
+                                            slice = &slice[pos + SYNC_BEGIN.len()..];
+                                        } else {
+                                            let tail = trailing_prefix_len(slice, SYNC_BEGIN);
+                                            let ready = slice.len() - tail;
+                                            if ready > 0 && !flush(&slice[..ready], &inner, &events) {
+                                                return;
+                                            }
+                                            if tail > 0 {
+                                                carry.extend_from_slice(&slice[ready..]);
+                                            }
+                                            break;
+                                        }
+                                    } else {
+                                        let prev_len = sync_buf.len();
+                                        sync_buf.extend_from_slice(slice);
+                                        let search_from =
+                                            prev_len.saturating_sub(SYNC_END.len().saturating_sub(1));
+                                        if let Some(rel) =
+                                            find_subslice(&sync_buf[search_from..], SYNC_END)
+                                        {
+                                            let end_pos = search_from + rel;
+                                            let remainder =
+                                                sync_buf[end_pos + SYNC_END.len()..].to_vec();
+                                            let frame_bytes = sync_buf[..end_pos].to_vec();
+                                            sync_buf.clear();
+                                            in_sync = false;
+                                            if !flush(&frame_bytes, &inner, &events) {
+                                                return;
+                                            }
+                                            if remainder.is_empty() {
+                                                break;
+                                            }
+                                            // Process any trailing bytes after SYNC_END
+                                            let mut rem_slice: &[u8] = &remainder;
+                                            while !rem_slice.is_empty() {
+                                                if let Some(pos) =
+                                                    find_subslice(rem_slice, SYNC_BEGIN)
+                                                {
+                                                    if !flush(&rem_slice[..pos], &inner, &events) {
+                                                        return;
+                                                    }
+                                                    in_sync = true;
+                                                    rem_slice = &rem_slice[pos + SYNC_BEGIN.len()..];
+                                                    if let Some(epos) =
+                                                        find_subslice(rem_slice, SYNC_END)
+                                                    {
+                                                        in_sync = false;
+                                                        if !flush(&rem_slice[..epos], &inner, &events)
+                                                        {
+                                                            return;
+                                                        }
+                                                        rem_slice =
+                                                            &rem_slice[epos + SYNC_END.len()..];
+                                                    } else {
+                                                        sync_buf.extend_from_slice(rem_slice);
+                                                        break;
+                                                    }
+                                                } else {
+                                                    let tail =
+                                                        trailing_prefix_len(rem_slice, SYNC_BEGIN);
+                                                    let ready = rem_slice.len() - tail;
+                                                    if ready > 0
+                                                        && !flush(
+                                                            &rem_slice[..ready],
+                                                            &inner,
+                                                            &events,
+                                                        )
+                                                    {
+                                                        return;
+                                                    }
+                                                    if tail > 0 {
+                                                        carry.extend_from_slice(&rem_slice[ready..]);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            break;
+                                        } else {
+                                            if sync_buf.len() >= MAX_SYNC_BYTES {
+                                                in_sync = false;
+                                                if !flush(&sync_buf, &inner, &events) {
+                                                    return;
+                                                }
+                                                sync_buf.clear();
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .context("failed to spawn terminal reader thread")?;
+        }
+
+        // Waiter thread: reap the child and notify the app loop.
+        {
+            let inner = Arc::clone(&inner);
+            thread::Builder::new()
+                .name(format!("konsol-waiter-{}", req.id))
+                .spawn(move || {
+                    let (exit_code, success) = match child.wait() {
+                        Ok(status) => {
+                            let success = status.success();
+                            let code = if success {
+                                Some(0)
+                            } else {
+                                status.exit_code().try_into().ok()
+                            };
+                            (code, success)
+                        }
+                        Err(_) => (None, false),
+                    };
+                    {
+                        let mut rt = inner
+                            .runtime
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rt.alive = false;
+                        rt.exit_code = exit_code;
+                    }
+                    let _ = events.send(TerminalEvent::Exited {
+                        terminal_id: inner.id.clone(),
+                        exit_code,
+                        success,
+                    });
+                })
+                .context("failed to spawn terminal waiter thread")?;
+        }
+
+        Ok(Self { inner })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    /// Write raw bytes to the child's stdin.
+    pub fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut writer = self
+            .inner
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+
+    /// Type text, handling multi-line input via bracketed paste when the
+    /// running program enabled it, then optionally press Enter.
+    pub fn write_text(&self, text: &str, submit: bool) -> std::io::Result<()> {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut payload: Vec<u8> = if normalized.contains('\n') {
+            let bracketed = self.with_screen(|s| s.bracketed_paste());
+            if bracketed {
+                let mut out = Vec::with_capacity(normalized.len() + 16);
+                out.extend_from_slice(b"\x1b[200~");
+                out.extend_from_slice(normalized.replace('\n', "\r").as_bytes());
+                out.extend_from_slice(b"\x1b[201~");
+                out
+            } else {
+                normalized.replace('\n', " ").into_bytes()
+            }
+        } else {
+            normalized.into_bytes()
+        };
+        if submit {
+            payload.push(b'\r');
+        }
+        self.write(&payload)
+    }
+
+    /// Send a named key or key combination such as `ctrl-c`, `enter`, `up`.
+    pub fn send_key(&self, key: &str) -> Result<(), String> {
+        let bytes = encode::named_key(key)?;
+        self.write(&bytes).map_err(|e| e.to_string())
+    }
+
+    /// Send Ctrl+C to the foreground process.
+    pub fn interrupt(&self) {
+        let _ = self.write(b"\x03");
+    }
+
+    /// Resize both the kernel PTY and the emulator.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let mut size = self
+            .inner
+            .size
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *size == (rows, cols) {
+            return;
+        }
+        *size = (rows, cols);
+        {
+            let master = self
+                .inner
+                .master
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        {
+            let mut parser = self
+                .inner
+                .parser
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let (Some(r), Some(c)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) {
+                parser.set_size(r, c);
+            }
+        }
+    }
+
+    /// Latest terminal title set via OSC 0 or OSC 2 (if any).
+    pub fn title(&self) -> Option<String> {
+        let parser = self
+            .inner
+            .parser
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parser.callbacks().title.clone()
+    }
+
+    /// Forward a mouse event if the running child process enabled VT mouse
+    /// reporting. Returns `true` when the event was consumed by the child.
+    pub fn send_mouse(
+        &self,
+        kind: MouseEventKind,
+        modifiers: KeyModifiers,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        let (mode, encoding) =
+            self.with_screen(|s| (s.mouse_protocol_mode(), s.mouse_protocol_encoding()));
+        if mode == MouseProtocolMode::None {
+            return false;
+        }
+        let bytes = encode::encode_mouse(kind, modifiers, col, row, mode, encoding);
+        if !bytes.is_empty() {
+            let _ = self.write(&bytes);
+        }
+        true
+    }
+
+    /// Access the emulated screen (for rendering or inspection).
+    pub fn with_screen<R>(&self, f: impl FnOnce(&Screen) -> R) -> R {
+        let parser = self
+            .inner
+            .parser
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(parser.screen())
+    }
+
+    /// Scroll the view into history (0 = live viewport).
+    pub fn set_scrollback(&self, rows: usize) {
+        let mut parser = self
+            .inner
+            .parser
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parser.screen_mut().set_scrollback(rows);
+    }
+
+    pub fn scrollback(&self) -> usize {
+        self.with_screen(|s| s.scrollback())
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.with_screen(|s| s.scrollback_len())
+    }
+
+    /// Plain-text snapshot of the screen; optionally includes scrollback and
+    /// is limited to the last `max_lines` non-empty lines.
+    pub fn screen_text(&self, include_scrollback: bool, max_lines: usize) -> String {
+        let parser = self
+            .inner
+            .parser
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let content = if include_scrollback {
+            let screen = parser.screen();
+            let len = screen.scrollback_len();
+            // `contents()` renders the viewport at the current scroll offset;
+            // jump to the oldest history row to capture everything.
+            let mut parser = parser;
+            let saved = parser.screen().scrollback();
+            parser.screen_mut().set_scrollback(len);
+            let text = parser.screen().contents();
+            parser.screen_mut().set_scrollback(saved);
+            text
+        } else {
+            parser.screen().contents()
+        };
+        let mut lines: Vec<String> = content
+            .lines()
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() > max_lines {
+            lines = lines.split_off(lines.len() - max_lines);
+        }
+        lines.join("\n")
+    }
+
+    /// Runtime status of the child process.
+    pub fn runtime(&self) -> TerminalRuntime {
+        let rt = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        TerminalRuntime {
+            alive: rt.alive,
+            exit_code: rt.exit_code,
+            last_output: rt.last_output,
+            bytes_read: rt.bytes_read,
+            started: self.inner.started,
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.runtime().alive
+    }
+
+    /// OS process id of the PTY's child process (and its Unix process group).
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.child_pid
+    }
+
+    /// Terminate the child process and its entire PTY process group (shells,
+    /// agents, and any subprocesses they spawned).
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.inner.child_pid {
+            kill_process_group(pid);
+        }
+        if let Ok(mut killer) = self.inner.killer.lock() {
+            let _ = killer.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if check() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn spawns_and_reads_output() {
+        let (tx, _rx) = unbounded_channel();
+        let req = SpawnRequest::new("term-test-1", "/bin/sh", std::env::temp_dir())
+            .args(["-c", "printf 'hello from pty\\n'"]);
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        assert!(wait_until(Duration::from_secs(5), || {
+            handle.screen_text(false, 50).contains("hello from pty")
+        }));
+        assert!(wait_until(Duration::from_secs(5), || !handle.is_alive()));
+    }
+
+    #[test]
+    fn sends_text_and_keys_to_shell() {
+        let (tx, _rx) = unbounded_channel();
+        let req = SpawnRequest::new("term-test-2", "/bin/sh", std::env::temp_dir()).size(20, 80);
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        // Wait for the shell to start.
+        thread::sleep(Duration::from_millis(250));
+        handle.write_text("echo konsol-$((1+1))", true).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            handle.screen_text(false, 50).contains("konsol-2")
+        }));
+        // Ctrl+C should keep the shell alive.
+        handle.interrupt();
+        handle.send_key("enter").unwrap();
+        assert!(handle.is_alive());
+        handle.kill();
+    }
+
+    #[test]
+    fn resizes_screen() {
+        let (tx, _rx) = unbounded_channel();
+        let req = SpawnRequest::new("term-test-3", "/bin/sh", std::env::temp_dir());
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        handle.resize(10, 30);
+        handle.with_screen(|s| {
+            assert_eq!(
+                s.size(),
+                (NonZeroU16::new(10).unwrap(), NonZeroU16::new(30).unwrap())
+            )
+        });
+        handle.kill();
+    }
+
+    #[test]
+    fn named_keys_encode_common_sequences() {
+        assert_eq!(encode::named_key("enter").unwrap(), b"\r");
+        assert_eq!(encode::named_key("ctrl-c").unwrap(), vec![3]);
+        assert_eq!(encode::named_key("up").unwrap(), b"\x1b[A");
+        assert!(encode::named_key("nope").is_err());
+    }
+
+    #[test]
+    fn osc_title_and_split_sync_output_work_reliably() {
+        let (tx, mut rx) = unbounded_channel();
+        let req = SpawnRequest::new("term-test-4", "/bin/sh", std::env::temp_dir()).args([
+            "-c",
+            "printf '\\033]0;Claude Code - demo\\007'; printf '\\033[?2026hSYNC_OK'; sleep 0.05; printf '\\033[?2026l\\n'",
+        ]);
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        assert!(wait_until(Duration::from_secs(5), || {
+            handle.screen_text(false, 20).contains("SYNC_OK")
+        }));
+        assert_eq!(handle.title().as_deref(), Some("Claude Code - demo"));
+        let mut saw_title_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let TerminalEvent::TitleChanged { title, .. } = ev
+                && title == "Claude Code - demo"
+            {
+                saw_title_event = true;
+            }
+        }
+        assert!(saw_title_event, "expected TerminalEvent::TitleChanged");
+        handle.kill();
+    }
+}

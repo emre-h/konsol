@@ -1,0 +1,2826 @@
+//! Top-level TUI renderer: turns a [`ScreenModel`] into ratatui calls and
+//! returns the [`UiHits`] needed for interaction.
+
+use konsol_core::{Side, Tone, TranscriptEntry, TranscriptKind};
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+
+use crate::model::*;
+use crate::panel_lines::render_panel;
+use crate::terminal as term_view;
+use crate::text::{ellipsize, plain_line, str_width, wrap_plain};
+use crate::theme::Theme;
+
+/// Render the whole screen and return interaction regions.
+pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
+    let area = frame.area();
+    let mut hits = UiHits::default();
+    let theme = model.theme;
+
+    if area.width < 24 || area.height < 5 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "konsol: terminal too small ({}x{})",
+                area.width, area.height
+            ))
+            .style(Style::new().fg(theme.warning).bg(theme.bg)),
+            area,
+        );
+        return hits;
+    }
+
+    frame
+        .buffer_mut()
+        .set_style(area, Style::new().bg(theme.bg).fg(theme.text));
+
+    let top = Rect::new(area.x, area.y, area.width, 1);
+    let bottom = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    let main = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+
+    render_top_bar(frame.buffer_mut(), model, top, &mut hits);
+    render_footer(frame.buffer_mut(), model, bottom);
+
+    let has_left = !model.zoom && model.left.is_some() && main.width >= 48;
+    let has_right = !model.zoom
+        && model.right.is_some()
+        && main.width >= if has_left { 72 } else { 48 };
+
+    let (left_rect, center_rect, right_rect) = match (has_left, has_right) {
+        (true, true) => {
+            let (l, r) = column_widths(main.width, model.left_width, model.right_width);
+            let lr = Rect::new(main.x, main.y, l, main.height);
+            let cr = Rect::new(main.x + l, main.y, main.width - l - r, main.height);
+            let rr = Rect::new(main.x + main.width - r, main.y, r, main.height);
+            (Some(lr), cr, Some(rr))
+        }
+        (true, false) => {
+            let l = model
+                .left_width
+                .clamp(14, 46)
+                .min(main.width.saturating_sub(26));
+            let lr = Rect::new(main.x, main.y, l, main.height);
+            let cr = Rect::new(main.x + l, main.y, main.width - l, main.height);
+            (Some(lr), cr, None)
+        }
+        (false, true) => {
+            let r = model
+                .right_width
+                .clamp(14, 46)
+                .min(main.width.saturating_sub(26));
+            let cr = Rect::new(main.x, main.y, main.width - r, main.height);
+            let rr = Rect::new(main.x + main.width - r, main.y, r, main.height);
+            (None, cr, Some(rr))
+        }
+        (false, false) => (None, main, None),
+    };
+
+    if let (Some(lr), Some(panel)) = (left_rect, model.left.as_ref()) {
+        hits.left_rect = Some(lr);
+        render_panel(frame.buffer_mut(), lr, panel, &mut hits, theme);
+    }
+    if let (Some(rr), Some(panel)) = (right_rect, model.right.as_ref()) {
+        hits.right_rect = Some(rr);
+        render_panel(frame.buffer_mut(), rr, panel, &mut hits, theme);
+    }
+    hits.center_rect = Some(center_rect);
+    if let Some(center) = &model.center {
+        render_center(frame, center_rect, center, &mut hits.center_hits, theme);
+    }
+
+    if let Some(overlay) = &model.overlay {
+        hits.overlay_hits = render_overlay(frame, overlay, theme, area);
+    }
+
+    hits
+}
+
+/// Width split: sidebar widths shrink gracefully on narrow terminals.
+fn column_widths(total: u16, left_req: u16, right_req: u16) -> (u16, u16) {
+    let mut l = left_req.clamp(14, 46).min(total);
+    let mut r = right_req.clamp(14, 46).min(total);
+    let min_center = 26u16;
+    let min_side = 14u16;
+    while l.saturating_add(r).saturating_add(min_center) > total && (l > min_side || r > min_side) {
+        if r >= l && r > min_side {
+            r -= 1;
+        } else if l > min_side {
+            l -= 1;
+        } else if r > min_side {
+            r -= 1;
+        }
+    }
+    (l, r)
+}
+
+fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &mut UiHits) {
+    let theme = model.theme;
+    buf.set_style(area, Style::new().bg(theme.surface).fg(theme.text));
+    let y = area.y;
+    let mut x = area.x + 1;
+
+    let brand = Line::from(vec![Span::styled(
+        model.brand,
+        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+    )]);
+    let bw = brand.width() as u16;
+    if x + bw >= area.right() {
+        return;
+    }
+    buf.set_line(x, y, &brand, bw);
+    x += bw + 1;
+
+    // Right-aligned summary.
+    let right_w = str_width(model.right_status) as u16;
+    let right_x = area.right().saturating_sub(right_w + 1);
+    if right_x > x {
+        let line = Line::from(Span::styled(
+            model.right_status,
+            Style::new().fg(theme.muted),
+        ));
+        buf.set_line(
+            right_x,
+            y,
+            &line,
+            right_w.min(area.right().saturating_sub(right_x)),
+        );
+    }
+    let limit_x = if right_x > x + 8 {
+        right_x.saturating_sub(1)
+    } else {
+        area.right().saturating_sub(1)
+    };
+
+    for (i, tab) in model.tabs.iter().enumerate() {
+        let title = ellipsize(tab.title, 16);
+        let dot_color = if tab.alive {
+            if tab.active {
+                theme.terminal_bg
+            } else {
+                theme.success
+            }
+        } else {
+            theme.dim
+        };
+        let num_style = Style::new()
+            .fg(if tab.active {
+                theme.terminal_bg
+            } else {
+                theme.dim
+            })
+            .add_modifier(Modifier::BOLD);
+        let title_style = if tab.active {
+            Style::new()
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.muted)
+        };
+        let close_style = if tab.active {
+            Style::new()
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.muted)
+        };
+        let head = Line::from(vec![
+            Span::styled(format!(" {} ", i + 1), num_style),
+            Span::styled("● ", Style::new().fg(dot_color)),
+            Span::styled(title, title_style),
+            Span::styled(" ", Style::default()),
+        ]);
+        let close = Line::from(Span::styled("× ", close_style));
+        let tab_w = head.width() as u16;
+        let close_w = close.width() as u16;
+        let cw = tab_w + close_w;
+        if cw == 0 || x + cw > limit_x {
+            break;
+        }
+        let chip = Rect::new(x, y, cw, 1);
+        if tab.active {
+            buf.set_style(chip, Style::new().bg(theme.accent).fg(theme.terminal_bg));
+        } else {
+            buf.set_style(chip, Style::new().bg(theme.surface_alt).fg(theme.muted));
+        }
+        buf.set_line(x, y, &head, tab_w);
+        buf.set_line(x + tab_w, y, &close, close_w);
+        // The tab body selects the tab; the "× " at the end closes it.
+        hits.tabs
+            .push((Rect::new(x, y, tab_w, 1), tab.id.to_string()));
+        hits.close_tab_rects
+            .push((Rect::new(x + tab_w, y, close_w, 1), tab.id.to_string()));
+        x += cw + 1;
+    }
+
+    let plus = Line::from(Span::styled(
+        " + ",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    ));
+    let pw = plus.width() as u16;
+    if pw > 0 && x + pw <= limit_x {
+        let rect = Rect::new(x, y, pw, 1);
+        buf.set_style(rect, Style::new().bg(theme.surface_alt).fg(theme.accent));
+        buf.set_line(x, y, &plus, pw);
+        hits.plus = Some(rect);
+    }
+}
+
+fn render_footer(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect) {
+    let theme = model.theme;
+    buf.set_style(area, Style::new().bg(theme.surface).fg(theme.muted));
+    let y = area.y;
+
+    let mut left_limit = area.right().saturating_sub(1);
+    if let Some((text, tone)) = model.toast {
+        let label = format!("● {} ", ellipsize(text, 46));
+        let w = str_width(&label) as u16;
+        if w + 6 < area.width {
+            let x = area.right().saturating_sub(w);
+            let line = Line::from(Span::styled(
+                label,
+                Style::new()
+                    .fg(theme.tone(tone))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            buf.set_line(x, y, &line, w);
+            left_limit = x.saturating_sub(2);
+        }
+    }
+
+    let avail = left_limit.saturating_sub(area.x + 1);
+    if avail == 0 {
+        return;
+    }
+    let (text, style) = if model.prefix {
+        (
+            format!(" PREFIX  {} ", model.hint),
+            Style::new()
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (format!(" {} ", model.hint), Style::new().fg(theme.muted))
+    };
+    let line = Line::from(Span::styled(ellipsize(&text, avail as usize), style));
+    if model.prefix {
+        // Paint the prefix segment with a warning background.
+        let seg_w = (text.chars().count().min(avail as usize)) as u16;
+        buf.set_style(
+            Rect::new(area.x + 1, y, seg_w, 1),
+            Style::new().bg(theme.warning),
+        );
+    }
+    buf.set_line(area.x + 1, y, &line, avail);
+}
+
+fn render_center(
+    frame: &mut Frame,
+    area: Rect,
+    center: &CenterModel<'_>,
+    center_hits: &mut Vec<(Rect, String)>,
+    theme: &Theme,
+) {
+    let border = if center.focused {
+        theme.border_focus
+    } else {
+        theme.border
+    };
+    let dot = theme.tone(center.status_tone);
+    let title = Line::from(vec![
+        Span::styled(" ● ", Style::new().fg(dot)),
+        Span::styled(
+            center.program.to_string(),
+            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {} ", ellipsize(center.title, 40)),
+            Style::new().fg(theme.muted),
+        ),
+    ]);
+    let status = Line::from(Span::styled(
+        format!(" {} ", center.status_text),
+        Style::new().fg(dot).add_modifier(Modifier::BOLD),
+    ))
+    .right_aligned();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(border))
+        .style(Style::new().bg(theme.terminal_bg))
+        .title(title)
+        .title_top(status);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    frame.buffer_mut().set_style(
+        inner,
+        Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg),
+    );
+
+    if let Some(orch) = &center.orchestration {
+        render_orchestration_screen(frame, inner, orch, center_hits, theme);
+    } else if let Some(handle) = center.handle {
+        handle.resize(inner.height, inner.width);
+        term_view::render_terminal(frame.buffer_mut(), inner, handle, theme);
+        if center.focused {
+            let (pos, hidden) = handle.with_screen(|s| (s.cursor_position(), s.hide_cursor()));
+            if !hidden {
+                let cx = (inner.x + pos.1).min(inner.right().saturating_sub(1));
+                let cy = (inner.y + pos.0).min(inner.bottom().saturating_sub(1));
+                frame.set_cursor_position(Position::new(cx, cy));
+            }
+        }
+    } else if let Some(view) = &center.transcript {
+        render_acp_transcript(frame, inner, view, center.focused, theme);
+    } else if let Some(err) = center.error {
+        let lines: Vec<Line<'static>> = wrap_plain(err, inner.width as usize)
+            .into_iter()
+            .map(|l| plain_line(l, Style::new().fg(theme.danger)))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::new().bg(theme.terminal_bg)),
+            inner,
+        );
+    } else {
+        let lines: Vec<Line<'static>> = wrap_plain("Starting terminal…", inner.width as usize)
+            .into_iter()
+            .map(|l| plain_line(l, Style::new().fg(theme.muted)))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::new().bg(theme.terminal_bg)),
+            inner,
+        );
+    }
+}
+
+fn render_acp_transcript(
+    frame: &mut Frame,
+    area: Rect,
+    view: &AcpTranscriptView<'_>,
+    focused: bool,
+    theme: &Theme,
+) {
+    let input_h: u16 = if area.height >= 4 { 2 } else { 0 };
+    let body_h = area.height.saturating_sub(input_h);
+    let body_rect = Rect::new(area.x, area.y, area.width, body_h);
+    let width = area.width.saturating_sub(2).max(8) as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(sid) = view.session_id {
+        lines.push(Line::from(vec![
+            Span::styled("  ACP ", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("session {sid}"), Style::new().fg(theme.dim)),
+        ]));
+        lines.push(Line::default());
+    }
+    if view.pending_permissions > 0 {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(
+                    "  ! {} permission request(s) awaiting approval in the right panel (or via permission_respond)",
+                    view.pending_permissions
+                ),
+                Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::default());
+    }
+    if view.entries.is_empty() {
+        lines.push(plain_line(
+            "  Waiting for ACP agent output… (type below and press Enter to send a prompt)",
+            Style::new().fg(theme.muted),
+        ));
+    } else {
+        for entry in view.entries {
+            push_transcript_entry(&mut lines, entry, width, theme);
+        }
+    }
+
+    let total = lines.len();
+    let visible_h = body_h as usize;
+    let max_offset = total.saturating_sub(visible_h);
+    let scroll_from_bottom = view.scroll.min(max_offset);
+    let skip = max_offset.saturating_sub(scroll_from_bottom);
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(skip).take(visible_h).collect();
+    frame.render_widget(
+        Paragraph::new(Text::from(visible))
+            .style(Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg)),
+        body_rect,
+    );
+
+    if input_h == 2 {
+        let sep_y = area.y + body_h;
+        let sep = plain_line("─".repeat(area.width as usize), Style::new().fg(theme.border));
+        frame
+            .buffer_mut()
+            .set_line(area.x, sep_y, &sep, area.width);
+
+        let prompt_y = sep_y + 1;
+        let prefix = " › ";
+        let avail = area.width.saturating_sub(4) as usize;
+        let input_chars: Vec<char> = view.input.chars().collect();
+        let shown: String = if input_chars.len() > avail && avail > 0 {
+            input_chars[input_chars.len() - avail..].iter().collect()
+        } else {
+            view.input.to_string()
+        };
+        let prompt_line = if view.input.is_empty() {
+            Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Type prompt · Enter send · Ctrl+C cancel turn",
+                    Style::new().fg(theme.dim),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(shown.clone(), Style::new().fg(theme.bright)),
+            ])
+        };
+        frame
+            .buffer_mut()
+            .set_line(area.x, prompt_y, &prompt_line, area.width);
+        if focused {
+            let cx = (area.x + 3 + str_width(&shown) as u16).min(area.right().saturating_sub(1));
+            frame.set_cursor_position(Position::new(cx, prompt_y));
+        }
+    }
+}
+
+fn push_transcript_entry(
+    out: &mut Vec<Line<'static>>,
+    entry: &TranscriptEntry,
+    width: usize,
+    theme: &Theme,
+) {
+    let (badge, color) = match entry.kind {
+        TranscriptKind::Prompt => ("▸ Prompt", theme.accent),
+        TranscriptKind::Thought => ("· Thought", theme.dim),
+        TranscriptKind::Message => ("● Agent", theme.bright),
+        TranscriptKind::ToolCall => ("• Tool", theme.info),
+        TranscriptKind::ToolResult => ("↳ Result", theme.muted),
+        TranscriptKind::Permission => ("! Permission", theme.warning),
+        TranscriptKind::System => ("● System", theme.tone(entry.tone)),
+        TranscriptKind::Error => ("✗ Error", theme.danger),
+    };
+    let mut header = vec![
+        Span::styled(format!("  {} ", entry.at), Style::new().fg(theme.dim)),
+        Span::styled(badge, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+    ];
+    if let Some(title) = &entry.title {
+        header.push(Span::styled(
+            format!(" · {}", ellipsize(title, width.saturating_sub(24).max(12))),
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(status) = &entry.status {
+        header.push(Span::styled(
+            format!(" [{status}]"),
+            Style::new().fg(theme.tone(entry.tone)),
+        ));
+    }
+    out.push(Line::from(header));
+
+    let body_w = width.saturating_sub(4).max(8);
+    if !entry.text.trim().is_empty() {
+        let style = match entry.kind {
+            TranscriptKind::Message => Style::new().fg(theme.terminal_fg),
+            TranscriptKind::Thought => Style::new().fg(theme.dim).add_modifier(Modifier::ITALIC),
+            TranscriptKind::Error => Style::new().fg(theme.danger),
+            TranscriptKind::Permission => Style::new().fg(theme.warning),
+            TranscriptKind::Prompt => Style::new().fg(theme.bright),
+            _ => Style::new().fg(theme.text),
+        };
+        for line in wrap_plain(&entry.text, body_w) {
+            out.push(plain_line(format!("    {line}"), style));
+        }
+    }
+    out.push(Line::default());
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_elapsed(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+#[derive(Clone)]
+struct HitSpan {
+    text: String,
+    style: Style,
+    hit_id: Option<String>,
+}
+
+fn spans_width(spans: &[HitSpan]) -> usize {
+    spans.iter().map(|s| str_width(&s.text)).sum()
+}
+
+/// Join a left-aligned span group and a right-aligned span group onto one row
+/// of `total_w` columns, hiding the right group gracefully if space is too tight.
+fn split_row(
+    mut left: Vec<HitSpan>,
+    right: Vec<HitSpan>,
+    total_w: usize,
+) -> (Vec<HitSpan>, Option<String>) {
+    if right.is_empty() {
+        return (left, None);
+    }
+    let lw = spans_width(&left);
+    let rw = spans_width(&right);
+    if lw + rw + 2 <= total_w {
+        left.push(HitSpan {
+            text: " ".repeat(total_w - lw - rw),
+            style: Style::default(),
+            hit_id: None,
+        });
+        left.extend(right);
+    }
+    (left, None)
+}
+
+/// Pad or ellipsize `text` to an exact display width of `w` columns.
+fn fixed_col(text: &str, w: usize) -> String {
+    let fitted = ellipsize(text, w);
+    let used = str_width(&fitted);
+    if used < w {
+        format!("{fitted}{}", " ".repeat(w - used))
+    } else {
+        fitted
+    }
+}
+
+fn render_orchestration_screen(
+    frame: &mut Frame,
+    area: Rect,
+    orch: &OrchestrationView<'_>,
+    center_hits: &mut Vec<(Rect, String)>,
+    theme: &Theme,
+) {
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    let pad_x = area.x + 1;
+    let content_w = area.width.saturating_sub(2) as usize;
+
+    let mut rows: Vec<(Vec<HitSpan>, Option<String>)> = Vec::new();
+    let plain_row = |text: String, style: Style| -> (Vec<HitSpan>, Option<String>) {
+        (
+            vec![HitSpan {
+                text,
+                style,
+                hit_id: None,
+            }],
+            None,
+        )
+    };
+    let empty_row = || -> (Vec<HitSpan>, Option<String>) { (Vec::new(), None) };
+
+    // --- Row 1: Orchestration title + workspace path (left), quiet links (right) ---
+    let right_links = vec![
+        HitSpan {
+            text: "Rename".into(),
+            style: Style::new().fg(theme.muted),
+            hit_id: Some("@orch:rename".into()),
+        },
+        HitSpan {
+            text: " · ".into(),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        },
+        HitSpan {
+            text: "Goal".into(),
+            style: Style::new().fg(theme.muted),
+            hit_id: Some("@orch:goal".into()),
+        },
+        HitSpan {
+            text: " · ".into(),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        },
+        HitSpan {
+            text: "Shell".into(),
+            style: Style::new().fg(theme.muted),
+            hit_id: Some("@orch:shell".into()),
+        },
+        HitSpan {
+            text: " · ".into(),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        },
+        HitSpan {
+            text: "Delete".into(),
+            style: Style::new().fg(theme.danger),
+            hit_id: Some("@orch:delete".into()),
+        },
+    ];
+    let links_w = spans_width(&right_links);
+    let left_budget = content_w.saturating_sub(links_w + 3).max(16);
+    let name_shown = ellipsize(orch.name, left_budget.min(32));
+    let cwd_room = left_budget.saturating_sub(str_width(&name_shown) + 5);
+    let mut header_left = vec![HitSpan {
+        text: name_shown,
+        style: Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+        hit_id: Some("@orch:rename".into()),
+    }];
+    if cwd_room >= 8 {
+        header_left.push(HitSpan {
+            text: "  ·  ".into(),
+            style: Style::new().fg(theme.dim),
+            hit_id: None,
+        });
+        header_left.push(HitSpan {
+            text: ellipsize(orch.cwd, cwd_room),
+            style: Style::new().fg(theme.muted),
+            hit_id: None,
+        });
+    }
+    rows.push(split_row(header_left, right_links, content_w));
+
+    // --- Row 2: Goal (or quiet clickable placeholder) ---
+    if let Some(goal) = orch.goal.filter(|g| !g.trim().is_empty()) {
+        for line in wrap_plain(goal, content_w.max(12)).into_iter().take(2) {
+            rows.push((
+                vec![HitSpan {
+                    text: line,
+                    style: Style::new().fg(theme.text),
+                    hit_id: Some("@orch:goal".into()),
+                }],
+                Some("@orch:goal".into()),
+            ));
+        }
+    } else {
+        rows.push((
+            vec![HitSpan {
+                text: "+ Set orchestration goal (g)".into(),
+                style: Style::new().fg(theme.dim),
+                hit_id: Some("@orch:goal".into()),
+            }],
+            Some("@orch:goal".into()),
+        ));
+    }
+    rows.push(empty_row());
+
+    // --- Row 4-5: Underline Tabs + Right-aligned Non-Zero Live Stats Strip ---
+    let ov_active = orch.active_tab == OrchestrationTab::Overview;
+    let cm_active = orch.active_tab == OrchestrationTab::Comms;
+    let unread_comms = orch.comms.iter().filter(|m| !m.read).count();
+
+    let ov_text = format!("Overview ({})", orch.agents.len());
+    let cm_text = if !cm_active && unread_comms > 0 {
+        format!("Agent Comms ({} ●)", orch.comms.len())
+    } else {
+        format!("Agent Comms ({})", orch.comms.len())
+    };
+    let ov_w = str_width(&ov_text);
+    let cm_w = str_width(&cm_text);
+    let tab_gap = 4usize;
+
+    let tabs_left = vec![
+        HitSpan {
+            text: ov_text,
+            style: if ov_active {
+                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.muted)
+            },
+            hit_id: Some("@orch:tab:overview".into()),
+        },
+        HitSpan {
+            text: " ".repeat(tab_gap),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: cm_text,
+            style: if cm_active {
+                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+            } else if unread_comms > 0 {
+                Style::new().fg(theme.info).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.muted)
+            },
+            hit_id: Some("@orch:tab:comms".into()),
+        },
+    ];
+
+    let st = &orch.stats;
+    let mut stats_right: Vec<HitSpan> = Vec::new();
+    let mut push_stat = |glyph: &str, text: String, color: ratatui::style::Color| {
+        if !stats_right.is_empty() {
+            stats_right.push(HitSpan {
+                text: " · ".into(),
+                style: Style::new().fg(theme.dim),
+                hit_id: None,
+            });
+        }
+        stats_right.push(HitSpan {
+            text: format!("{glyph} {text}"),
+            style: Style::new().fg(color),
+            hit_id: None,
+        });
+    };
+    if st.running > 0 {
+        push_stat("●", format!("{} running", st.running), theme.accent);
+    }
+    if st.waiting > 0 {
+        push_stat("●", format!("{} waiting", st.waiting), theme.warning);
+    }
+    if st.done > 0 {
+        push_stat("●", format!("{} done", st.done), theme.success);
+    }
+    if st.failed > 0 {
+        push_stat("●", format!("{} failed", st.failed), theme.danger);
+    }
+    if st.idle > 0 {
+        push_stat("○", format!("{} idle", st.idle), theme.muted);
+    }
+    if !stats_right.is_empty() {
+        stats_right.push(HitSpan {
+            text: " · ".into(),
+            style: Style::new().fg(theme.dim),
+            hit_id: None,
+        });
+    }
+    stats_right.push(HitSpan {
+        text: format_elapsed(st.elapsed_secs),
+        style: Style::new().fg(theme.dim),
+        hit_id: None,
+    });
+    rows.push(split_row(tabs_left, stats_right, content_w));
+
+    // Divider rule with accent underline under active tab
+    let rule_spans = if ov_active {
+        let u = ov_w.min(content_w);
+        vec![
+            HitSpan {
+                text: "─".repeat(u),
+                style: Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                hit_id: None,
+            },
+            HitSpan {
+                text: "─".repeat(content_w.saturating_sub(u)),
+                style: Style::new().fg(theme.border),
+                hit_id: None,
+            },
+        ]
+    } else {
+        let pre = (ov_w + tab_gap).min(content_w);
+        let u = cm_w.min(content_w.saturating_sub(pre));
+        let post = content_w.saturating_sub(pre + u);
+        vec![
+            HitSpan {
+                text: "─".repeat(pre),
+                style: Style::new().fg(theme.border),
+                hit_id: None,
+            },
+            HitSpan {
+                text: "─".repeat(u),
+                style: Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                hit_id: None,
+            },
+            HitSpan {
+                text: "─".repeat(post),
+                style: Style::new().fg(theme.border),
+                hit_id: None,
+            },
+        ]
+    };
+    rows.push((rule_spans, None));
+
+    if cm_active {
+        render_orchestration_comms_tab(buf, area, orch, rows, center_hits, theme);
+        return;
+    }
+
+    // --- Row 6: Action Bar (Primary CTA + Batch controls left, secondary counters right) ---
+    let has_running = st.running + st.waiting > 0;
+    let action_left = vec![
+        HitSpan {
+            text: " + Add Agent ".into(),
+            style: Style::new()
+                .bg(theme.accent)
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@orch:add-agent".into()),
+        },
+        HitSpan {
+            text: "   ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " Start All ".into(),
+            style: Style::new()
+                .bg(theme.surface_alt)
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@orch:start-all".into()),
+        },
+        HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " Stop All ".into(),
+            style: if has_running {
+                Style::new()
+                    .bg(theme.surface_alt)
+                    .fg(theme.danger)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.dim)
+            },
+            hit_id: Some("@orch:stop-all".into()),
+        },
+    ];
+    let mut secondary_right: Vec<HitSpan> = Vec::new();
+    let mut push_sec = |text: String, color: ratatui::style::Color| {
+        if !secondary_right.is_empty() {
+            secondary_right.push(HitSpan {
+                text: " · ".into(),
+                style: Style::new().fg(theme.border),
+                hit_id: None,
+            });
+        }
+        secondary_right.push(HitSpan {
+            text,
+            style: Style::new().fg(color),
+            hit_id: None,
+        });
+    };
+    if st.worktrees > 0 {
+        push_sec(
+            format!(
+                "{} worktree{}",
+                st.worktrees,
+                if st.worktrees == 1 { "" } else { "s" }
+            ),
+            theme.dim,
+        );
+    }
+    if st.total_bytes > 0 {
+        push_sec(format_bytes(st.total_bytes), theme.dim);
+    }
+    if st.pending_approvals > 0 {
+        push_sec(format!("{} appr", st.pending_approvals), theme.warning);
+    }
+    if st.verified_total > 0 {
+        push_sec(
+            format!("{}/{} verified", st.verified_passed, st.verified_total),
+            theme.success,
+        );
+    }
+    rows.push(split_row(action_left, secondary_right, content_w));
+    rows.push(empty_row());
+
+    // --- Column Layout for Agent Table ---
+    // Fixed overhead: marker(2) + dot(2) + agent(agent_w) + gaps + effort(effort_w) + wt(wt_w) + mode(mode_w) + action(act_w) + remove(3)
+    let compact = content_w < 82;
+    let agent_w: usize = if compact { 10 } else { 13 };
+    let effort_w: usize = 8;
+    let wt_w: usize = if compact { 8 } else { 10 };
+    let mode_w: usize = 6;
+    let act_w: usize = 7;
+    let rm_w: usize = 3;
+    // 7 gaps of 1 space between columns + 4 leading cols ("▸ ● ")
+    let fixed_used = 4 + agent_w + effort_w + wt_w + mode_w + act_w + rm_w + 7;
+    let flex = content_w.saturating_sub(fixed_used).max(16);
+    let role_w = ((flex * 44) / 100).clamp(10, 22);
+    let model_w = flex.saturating_sub(role_w).max(10);
+
+    // Table header
+    let hdr_style = Style::new().fg(theme.dim);
+    rows.push((
+        vec![HitSpan {
+            text: format!(
+                "    {} {} {} {} {} {}",
+                fixed_col("AGENT", agent_w),
+                fixed_col("ROLE", role_w),
+                fixed_col("MODEL", model_w),
+                fixed_col("EFFORT", effort_w),
+                fixed_col("WORKTREE", wt_w),
+                fixed_col("MODE", mode_w),
+            ),
+            style: hdr_style,
+            hit_id: None,
+        }],
+        None,
+    ));
+    rows.push(plain_row(
+        "─".repeat(content_w),
+        Style::new().fg(theme.border),
+    ));
+
+    let mut selected_row_range: Option<(usize, usize)> = None;
+    if orch.agents.is_empty() {
+        rows.push(empty_row());
+        rows.push(plain_row(
+            "  No agents configured yet.".into(),
+            Style::new().fg(theme.muted),
+        ));
+        rows.push((
+            vec![HitSpan {
+                text: "  Click  + Add Agent  above (or press 'a') to add claude, codex, opencode, or antigravity.".into(),
+                style: Style::new().fg(theme.dim),
+                hit_id: Some("@orch:add-agent".into()),
+            }],
+            Some("@orch:add-agent".into()),
+        ));
+    } else {
+        for card in &orch.agents {
+            let card_start_row = rows.len();
+            let row_bg = if card.selected {
+                theme.surface
+            } else {
+                theme.terminal_bg
+            };
+            let focus_style = Style::new()
+                .bg(theme.accent)
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD);
+            let is_field = |idx: usize| card.focused_field == Some(idx);
+
+            let (dot, status_label, status_color) = match card.status {
+                Some(s) => {
+                    let g = match s {
+                        konsol_core::TaskStatus::Queued => "○",
+                        _ => "●",
+                    };
+                    (g, s.label(), theme.tone(s.tone()))
+                }
+                None => ("○", "configured", theme.muted),
+            };
+            let marker = if card.selected { "▸ " } else { "  " };
+            let cell_bg = if card.selected {
+                theme.surface_alt
+            } else {
+                row_bg
+            };
+            let sep = HitSpan {
+                text: " ".into(),
+                style: Style::new().bg(row_bg),
+                hit_id: Some(format!("@oa:select:{}", card.id)),
+            };
+
+            // 0: Role
+            let role_raw = if card.is_custom_role {
+                format!("{} *", card.role_title)
+            } else {
+                card.role_title.to_string()
+            };
+            let role_text = fixed_col(&role_raw, role_w);
+            let role_style = if is_field(0) {
+                focus_style
+            } else {
+                Style::new()
+                    .bg(cell_bg)
+                    .fg(theme.tone(card.role_tone))
+                    .add_modifier(Modifier::BOLD)
+            };
+
+            // 1: Model
+            let model_text = fixed_col(card.model, model_w);
+            let model_style = if is_field(1) {
+                focus_style
+            } else {
+                Style::new().bg(cell_bg).fg(if card.model == "default" {
+                    theme.muted
+                } else {
+                    theme.text
+                })
+            };
+
+            // 2: Effort
+            let effort_text = fixed_col(card.effort, effort_w);
+            let effort_style = if is_field(2) {
+                focus_style
+            } else {
+                Style::new().bg(cell_bg).fg(if card.effort == "default" {
+                    theme.dim
+                } else {
+                    theme.warning
+                })
+            };
+
+            // 3: Worktree
+            let wt_raw = if !orch.in_git_repo {
+                "n/a"
+            } else if card.worktree {
+                "isolated"
+            } else {
+                "shared"
+            };
+            let wt_text = fixed_col(wt_raw, wt_w);
+            let wt_style = if is_field(3) {
+                focus_style
+            } else {
+                Style::new().bg(cell_bg).fg(if card.worktree && orch.in_git_repo {
+                    theme.success
+                } else {
+                    theme.muted
+                })
+            };
+
+            // 4: Runtime / Mode
+            let mode_text = fixed_col(card.runtime_label, mode_w);
+            let mode_style = if is_field(4) {
+                focus_style
+            } else {
+                Style::new().bg(cell_bg).fg(theme.info)
+            };
+
+            // 5: Start / Open
+            let act_raw = if card.tab_id.is_some() {
+                " Open  "
+            } else {
+                " Start "
+            };
+            let act_style = if is_field(5) {
+                focus_style
+            } else {
+                Style::new()
+                    .bg(theme.surface_alt)
+                    .fg(if card.tab_id.is_some() {
+                        theme.info
+                    } else {
+                        theme.success
+                    })
+                    .add_modifier(Modifier::BOLD)
+            };
+
+            // 6: Remove ×
+            let rm_style = if is_field(6) {
+                Style::new()
+                    .bg(theme.danger)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(row_bg).fg(if card.selected {
+                    theme.danger
+                } else {
+                    theme.dim
+                })
+            };
+
+            // Line 1: all 7 interactive cells, jitter-free fixed widths
+            let mut line1 = vec![
+                HitSpan {
+                    text: marker.into(),
+                    style: Style::new()
+                        .bg(row_bg)
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                },
+                HitSpan {
+                    text: format!("{dot} "),
+                    style: Style::new()
+                        .bg(row_bg)
+                        .fg(status_color)
+                        .add_modifier(Modifier::BOLD),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                },
+                HitSpan {
+                    text: fixed_col(card.agent, agent_w),
+                    style: Style::new()
+                        .bg(row_bg)
+                        .fg(theme.bright)
+                        .add_modifier(Modifier::BOLD),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: role_text,
+                    style: role_style,
+                    hit_id: Some(format!("@oa:role:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: model_text,
+                    style: model_style,
+                    hit_id: Some(format!("@oa:model:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: effort_text,
+                    style: effort_style,
+                    hit_id: Some(format!("@oa:effort:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: wt_text,
+                    style: wt_style,
+                    hit_id: Some(format!("@oa:worktree:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: mode_text,
+                    style: mode_style,
+                    hit_id: Some(format!("@oa:runtime:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: act_raw.into(),
+                    style: act_style,
+                    hit_id: Some(format!("@oa:start:{}", card.id)),
+                },
+                sep.clone(),
+                HitSpan {
+                    text: " × ".into(),
+                    style: rm_style,
+                    hit_id: Some(format!("@oa:remove:{}", card.id)),
+                },
+            ];
+            let l1_used = spans_width(&line1);
+            if l1_used < content_w {
+                line1.push(HitSpan {
+                    text: " ".repeat(content_w - l1_used),
+                    style: Style::new().bg(row_bg),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                });
+            }
+            rows.push((line1, Some(format!("@oa:select:{}", card.id))));
+
+            // Line 2: read-only metadata (status · branch · bytes · note/role_preview)
+            let mut meta_tail: Vec<String> = Vec::new();
+            if let Some(br) = card.worktree_branch {
+                meta_tail.push(format!("branch {br}"));
+            }
+            if card.bytes_read > 0 {
+                meta_tail.push(format_bytes(card.bytes_read));
+            }
+            if let Some(note) = card.note {
+                meta_tail.push(note.to_string());
+            } else {
+                meta_tail.push(card.role_preview.to_string());
+            }
+            let status_prefix = format!("    {status_label}");
+            let tail_room = content_w.saturating_sub(str_width(&status_prefix) + 3);
+            let tail_text = if tail_room > 6 {
+                format!(" · {}", ellipsize(&meta_tail.join(" · "), tail_room))
+            } else {
+                String::new()
+            };
+            let mut line2 = vec![
+                HitSpan {
+                    text: status_prefix,
+                    style: Style::new().bg(row_bg).fg(status_color),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                },
+                HitSpan {
+                    text: tail_text,
+                    style: Style::new().bg(row_bg).fg(theme.dim),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                },
+            ];
+            let l2_used = spans_width(&line2);
+            if l2_used < content_w {
+                line2.push(HitSpan {
+                    text: " ".repeat(content_w - l2_used),
+                    style: Style::new().bg(row_bg),
+                    hit_id: Some(format!("@oa:select:{}", card.id)),
+                });
+            }
+            rows.push((line2, Some(format!("@oa:select:{}", card.id))));
+
+            let card_end_row = rows.len();
+            if card.selected {
+                selected_row_range = Some((card_start_row, card_end_row));
+            }
+        }
+    }
+
+    // Reserve 1 docked bottom row for the subtle shortcut legend.
+    let legend_h = usize::from(area.height >= 10);
+    let view_h = (area.height as usize).saturating_sub(legend_h);
+    let max_scroll = rows.len().saturating_sub(view_h);
+    let mut scroll = orch.scroll.min(max_scroll);
+    if let Some((start_r, end_r)) = selected_row_range {
+        if start_r < scroll {
+            scroll = start_r;
+        } else if end_r > scroll + view_h {
+            scroll = end_r.saturating_sub(view_h).min(max_scroll);
+        }
+    }
+    let right = area.right().saturating_sub(1);
+    for (vi, (spans, fallback_hit)) in rows.into_iter().skip(scroll).take(view_h).enumerate() {
+        let y = area.y + vi as u16;
+        let mut x = pad_x;
+        for hs in spans {
+            if x >= right {
+                break;
+            }
+            let w = str_width(&hs.text) as u16;
+            let draw_w = w.min(right.saturating_sub(x));
+            if draw_w == 0 {
+                continue;
+            }
+            let line = Line::from(Span::styled(hs.text, hs.style));
+            buf.set_line(x, y, &line, draw_w);
+            if let Some(hit_id) = hs.hit_id {
+                center_hits.push((Rect::new(x, y, draw_w, 1), hit_id));
+            }
+            x = x.saturating_add(draw_w);
+        }
+        if let Some(fb) = fallback_hit
+            && x < right
+        {
+            center_hits.push((Rect::new(x, y, right - x, 1), fb));
+        }
+    }
+
+    if legend_h == 1 {
+        let ly = area.bottom().saturating_sub(1);
+        let legend = ellipsize(
+            "↑↓ agent · ←→/Tab field · Enter edit/open · a add · s/S start/stop · n rename · g goal · C comms",
+            content_w,
+        );
+        buf.set_line(
+            pad_x,
+            ly,
+            &Line::from(Span::styled(legend, Style::new().fg(theme.dim))),
+            content_w as u16,
+        );
+    }
+}
+
+/// Clean Agent Communication UI rendered when the Orchestration's `Comms` tab is
+/// active: single-line team/filter strip, colored left-gutter message stream, and
+/// a compact 3-line framed composer with target embedded in the top border.
+fn render_orchestration_comms_tab(
+    buf: &mut Buffer,
+    area: Rect,
+    orch: &OrchestrationView<'_>,
+    mut rows: Vec<(Vec<HitSpan>, Option<String>)>,
+    center_hits: &mut Vec<(Rect, String)>,
+    theme: &Theme,
+) {
+    let pad_x = area.x + 1;
+    let content_w = area.width.saturating_sub(2) as usize;
+    let composer_h: u16 = if area.height >= 10 { 3 } else { 0 };
+    let feed_h = area.height.saturating_sub(composer_h) as usize;
+
+    // --- Single merged row: Team recipients (left) + All / Direct / Broadcast filter (right) ---
+    let mut team_left: Vec<HitSpan> = vec![HitSpan {
+        text: "To: ".into(),
+        style: Style::new().fg(theme.muted),
+        hit_id: None,
+    }];
+    let all_selected = !orch.comms_agents.iter().any(|a| a.is_selected_target);
+    team_left.push(HitSpan {
+        text: " All ".into(),
+        style: if all_selected {
+            Style::new()
+                .bg(theme.accent)
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.muted)
+        },
+        hit_id: Some("@orch:comms:target:0".into()),
+    });
+    for ag in &orch.comms_agents {
+        team_left.push(HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        });
+        let dot = if ag.running { "●" } else { "○" };
+        let short_name = ag.label.split(" · ").next().unwrap_or(&ag.label);
+        team_left.push(HitSpan {
+            text: format!(" {dot} {short_name} "),
+            style: if ag.is_selected_target {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.tone(ag.tone))
+            },
+            hit_id: Some(format!("@orch:comms:target:{}", ag.target_index)),
+        });
+    }
+
+    let total_all = orch.comms.len();
+    let total_bc = orch.comms.iter().filter(|m| m.is_broadcast).count();
+    let total_direct = total_all.saturating_sub(total_bc);
+    let filt_style = |active: bool| {
+        if active {
+            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.dim)
+        }
+    };
+    let filter_right = vec![
+        HitSpan {
+            text: format!("All ({total_all})"),
+            style: filt_style(orch.comms_filter == CommsFilter::All),
+            hit_id: Some("@orch:comms:filter:all".into()),
+        },
+        HitSpan {
+            text: " · ".into(),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        },
+        HitSpan {
+            text: format!("Direct ({total_direct})"),
+            style: filt_style(orch.comms_filter == CommsFilter::Direct),
+            hit_id: Some("@orch:comms:filter:direct".into()),
+        },
+        HitSpan {
+            text: " · ".into(),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        },
+        HitSpan {
+            text: format!("Broadcast ({total_bc})"),
+            style: filt_style(orch.comms_filter == CommsFilter::Broadcast),
+            hit_id: Some("@orch:comms:filter:broadcast".into()),
+        },
+    ];
+    rows.push(split_row(team_left, filter_right, content_w));
+    rows.push((
+        vec![HitSpan {
+            text: "─".repeat(content_w),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        }],
+        None,
+    ));
+
+    let filtered_msgs: Vec<&CommsMessageView> = orch
+        .comms
+        .iter()
+        .filter(|m| match orch.comms_filter {
+            CommsFilter::All => true,
+            CommsFilter::Direct => !m.is_broadcast,
+            CommsFilter::Broadcast => m.is_broadcast,
+        })
+        .collect();
+
+    if filtered_msgs.is_empty() {
+        let empty_title = if orch.comms.is_empty() {
+            "No inter-agent messages yet."
+        } else {
+            "No messages match this filter."
+        };
+        let empty_hint = if orch.comms.is_empty() {
+            "Agents communicate via Konsol MCP (message_send / task_complete), or press 'i' below to message the team."
+        } else {
+            "Press 'f' or click All above to view every message."
+        };
+        rows.push((Vec::new(), None));
+        rows.push((
+            vec![HitSpan {
+                text: format!("  {empty_title}"),
+                style: Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+                hit_id: None,
+            }],
+            None,
+        ));
+        for line in wrap_plain(empty_hint, content_w.saturating_sub(4).max(16)) {
+            rows.push((
+                vec![HitSpan {
+                    text: format!("  {line}"),
+                    style: Style::new().fg(theme.dim),
+                    hit_id: None,
+                }],
+                None,
+            ));
+        }
+    } else {
+        let body_w = content_w.saturating_sub(6).max(16);
+        for (mi, msg) in filtered_msgs.iter().enumerate() {
+            if mi > 0 {
+                rows.push((Vec::new(), None));
+            }
+            let accent_color = if msg.is_from_user {
+                theme.accent
+            } else if msg.is_result {
+                theme.success
+            } else if msg.is_broadcast {
+                theme.purple
+            } else {
+                theme.tone(msg.from_tone)
+            };
+            let tag = if msg.is_result {
+                Some(("handoff", theme.success))
+            } else if msg.is_broadcast {
+                Some(("broadcast", theme.purple))
+            } else if !msg.read {
+                Some(("live", theme.accent))
+            } else {
+                None
+            };
+            // Stream header: │ HH:MM:SS  from ▸ to  ·  tag
+            let mut hdr = vec![
+                HitSpan {
+                    text: "│ ".into(),
+                    style: Style::new().fg(accent_color),
+                    hit_id: None,
+                },
+                HitSpan {
+                    text: format!("{}  ", msg.at),
+                    style: Style::new().fg(theme.dim),
+                    hit_id: None,
+                },
+                HitSpan {
+                    text: msg.from_label.clone(),
+                    style: Style::new()
+                        .fg(theme.tone(msg.from_tone))
+                        .add_modifier(Modifier::BOLD),
+                    hit_id: None,
+                },
+                HitSpan {
+                    text: " ▸ ".into(),
+                    style: Style::new().fg(theme.dim),
+                    hit_id: None,
+                },
+                HitSpan {
+                    text: msg.to_label.clone(),
+                    style: Style::new()
+                        .fg(theme.tone(msg.to_tone))
+                        .add_modifier(Modifier::BOLD),
+                    hit_id: None,
+                },
+            ];
+            if let Some((label, color)) = tag {
+                hdr.push(HitSpan {
+                    text: "  ·  ".into(),
+                    style: Style::new().fg(theme.dim),
+                    hit_id: None,
+                });
+                hdr.push(HitSpan {
+                    text: label.into(),
+                    style: Style::new().fg(color),
+                    hit_id: None,
+                });
+            }
+            rows.push((hdr, None));
+            for raw_para in msg.text.lines() {
+                if raw_para.trim().is_empty() {
+                    rows.push((
+                        vec![HitSpan {
+                            text: "│".into(),
+                            style: Style::new().fg(accent_color),
+                            hit_id: None,
+                        }],
+                        None,
+                    ));
+                    continue;
+                }
+                for line in wrap_plain(raw_para, body_w) {
+                    rows.push((
+                        vec![
+                            HitSpan {
+                                text: "│ ".into(),
+                                style: Style::new().fg(accent_color),
+                                hit_id: None,
+                            },
+                            HitSpan {
+                                text: line,
+                                style: Style::new().fg(theme.terminal_fg),
+                                hit_id: None,
+                            },
+                        ],
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    let max_scroll = rows.len().saturating_sub(feed_h);
+    let start_row = max_scroll.saturating_sub(orch.scroll.min(max_scroll));
+    let right = area.right().saturating_sub(1);
+    for (vi, (spans, fallback_hit)) in rows
+        .into_iter()
+        .skip(start_row)
+        .take(feed_h)
+        .enumerate()
+    {
+        let y = area.y + vi as u16;
+        let mut x = pad_x;
+        for hs in spans {
+            if x >= right {
+                break;
+            }
+            let w = str_width(&hs.text) as u16;
+            let draw_w = w.min(right.saturating_sub(x));
+            if draw_w == 0 {
+                continue;
+            }
+            let line = Line::from(Span::styled(hs.text, hs.style));
+            buf.set_line(x, y, &line, draw_w);
+            if let Some(hit_id) = hs.hit_id {
+                center_hits.push((Rect::new(x, y, draw_w, 1), hit_id));
+            }
+            x = x.saturating_add(draw_w);
+        }
+        if let Some(fb) = fallback_hit
+            && x < right
+        {
+            center_hits.push((Rect::new(x, y, right - x, 1), fb));
+        }
+    }
+
+    // --- Compact 3-Line Framed Composer (target embedded in top border) ---
+    if composer_h >= 3 {
+        let top_y = area.y + feed_h as u16;
+        let input_y = top_y + 1;
+        let bot_y = top_y + 2;
+        let border_color = if orch.comms_composing {
+            theme.accent
+        } else {
+            theme.border
+        };
+        let box_inner = content_w.saturating_sub(2);
+        let title_label = format!(" To: {} (Tab to cycle) ", orch.comms_target_label);
+        let title_shown = ellipsize(&title_label, box_inner.saturating_sub(3));
+        let title_w = str_width(&title_shown);
+        let rem_rule = box_inner.saturating_sub(1 + title_w);
+        let top_line = Line::from(vec![
+            Span::styled("╭─", Style::new().fg(border_color)),
+            Span::styled(
+                title_shown,
+                Style::new()
+                    .fg(if orch.comms_composing {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}╮", "─".repeat(rem_rule)),
+                Style::new().fg(border_color),
+            ),
+        ]);
+        buf.set_line(pad_x, top_y, &top_line, content_w as u16);
+        center_hits.push((
+            Rect::new(pad_x + 2, top_y, title_w.min(content_w) as u16, 1),
+            "@orch:comms:target".into(),
+        ));
+        buf.set_line(
+            pad_x,
+            bot_y,
+            &Line::from(Span::styled(
+                format!("╰{}╯", "─".repeat(box_inner)),
+                Style::new().fg(border_color),
+            )),
+            content_w as u16,
+        );
+
+        let send_label = " Send ";
+        let send_w = str_width(send_label) as u16;
+        let send_x = pad_x + content_w.saturating_sub(1 + send_w as usize + 1) as u16;
+        let input_max_w = send_x.saturating_sub(pad_x + 2);
+        let input_rect = Rect::new(pad_x + 1, input_y, content_w.saturating_sub(2) as u16, 1);
+        buf.set_style(
+            input_rect,
+            Style::new().bg(if orch.comms_composing {
+                theme.surface_alt
+            } else {
+                theme.terminal_bg
+            }),
+        );
+        buf.set_line(
+            pad_x,
+            input_y,
+            &Line::from(Span::styled("│", Style::new().fg(border_color))),
+            1,
+        );
+        let prompt_line = if orch.comms_composing {
+            let max_chars = input_max_w.saturating_sub(4) as usize;
+            let shown = if orch.comms_input.chars().count() > max_chars && max_chars > 4 {
+                let skip = orch.comms_input.chars().count() - max_chars;
+                orch.comms_input.chars().skip(skip).collect::<String>()
+            } else {
+                orch.comms_input.to_string()
+            };
+            Line::from(vec![
+                Span::styled(
+                    " > ",
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(shown, Style::new().fg(theme.bright)),
+                Span::styled("█", Style::new().fg(theme.accent)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" > ", Style::new().fg(theme.muted)),
+                Span::styled(
+                    "Press 'i' or click to message the team…",
+                    Style::new().fg(theme.dim),
+                ),
+            ])
+        };
+        buf.set_line(pad_x + 1, input_y, &prompt_line, input_max_w);
+        center_hits.push((
+            Rect::new(pad_x + 1, input_y, input_max_w, 1),
+            "@orch:comms:compose".into(),
+        ));
+        if send_x > pad_x + 4 {
+            let can_send = !orch.comms_input.trim().is_empty();
+            buf.set_line(
+                send_x,
+                input_y,
+                &Line::from(Span::styled(
+                    send_label,
+                    if can_send {
+                        Style::new()
+                            .bg(theme.accent)
+                            .fg(theme.terminal_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().bg(theme.surface_alt).fg(theme.dim)
+                    },
+                )),
+                send_w,
+            );
+            center_hits.push((
+                Rect::new(send_x, input_y, send_w, 1),
+                "@orch:comms:send".into(),
+            ));
+        }
+        buf.set_line(
+            pad_x + content_w.saturating_sub(1) as u16,
+            input_y,
+            &Line::from(Span::styled("│", Style::new().fg(border_color))),
+            1,
+        );
+    }
+}
+
+fn render_overlay(
+    frame: &mut Frame,
+    overlay: &OverlayModel<'_>,
+    theme: &Theme,
+    area: Rect,
+) -> Vec<(Rect, String)> {
+    let (title, width_pref, body): (&str, u16, Vec<Line<'static>>) = match overlay {
+        OverlayModel::Help => ("Help & keybindings", 72, help_lines(theme, 68)),
+        OverlayModel::AgentPicker { selected, items } => {
+            let mut lines = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let name = format!("{marker}{}", item.name);
+                let name = format!("{name:<16}");
+                let cmd = format!("{:<18}", ellipsize(item.command, 18));
+                let mut spans = vec![
+                    Span::styled(
+                        name,
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(format!("{cmd} "), Style::new().fg(theme.info)),
+                    Span::styled(item.description.to_string(), Style::new().fg(theme.muted)),
+                ];
+                if !item.available {
+                    spans.push(Span::styled(
+                        " (not found)".to_string(),
+                        Style::new().fg(theme.warning),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓ choose · Enter open · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            ("New tab · choose an agent", 86, lines)
+        }
+        OverlayModel::Rename {
+            heading,
+            current_name,
+            value,
+        } => {
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Rename ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        (*current_name).to_string(),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" to:", Style::new().fg(theme.muted)),
+                ]),
+                Line::default(),
+                layout_input_line(value, theme),
+                Line::default(),
+                plain_line("Enter save · Esc cancel", Style::new().fg(theme.dim)),
+            ];
+            (*heading, 60, lines)
+        }
+        OverlayModel::McpInfo { url, .. } => {
+            let url_text = url.unwrap_or("MCP server disabled");
+            let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
+                Span::styled(
+                    "● ",
+                    Style::new().fg(if url.is_some() {
+                        theme.success
+                    } else {
+                        theme.dim
+                    }),
+                ),
+                Span::styled(
+                    url_text.to_string(),
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+            ])];
+            lines.push(Line::default());
+            let entry = |label: &str, cmd: String, lines: &mut Vec<Line<'static>>| {
+                lines.push(plain_line(
+                    label,
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ));
+                for wrapped in wrap_plain(&cmd, 70) {
+                    lines.push(plain_line(wrapped, Style::new().fg(theme.info)));
+                }
+            };
+            if let Some(url) = url {
+                entry(
+                    "Claude Code",
+                    format!("claude mcp add --transport http konsol {url}"),
+                    &mut lines,
+                );
+                entry(
+                    "OpenCode (opencode.json)",
+                    format!("mcp.konsol = {{ \"type\": \"remote\", \"url\": \"{url}\" }}"),
+                    &mut lines,
+                );
+                entry(
+                    "Codex (~/.codex/config.toml)",
+                    format!("[mcp_servers.konsol]\nurl = \"{url}\""),
+                    &mut lines,
+                );
+                entry(
+                    "Antigravity CLI (agy)",
+                    "agy mcp  (or configure HTTP server URL above in ~/.gemini/antigravity-cli/settings.json)".to_string(),
+                    &mut lines,
+                );
+                entry(
+                    "Stdio-only clients",
+                    "konsol mcp-bridge".to_string(),
+                    &mut lines,
+                );
+                let hook_url = url.replace("/mcp", "/hooks/event");
+                entry(
+                    "Provider hooks (Claude/Codex/custom)",
+                    format!("POST {hook_url}?task=$KONSOL_TASK_ID"),
+                    &mut lines,
+                );
+                entry(
+                    "Auto-injection",
+                    "ACP tasks receive mcpServers automatically; PTY tasks inject --mcp-config / -c / OPENCODE_CONFIG_CONTENT.".to_string(),
+                    &mut lines,
+                );
+            }
+            lines.push(Line::default());
+            for wrapped in wrap_plain(
+                "Agents can shape both sidebars with ui_* tools, press buttons with action_invoke, drive terminals with terminal_*, and run parallel work with task_* and worktree_*.",
+                70,
+            ) {
+                lines.push(plain_line(wrapped, Style::new().fg(theme.muted)));
+            }
+            lines.push(plain_line("Press Esc to close", Style::new().fg(theme.dim)));
+            ("MCP connection", 76, lines)
+        }
+        OverlayModel::NewThread(model) => new_thread_overlay(model, theme),
+        OverlayModel::NewOrchestration {
+            step,
+            name,
+            goal,
+            error,
+        } => {
+            let mut lines = if *step == 0 {
+                vec![
+                    plain_line("Orchestration name (e.g. Spacecraft)", Style::new().fg(theme.muted)),
+                    Line::default(),
+                    dialog_input_line(name, theme),
+                ]
+            } else {
+                vec![
+                    Line::from(vec![
+                        Span::styled("Orchestration: ", Style::new().fg(theme.muted)),
+                        Span::styled(
+                            (*name).to_string(),
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::default(),
+                    plain_line("Goal / mission summary (optional)", Style::new().fg(theme.muted)),
+                    Line::default(),
+                    dialog_input_line(goal, theme),
+                ]
+            };
+            if let Some(err) = error {
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    format!("✗ {err}"),
+                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                if *step == 0 {
+                    "Enter next · Esc cancel"
+                } else {
+                    "Enter open orchestration workspace · Esc back"
+                },
+                Style::new().fg(theme.dim),
+            ));
+            ("New Orchestration", 68, lines)
+        }
+        OverlayModel::OrchAddAgent {
+            orch_name,
+            selected,
+            items,
+        } => {
+            let mut lines = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let name = format!("{marker}{}", item.name);
+                let name = format!("{name:<16}");
+                let cmd = format!("{:<18}", ellipsize(item.command, 18));
+                let mut spans = vec![
+                    Span::styled(
+                        name,
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(format!("{cmd} "), Style::new().fg(theme.info)),
+                    Span::styled(item.description.to_string(), Style::new().fg(theme.muted)),
+                ];
+                if !item.available {
+                    spans.push(Span::styled(
+                        " (not found on PATH)".to_string(),
+                        Style::new().fg(theme.warning),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                format!("Adding to '{orch_name}' · ↑↓ choose · Enter add · Esc cancel"),
+                Style::new().fg(theme.dim),
+            ));
+            ("Add Agent to Orchestration", 86, lines)
+        }
+        OverlayModel::OrchRolePicker {
+            agent_label,
+            selected,
+            items,
+            custom_mode,
+            custom_field,
+            custom_title,
+            custom_instructions,
+            error,
+        } => {
+            if *custom_mode {
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled("Custom Task & Role for ", Style::new().fg(theme.muted)),
+                        Span::styled(
+                            (*agent_label).to_string(),
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::default(),
+                    plain_line(
+                        if *custom_field == 0 {
+                            "▸ Title (active)"
+                        } else {
+                            "  Title"
+                        },
+                        Style::new().fg(if *custom_field == 0 {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        }),
+                    ),
+                    if *custom_field == 0 {
+                        dialog_input_line(custom_title, theme)
+                    } else {
+                        plain_line(format!("  {custom_title}"), Style::new().fg(theme.text))
+                    },
+                    Line::default(),
+                    plain_line(
+                        if *custom_field == 1 {
+                            "▸ Agent instructions / description (active)"
+                        } else {
+                            "  Agent instructions / description"
+                        },
+                        Style::new().fg(if *custom_field == 1 {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        }),
+                    ),
+                    if *custom_field == 1 {
+                        dialog_input_line(custom_instructions, theme)
+                    } else {
+                        plain_line(
+                            format!("  {}", ellipsize(custom_instructions, 66)),
+                            Style::new().fg(theme.text),
+                        )
+                    },
+                ];
+                if let Some(err) = error {
+                    lines.push(Line::default());
+                    lines.push(plain_line(
+                        format!("✗ {err}"),
+                        Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    "Tab switch field · Enter save · Esc back to presets",
+                    Style::new().fg(theme.dim),
+                ));
+                ("Custom Task & Role", 76, lines)
+            } else {
+                let mut lines = Vec::new();
+                for (i, (title, desc, tone)) in items.iter().enumerate() {
+                    let is_sel = i == *selected;
+                    let marker = if is_sel { "▸ " } else { "  " };
+                    let label = format!("{marker}{title:<18}");
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            label,
+                            if is_sel {
+                                Style::new()
+                                    .bg(theme.selection_bg)
+                                    .fg(theme.selection_fg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::new()
+                                    .fg(theme.tone(*tone))
+                                    .add_modifier(Modifier::BOLD)
+                            },
+                        ),
+                        Span::styled((*desc).to_string(), Style::new().fg(theme.muted)),
+                    ]));
+                }
+                let custom_idx = items.len();
+                let is_custom_sel = *selected == custom_idx;
+                let marker = if is_custom_sel { "▸ " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{:<18}", "+ Custom..."),
+                        if is_custom_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(
+                        "Write your own title & agent instructions",
+                        Style::new().fg(theme.muted),
+                    ),
+                ]));
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    format!("Task & Role for {agent_label} · ↑↓ choose · Enter select · Esc cancel"),
+                    Style::new().fg(theme.dim),
+                ));
+                ("Choose Task & Role", 82, lines)
+            }
+        }
+        OverlayModel::OrchModelPicker {
+            agent_label,
+            selected,
+            models,
+            filter,
+            source,
+            loading,
+            custom_mode,
+            custom_value,
+        } => {
+            if *custom_mode {
+                let lines = vec![
+                    Line::from(vec![
+                        Span::styled("Custom model ID for ", Style::new().fg(theme.muted)),
+                        Span::styled(
+                            (*agent_label).to_string(),
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::default(),
+                    dialog_input_line(custom_value, theme),
+                    Line::default(),
+                    plain_line("Enter save · Esc back", Style::new().fg(theme.dim)),
+                ];
+                ("Custom Model", 68, lines)
+            } else {
+                let max_visible = 12usize;
+                let total_items = models.len() + 1; // models + "+ Custom model..."
+                let sel = (*selected).min(total_items.saturating_sub(1));
+                let win_start = if sel >= max_visible {
+                    sel + 1 - max_visible
+                } else {
+                    0
+                };
+                let win_end = (win_start + max_visible).min(total_items);
+
+                let status_badge = if *loading {
+                    "fetching live models...".to_string()
+                } else {
+                    format!("{source} ({})", models.len())
+                };
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled("Filter: ", Style::new().fg(theme.muted)),
+                        Span::styled(
+                            if filter.is_empty() {
+                                "(type to search)".to_string()
+                            } else {
+                                format!("{filter}█")
+                            },
+                            if filter.is_empty() {
+                                Style::new().fg(theme.dim)
+                            } else {
+                                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                            },
+                        ),
+                        Span::styled("   ", Style::default()),
+                        Span::styled(
+                            status_badge,
+                            Style::new().fg(if *loading { theme.warning } else { theme.success }),
+                        ),
+                    ]),
+                    plain_line("─".repeat(70), Style::new().fg(theme.border)),
+                ];
+                for idx in win_start..win_end {
+                    let is_sel = idx == sel;
+                    let marker = if is_sel { "▸ " } else { "  " };
+                    if idx < models.len() {
+                        let m = models[idx];
+                        lines.push(Line::from(Span::styled(
+                            format!("{marker}{m}"),
+                            if is_sel {
+                                Style::new()
+                                    .bg(theme.selection_bg)
+                                    .fg(theme.selection_fg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::new().fg(theme.info).add_modifier(Modifier::BOLD)
+                            },
+                        )));
+                    } else {
+                        lines.push(Line::from(Span::styled(
+                            format!("{marker}+ Custom model..."),
+                            if is_sel {
+                                Style::new()
+                                    .bg(theme.selection_bg)
+                                    .fg(theme.selection_fg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                            },
+                        )));
+                    }
+                }
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    format!(
+                        "Model for {agent_label} · type to filter · ↑↓ choose · Ctrl+R refresh · Enter select · Esc cancel"
+                    ),
+                    Style::new().fg(theme.dim),
+                ));
+                ("Choose Model (Live)", 78, lines)
+            }
+        }
+        OverlayModel::OrchEffortPicker {
+            agent_label,
+            selected,
+        } => {
+            let options = [
+                ("default", "Use the agent CLI's default reasoning effort"),
+                ("low", "Fastest responses, minimal reasoning overhead"),
+                ("medium", "Balanced speed and reasoning depth"),
+                ("high", "Deep reasoning for complex implementation & debugging"),
+                ("max", "Maximum reasoning budget for hardest architecture tasks"),
+            ];
+            let mut lines = Vec::new();
+            for (i, (label, desc)) in options.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{label:<12}"),
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled((*desc).to_string(), Style::new().fg(theme.muted)),
+                ]));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                format!("Effort for {agent_label} · ↑↓ choose · Enter select · Esc cancel"),
+                Style::new().fg(theme.dim),
+            ));
+            ("Choose Effort Level", 74, lines)
+        }
+        OverlayModel::OrchEditGoal { orch_name, value } => {
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Goal for ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        (*orch_name).to_string(),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(":", Style::new().fg(theme.muted)),
+                ]),
+                Line::default(),
+                dialog_input_line(value, theme),
+                Line::default(),
+                plain_line("Enter save · Esc cancel", Style::new().fg(theme.dim)),
+            ];
+            ("Edit Orchestration Goal", 72, lines)
+        }
+        OverlayModel::ConfirmDeleteOrchestration {
+            orch_name,
+            cwd,
+            agent_count,
+            running_count,
+            is_legacy_task,
+            confirm_input,
+            error,
+        } => {
+            let can_delete = confirm_input.trim().eq_ignore_ascii_case("delete");
+            let del_style = if can_delete {
+                Style::new()
+                    .bg(theme.danger)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.dim)
+            };
+            let cancel_style = Style::new()
+                .bg(theme.surface_alt)
+                .fg(theme.bright)
+                .add_modifier(Modifier::BOLD);
+            let scope_note = if *is_legacy_task {
+                "Only removes this legacy task entry from Konsol state.".to_string()
+            } else if *running_count > 0 {
+                format!(
+                    "Only removes it from Konsol UI ({agent_count} agent{}, {running_count} running will stop).",
+                    if *agent_count == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Only removes the Konsol entry ({agent_count} configured agent{}).",
+                    if *agent_count == 1 { "" } else { "s" }
+                )
+            };
+            let buttons = Line::from(vec![
+                Span::raw("      "),
+                Span::styled("  Delete  ", del_style),
+                Span::raw("    "),
+                Span::styled("  Cancel  ", cancel_style),
+            ]);
+            let kind_word = if *is_legacy_task {
+                "Remove legacy entry "
+            } else {
+                "Remove orchestration "
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(kind_word, Style::new().fg(theme.bright)),
+                    Span::styled(
+                        format!("\"{orch_name}\""),
+                        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" from Konsol?", Style::new().fg(theme.bright)),
+                ]),
+                Line::default(),
+                plain_line(
+                    "✓ Your project folder and files on disk will NOT be deleted.",
+                    Style::new().fg(theme.success).add_modifier(Modifier::BOLD),
+                ),
+                plain_line(
+                    format!("  Safe folder: {}", ellipsize(cwd, 54)),
+                    Style::new().fg(theme.muted),
+                ),
+                plain_line(scope_note, Style::new().fg(theme.muted)),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Type ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        "delete",
+                        Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" to confirm:", Style::new().fg(theme.muted)),
+                ]),
+                dialog_input_line(confirm_input, theme),
+            ];
+            if let Some(err) = error {
+                lines.push(plain_line(
+                    format!("✗ {err}"),
+                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::default());
+            lines.push(buttons);
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "Type 'delete' then press Enter · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            ("Delete Orchestration?", 70, lines)
+        }
+        OverlayModel::ConfirmQuit {
+            selected,
+            open_tabs,
+            running_processes,
+        } => {
+            let detail = if *running_processes > 0 {
+                format!(
+                    "{open_tabs} open tab{} · {running_processes} running process{} will be terminated.",
+                    if *open_tabs == 1 { "" } else { "s" },
+                    if *running_processes == 1 { "" } else { "es" },
+                )
+            } else {
+                format!(
+                    "{open_tabs} open tab{}.",
+                    if *open_tabs == 1 { "" } else { "s" }
+                )
+            };
+            let ok_style = if *selected == 0 {
+                Style::new()
+                    .bg(theme.danger)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.text)
+            };
+            let cancel_style = if *selected == 1 {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.text)
+            };
+            let buttons = Line::from(vec![
+                Span::raw("      "),
+                Span::styled("   OK   ", ok_style),
+                Span::raw("    "),
+                Span::styled(" Cancel ", cancel_style),
+            ]);
+            let lines = vec![
+                plain_line(
+                    "Do you want to close Konsol?",
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+                Line::default(),
+                plain_line(detail, Style::new().fg(theme.muted)),
+                Line::default(),
+                buttons,
+                Line::default(),
+                plain_line(
+                    "←→ / Tab switch · Enter confirm · y/n · Esc cancel",
+                    Style::new().fg(theme.dim),
+                ),
+            ];
+            ("Quit Konsol?", 58, lines)
+        }
+    };
+
+    let w = width_pref.min(area.width.saturating_sub(4)).max(30);
+    let h = (body.len() as u16 + 3)
+        .min(area.height.saturating_sub(2))
+        .max(5);
+    let rect = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .style(Style::new().bg(theme.surface).fg(theme.text))
+        .title(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(
+                title.to_string(),
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ", Style::default()),
+        ]));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut overlay_hits = Vec::new();
+    if inner.width < 2 || inner.height == 0 {
+        return overlay_hits;
+    }
+    let padded = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height);
+    frame.render_widget(
+        Paragraph::new(Text::from(body)).style(Style::new().bg(theme.surface).fg(theme.text)),
+        padded,
+    );
+    // Rows of the agent pickers and ConfirmQuit buttons are clickable.
+    match overlay {
+        OverlayModel::AgentPicker { items, .. } => {
+            for i in 0..items.len() {
+                let row = i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@picker:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::NewThread(model) if model.step == DialogStep::Agent => {
+            for i in 0..model.items.len() {
+                let row = i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@dialog-agent:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::OrchAddAgent { items, .. } => {
+            for i in 0..items.len() {
+                let row = i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@orch-add:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::OrchRolePicker {
+            items,
+            custom_mode: false,
+            ..
+        } => {
+            for i in 0..=items.len() {
+                let row = i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@orch-role:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::OrchModelPicker {
+            selected,
+            models,
+            custom_mode: false,
+            ..
+        } => {
+            let max_visible = 12usize;
+            let total_items = models.len() + 1;
+            let sel = (*selected).min(total_items.saturating_sub(1));
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(total_items);
+            for (vi, idx) in (win_start..win_end).enumerate() {
+                let row = (vi + 2) as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@orch-model:{idx}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::OrchEffortPicker { .. } => {
+            for i in 0..5 {
+                let row = i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@orch-effort:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::ConfirmDeleteOrchestration { error, .. } => {
+            // Button line is at index 9 (or 10 when an error line is shown):
+            // "      " (6) + "  Delete  " (10) + "    " (4) + "  Cancel  " (10).
+            let row = if error.is_some() { 10u16 } else { 9u16 };
+            if row < padded.height {
+                let del_x = padded.x + 6;
+                let cancel_x = del_x + 10 + 4;
+                if del_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(del_x, padded.y + row, 10, 1),
+                        "@del-orch:confirm".into(),
+                    ));
+                }
+                if cancel_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(cancel_x, padded.y + row, 10, 1),
+                        "@del-orch:cancel".into(),
+                    ));
+                }
+            }
+        }
+        OverlayModel::ConfirmQuit { .. } => {
+            // Button line is at index 4: "      " (6) + "   OK   " (8) + "    " (4) + " Cancel " (8).
+            let row = 4u16;
+            if row < padded.height {
+                let ok_x = padded.x + 6;
+                let cancel_x = ok_x + 8 + 4;
+                if ok_x + 8 <= padded.right() {
+                    overlay_hits.push((Rect::new(ok_x, padded.y + row, 8, 1), "@quit:ok".into()));
+                }
+                if cancel_x + 8 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(cancel_x, padded.y + row, 8, 1),
+                        "@quit:cancel".into(),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    overlay_hits
+}
+
+fn dialog_input_line(value: &str, theme: &Theme) -> Line<'static> {
+    let shown: String = if value.chars().count() > 62 {
+        let skip = value.chars().count() - 60;
+        format!("…{}", value.chars().skip(skip).collect::<String>())
+    } else {
+        value.to_string()
+    };
+    Line::from(vec![
+        Span::styled(
+            "▸ ",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(shown, Style::new().bg(theme.selection_bg).fg(theme.bright)),
+        Span::styled("█", Style::new().fg(theme.accent)),
+    ])
+}
+
+fn new_thread_overlay(
+    model: &NewThreadModel<'_>,
+    theme: &Theme,
+) -> (&'static str, u16, Vec<Line<'static>>) {
+    match model.step {
+        DialogStep::Name => {
+            let mut lines = vec![
+                plain_line("Thread name", Style::new().fg(theme.muted)),
+                Line::default(),
+                dialog_input_line(model.name, theme),
+            ];
+            if let Some(err) = model.error {
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    format!("✗ {err}"),
+                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "Enter next · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            ("New orchestration · Name", 64, lines)
+        }
+        DialogStep::Agent => {
+            let mut lines = Vec::new();
+            for (i, item) in model.items.iter().enumerate() {
+                let is_sel = i == model.selected_agent;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let name = format!("{marker}{}", item.name);
+                let name = format!("{name:<16}");
+                let cmd = format!("{:<18}", ellipsize(item.command, 18));
+                let mut spans = vec![
+                    Span::styled(
+                        name,
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(format!("{cmd} "), Style::new().fg(theme.info)),
+                ];
+                if item.available {
+                    spans.push(Span::styled(
+                        item.description.to_string(),
+                        Style::new().fg(theme.muted),
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        format!("{} (not found on PATH)", ellipsize(item.description, 28)),
+                        Style::new().fg(theme.warning),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓ choose · Enter next · Esc back",
+                Style::new().fg(theme.dim),
+            ));
+            ("New orchestration · Agent", 86, lines)
+        }
+        DialogStep::Prompt => {
+            let mut lines = vec![
+                plain_line(
+                    format!("What should {} do? (optional)", model.agent),
+                    Style::new().fg(theme.muted),
+                ),
+                Line::default(),
+                dialog_input_line(model.prompt, theme),
+                Line::default(),
+            ];
+            if model.worktree_enabled {
+                let mark = if model.worktree { "[x]" } else { "[ ]" };
+                let color = if model.worktree {
+                    theme.success
+                } else {
+                    theme.muted
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{mark} "),
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "Isolated git worktree + branch konsol/<slug>",
+                        Style::new().fg(if model.worktree {
+                            theme.text
+                        } else {
+                            theme.muted
+                        }),
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "[–] Isolated git worktree · workspace is not a git repository",
+                    Style::new().fg(theme.dim),
+                )));
+            }
+            if let Some(err) = model.error {
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    format!("✗ {err}"),
+                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::default());
+            let hint = if model.worktree_enabled {
+                "Enter start · Tab toggle worktree · Esc back"
+            } else {
+                "Enter start · Esc back"
+            };
+            lines.push(plain_line(hint, Style::new().fg(theme.dim)));
+            ("New orchestration · Prompt", 78, lines)
+        }
+    }
+}
+
+fn layout_input_line(value: &str, theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            "▸ ",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            value.to_string(),
+            Style::new().bg(theme.selection_bg).fg(theme.bright),
+        ),
+        Span::styled("█", Style::new().fg(theme.accent)),
+    ])
+}
+
+fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
+    const HELP: &[(&str, &str)] = &[
+        ("TABS", ""),
+        (
+            "Click  tab / ×",
+            "Select a tab · close tab or delete orchestration with ×",
+        ),
+        (
+            "Right-click  tab/orch",
+            "Rename a shell tab or orchestration",
+        ),
+        ("Ctrl+B  1..9 / n / p", "Switch tab / next / previous"),
+        (
+            "Ctrl+B  c / o / x / r",
+            "New shell / new agent / close / rename",
+        ),
+        ("LAYOUT", ""),
+        (
+            "Ctrl+B  h / l / Tab",
+            "Focus left / right panel / cycle focus",
+        ),
+        ("Ctrl+B  z", "Zoom terminal (hide sidebars)"),
+        (
+            "Ctrl+B  [ ]   { }",
+            "Shrink / grow left panel · right panel",
+        ),
+        ("SIDEBARS", ""),
+        ("↑↓ or j k · Enter", "Select and open a tab, task or action"),
+        (
+            "Mouse",
+            "Click tabs, ×, +, buttons, overlay rows; wheel scrolls",
+        ),
+        ("TERMINAL", ""),
+        (
+            "type · wheel",
+            "Type into terminal · scroll back with wheel",
+        ),
+        ("Ctrl+Esc / Ctrl+Q", "Open Quit confirmation dialog from anywhere"),
+        ("Ctrl+B  m / ? / q", "MCP info / help / quit dialog"),
+    ];
+    let mut lines = Vec::new();
+    for (key, desc) in HELP {
+        if desc.is_empty() {
+            lines.push(plain_line(
+                key.to_string(),
+                Style::new().fg(theme.purple).add_modifier(Modifier::BOLD),
+            ));
+            continue;
+        }
+        let key_col = format!("  {key:<22}");
+        let _ = width;
+        lines.push(Line::from(vec![
+            Span::styled(key_col, Style::new().fg(theme.accent)),
+            Span::styled((*desc).to_string(), Style::new().fg(theme.text)),
+        ]));
+    }
+    lines
+}
+
+// Keep the `Side` / `Tone` imports meaningful for downstream features.
+#[allow(dead_code)]
+fn _tone_marker(side: Side) -> Tone {
+    match side {
+        Side::Left => Tone::Accent,
+        Side::Right => Tone::Info,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use konsol_core::Focus;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn renders_acp_transcript_and_prompt_input() {
+        let theme = Theme::dark();
+        let entries = vec![
+            TranscriptEntry {
+                at: "10:00:00".into(),
+                kind: TranscriptKind::Prompt,
+                title: None,
+                text: "Implement search".into(),
+                tone: Tone::Accent,
+                status: None,
+                call_id: None,
+            },
+            TranscriptEntry {
+                at: "10:00:01".into(),
+                kind: TranscriptKind::ToolCall,
+                title: Some("Edit src/search.rs".into()),
+                text: "src/search.rs".into(),
+                tone: Tone::Info,
+                status: Some("completed".into()),
+                call_id: Some("tc-1".into()),
+            },
+            TranscriptEntry {
+                at: "10:00:02".into(),
+                kind: TranscriptKind::Message,
+                title: None,
+                text: "Done! Added **pagination**.".into(),
+                tone: Tone::Success,
+                status: None,
+                call_id: None,
+            },
+        ];
+        let model = ScreenModel {
+            theme: &theme,
+            brand: "konsol",
+            tabs: vec![TabChip {
+                id: "tab-1",
+                title: "API",
+                alive: true,
+                active: true,
+            }],
+            active_tab: 0,
+            left: None,
+            right: None,
+            center: Some(CenterModel {
+                title: "API",
+                program: "opencode [acp]",
+                handle: None,
+                transcript: Some(AcpTranscriptView {
+                    entries: &entries,
+                    scroll: 0,
+                    input: "add tests",
+                    pending_permissions: 1,
+                    session_id: Some("sess-42"),
+                }),
+                orchestration: None,
+                error: None,
+                focused: true,
+                status_text: "acp ready",
+                status_tone: Tone::Success,
+            }),
+            focus: Focus::Center,
+            prefix: false,
+            zoom: true,
+            hint: "hint",
+            right_status: "mcp",
+            toast: None,
+            overlay: None,
+            left_width: 26,
+            right_width: 30,
+        };
+        let backend = TestBackend::new(90, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| {
+            draw(f, &model);
+        }).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("sess-42"), "missing session id:\n{screen}");
+        assert!(screen.contains("permission request"), "missing perm banner:\n{screen}");
+        assert!(screen.contains("Implement search"), "missing prompt:\n{screen}");
+        assert!(screen.contains("Edit src/search.rs"), "missing tool:\n{screen}");
+        assert!(screen.contains("add tests"), "missing input box:\n{screen}");
+    }
+}

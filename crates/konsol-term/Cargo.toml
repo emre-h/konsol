@@ -1,0 +1,15 @@
+[package]
+name = "konsol-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+portable-pty.workspace = true
+tokio.workspace = true
+vt100.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,428 @@
+//! Durable JSONL event log + atomic state snapshot persistence.
+//!
+//! Stores tasks (including ACP `session_id`s for `session/load` resume),
+//! worktrees, mailbox messages, activity events, permission history and ID
+//! counters under `<state_dir>/state.json` and `<state_dir>/events.jsonl`.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use konsol_core::{
+    ActivityEvent, AgentMessage, Orchestration, PermissionRequestRecord, PermissionStatus, Task,
+    TaskStatus, WorktreeRecord,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub version: u32,
+    pub saved_at: String,
+    #[serde(default)]
+    pub counters: HashMap<String, u64>,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeRecord>,
+    #[serde(default)]
+    pub messages: Vec<AgentMessage>,
+    #[serde(default)]
+    pub activity: Vec<ActivityEvent>,
+    #[serde(default)]
+    pub permissions: Vec<PermissionRequestRecord>,
+    #[serde(default)]
+    pub orchestrations: Vec<Orchestration>,
+}
+
+impl PersistedState {
+    pub const CURRENT_VERSION: u32 = 1;
+}
+
+/// File-backed store living inside Konsol's state directory, plus universal
+/// per-orchestration files under `~/.konsol/orchestrations/` (or a custom
+/// directory in tests).
+#[derive(Debug, Clone)]
+pub struct StateStore {
+    snapshot_path: PathBuf,
+    events_path: PathBuf,
+    orchestrations_dir: PathBuf,
+}
+
+impl StateStore {
+    #[allow(dead_code)]
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            snapshot_path: dir.join("state.json"),
+            events_path: dir.join("events.jsonl"),
+            orchestrations_dir: dir.join("orchestrations"),
+        }
+    }
+
+    pub fn with_orchestrations_dir(state_dir: &Path, orchestrations_dir: &Path) -> Self {
+        Self {
+            snapshot_path: state_dir.join("state.json"),
+            events_path: state_dir.join("events.jsonl"),
+            orchestrations_dir: orchestrations_dir.to_path_buf(),
+        }
+    }
+
+    pub fn snapshot_path(&self) -> &Path {
+        &self.snapshot_path
+    }
+
+    pub fn orchestrations_dir(&self) -> &Path {
+        &self.orchestrations_dir
+    }
+
+    #[allow(dead_code)]
+    pub fn events_path(&self) -> &Path {
+        &self.events_path
+    }
+
+    fn orchestration_file(&self, orch_id: &str) -> PathBuf {
+        let safe: String = orch_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.orchestrations_dir.join(format!("{safe}.json"))
+    }
+
+    /// Atomically save a single orchestration definition to
+    /// `<orchestrations_dir>/<id>.json` (default `~/.konsol/orchestrations/`).
+    pub fn save_orchestration(&self, orch: &Orchestration) -> Result<()> {
+        fs::create_dir_all(&self.orchestrations_dir).with_context(|| {
+            format!(
+                "cannot create orchestrations dir {}",
+                self.orchestrations_dir.display()
+            )
+        })?;
+        let path = self.orchestration_file(&orch.id);
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(orch)?;
+        fs::write(&tmp, bytes)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("failed to commit {}", path.display()))?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_orchestration(&self, orch_id: &str) -> Result<()> {
+        let path = self.orchestration_file(orch_id);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Load all saved orchestrations from `<orchestrations_dir>/*.json`.
+    pub fn load_orchestrations(&self) -> Result<Vec<Orchestration>> {
+        if !self.orchestrations_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.orchestrations_dir).with_context(|| {
+            format!(
+                "cannot read orchestrations dir {}",
+                self.orchestrations_dir.display()
+            )
+        })? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            match serde_json::from_str::<Orchestration>(&text) {
+                Ok(mut orch) => {
+                    for a in &mut orch.agents {
+                        a.tab_id = None;
+                    }
+                    out.push(orch);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "ignoring invalid orchestration file {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_epoch_secs
+                .cmp(&b.created_epoch_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    /// Atomically write the latest workspace snapshot (`state.json.tmp` -> `state.json`)
+    /// and mirror every orchestration into `<orchestrations_dir>/<id>.json`.
+    pub fn save_snapshot(&self, state: &PersistedState) -> Result<()> {
+        for orch in &state.orchestrations {
+            self.save_orchestration(orch)?;
+        }
+        if let Some(parent) = self.snapshot_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create state dir {}", parent.display()))?;
+        }
+        let tmp = self.snapshot_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(state)?;
+        fs::write(&tmp, bytes)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &self.snapshot_path)
+            .with_context(|| format!("failed to commit {}", self.snapshot_path.display()))?;
+        Ok(())
+    }
+
+    /// Append a single structured JSONL event to `events.jsonl`.
+    pub fn append_event(&self, kind: &str, payload: Value) -> Result<()> {
+        if let Some(parent) = self.events_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let record = json!({
+            "at": chrono::Local::now().to_rfc3339(),
+            "kind": kind,
+            "data": payload,
+        });
+        let mut line = serde_json::to_string(&record)?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.events_path)?;
+        file.write_all(line.as_bytes())?;
+        Ok(())
+    }
+
+    /// Load the last persisted snapshot and universal orchestrations from
+    /// `<orchestrations_dir>/*.json`. Any previously running non-terminal tasks
+    /// are reconciled (tabs cleared; running ones marked cancelled while
+    /// preserving `acp_session_id` for resume; pending permissions marked
+    /// cancelled).
+    pub fn load_snapshot(&self) -> Result<Option<PersistedState>> {
+        let dir_orchs = self.load_orchestrations().unwrap_or_default();
+        let mut state = if self.snapshot_path.exists() {
+            let text = fs::read_to_string(&self.snapshot_path)
+                .with_context(|| format!("cannot read {}", self.snapshot_path.display()))?;
+            serde_json::from_str::<PersistedState>(&text).with_context(|| {
+                format!("invalid state snapshot {}", self.snapshot_path.display())
+            })?
+        } else if !dir_orchs.is_empty() {
+            PersistedState {
+                version: PersistedState::CURRENT_VERSION,
+                saved_at: String::new(),
+                counters: HashMap::new(),
+                tasks: Vec::new(),
+                worktrees: Vec::new(),
+                messages: Vec::new(),
+                activity: Vec::new(),
+                permissions: Vec::new(),
+                orchestrations: Vec::new(),
+            }
+        } else {
+            return Ok(None);
+        };
+
+        for task in &mut state.tasks {
+            task.tab_id = None;
+            task.terminal_id = None;
+            if !task.status.is_terminal() && task.status != TaskStatus::Queued {
+                task.status = TaskStatus::Cancelled;
+                if task.note.is_none() {
+                    task.note = Some("previous konsol session ended".to_string());
+                }
+            }
+        }
+        for perm in &mut state.permissions {
+            if perm.status == PermissionStatus::Pending {
+                perm.status = PermissionStatus::Cancelled;
+            }
+        }
+
+        // Merge universal ~/.konsol/orchestrations/*.json with any legacy
+        // orchestrations stored in state.json (per-file wins on id match).
+        let mut merged: Vec<Orchestration> = dir_orchs;
+        for mut legacy in std::mem::take(&mut state.orchestrations) {
+            for a in &mut legacy.agents {
+                a.tab_id = None;
+            }
+            if !merged.iter().any(|o| o.id == legacy.id) {
+                merged.push(legacy);
+            }
+        }
+        merged.sort_by(|a, b| {
+            a.created_epoch_secs
+                .cmp(&b.created_epoch_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        // Advance ID counters past every loaded orchestration & member agent so
+        // creating new ones from any directory never collides with saved files.
+        for orch in &merged {
+            if let Some(n) = orch
+                .id
+                .strip_prefix("orch-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let entry = state.counters.entry("orch".to_string()).or_insert(0);
+                if n > *entry {
+                    *entry = n;
+                }
+            }
+            for a in &orch.agents {
+                if let Some(n) = a
+                    .id
+                    .strip_prefix("oa-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let entry = state.counters.entry("oa".to_string()).or_insert(0);
+                    if n > *entry {
+                        *entry = n;
+                    }
+                }
+            }
+        }
+        state.orchestrations = merged;
+        Ok(Some(state))
+    }
+
+    /// Remove persisted snapshot and event log.
+    pub fn clear(&self) -> Result<()> {
+        if self.snapshot_path.exists() {
+            fs::remove_file(&self.snapshot_path)?;
+        }
+        if self.events_path.exists() {
+            fs::remove_file(&self.events_path)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use konsol_core::{PermissionPolicy, RuntimeKind};
+
+    #[test]
+    fn snapshot_and_event_log_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::in_dir(tmp.path());
+        let mut counters = HashMap::new();
+        counters.insert("task".into(), 3);
+        let state = PersistedState {
+            version: PersistedState::CURRENT_VERSION,
+            saved_at: "2026-12-19T10:00:00Z".into(),
+            counters,
+            tasks: vec![Task {
+                id: "task-1".into(),
+                title: "API".into(),
+                prompt: Some("build".into()),
+                agent: Some("opencode".into()),
+                command: None,
+                status: TaskStatus::Working,
+                tab_id: Some("tab-2".into()),
+                terminal_id: Some("term-2".into()),
+                cwd: "/tmp".into(),
+                repo: None,
+                worktree: None,
+                note: None,
+                exit_code: None,
+                parent_id: None,
+                queue: Vec::new(),
+                parent_notified: false,
+                role: None,
+                scope: None,
+                depends_on: Vec::new(),
+                verify_cmd: None,
+                max_verify_retries: 2,
+                permission_policy: PermissionPolicy::AutoInWorktree,
+                runtime: RuntimeKind::Acp,
+                acp_session_id: Some("sess-99".into()),
+                completion: None,
+                verification: None,
+                pending_spec: None,
+                model: None,
+                effort: konsol_core::EffortLevel::Default,
+                orchestration_id: None,
+                created_at: "10:00:00".into(),
+                updated_at: "10:00:00".into(),
+            }],
+            worktrees: Vec::new(),
+            messages: Vec::new(),
+            activity: Vec::new(),
+            permissions: Vec::new(),
+            orchestrations: Vec::new(),
+        };
+        store.save_snapshot(&state).unwrap();
+        store
+            .append_event("task_created", json!({"task_id": "task-1"}))
+            .unwrap();
+
+        let loaded = store.load_snapshot().unwrap().unwrap();
+        assert_eq!(loaded.counters.get("task"), Some(&3));
+        assert_eq!(loaded.tasks.len(), 1);
+        assert_eq!(loaded.tasks[0].status, TaskStatus::Cancelled);
+        assert_eq!(loaded.tasks[0].acp_session_id.as_deref(), Some("sess-99"));
+        assert!(loaded.tasks[0].tab_id.is_none());
+
+        let log = fs::read_to_string(store.events_path()).unwrap();
+        assert!(log.contains("task_created"));
+
+        store.clear().unwrap();
+        assert!(store.load_snapshot().unwrap().is_none());
+    }
+
+    #[test]
+    fn orchestration_files_persist_and_advance_counters_without_state_json() {
+        use konsol_core::{AgentAssignment, EffortLevel, OrchestrationAgent};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let orchs_dir = tmp.path().join("konsol-home").join("orchestrations");
+        let store = StateStore::with_orchestrations_dir(&state_dir, &orchs_dir);
+
+        let orch = Orchestration {
+            id: "orch-3".into(),
+            name: "Spacecraft".into(),
+            goal: Some("Launch telemetry".into()),
+            cwd: "/tmp/spacecraft".into(),
+            created_at: "10:00:00".into(),
+            created_epoch_secs: 1_700_000_000,
+            agents: vec![OrchestrationAgent {
+                id: "oa-5".into(),
+                agent: "opencode".into(),
+                assignment: AgentAssignment::Implementation,
+                model: Some("anthropic/claude-sonnet-4-6".into()),
+                effort: EffortLevel::High,
+                worktree: false,
+                runtime: RuntimeKind::Pty,
+                task_id: None,
+                tab_id: Some("tab-9".into()),
+                added_at: "10:00:01".into(),
+            }],
+        };
+        store.save_orchestration(&orch).unwrap();
+        assert!(orchs_dir.join("orch-3.json").is_file());
+
+        // Even with no state.json, load_snapshot restores universal orchestrations,
+        // clears stale tab_ids, and advances counters past orch-3 and oa-5.
+        let loaded = store.load_snapshot().unwrap().unwrap();
+        assert_eq!(loaded.orchestrations.len(), 1);
+        assert_eq!(loaded.orchestrations[0].cwd, "/tmp/spacecraft");
+        assert!(loaded.orchestrations[0].agents[0].tab_id.is_none());
+        assert_eq!(loaded.counters.get("orch"), Some(&3));
+        assert_eq!(loaded.counters.get("oa"), Some(&5));
+    }
+}

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/konsol-core",
+    "crates/konsol-term",
+    "crates/konsol-acp",
+    "crates/konsol-mcp",
+    "crates/konsol-ui",
+    "crates/konsol",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Konsol"]
+
+[workspace.dependencies]
+konsol-core = { path = "crates/konsol-core" }
+konsol-term = { path = "crates/konsol-term" }
+konsol-acp = { path = "crates/konsol-acp" }
+konsol-mcp = { path = "crates/konsol-mcp" }
+konsol-ui = { path = "crates/konsol-ui" }
+
+anyhow = "1.0"
+axum = "0.8"
+chrono = "0.4"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+dirs = "7.0"
+futures = "0.3"
+http-body-util = "0.1"
+portable-pty = "0.9"
+ratatui = "0.30"
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+toml = "1.2"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+vt100 = "0.18"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

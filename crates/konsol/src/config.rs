@@ -1,0 +1,425 @@
+//! Configuration, state directory and instance discovery.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use konsol_core::{PermissionPolicy, RuntimeKind, expand_tilde};
+use serde::{Deserialize, Serialize};
+
+/// How Konsol automatically registers its per-task MCP server on PTY agent CLIs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpInjectMode {
+    /// Do not pass extra flags/env beyond `KONSOL_MCP_URL`.
+    #[default]
+    None,
+    /// Write a per-tab temporary MCP JSON file and pass `--mcp-config <path>` (Claude Code).
+    ClaudeConfig,
+    /// Pass `-c mcp_servers.konsol.url="<url>"` (OpenAI Codex CLI).
+    CodexFlag,
+    /// Set `OPENCODE_CONFIG_CONTENT` JSON env with `mcp.konsol` (OpenCode).
+    OpenCodeEnv,
+    /// Upsert `mcpServers.konsol` in `~/.gemini/config/mcp_config.json` (Antigravity CLI / `agy`).
+    AntigravityConfig,
+    /// Only inject `KONSOL_MCP_URL` / `KONSOL_HOOK_URL` environment variables.
+    EnvOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mcp: McpConfig,
+    pub ui: UiConfig,
+    /// Agent preset used for prompt tasks when none is specified.
+    pub default_agent: String,
+    /// Default runtime driver for prompt tasks: `auto` (ACP when available, else PTY), `acp` or `pty`.
+    pub default_runtime: RuntimeKind,
+    /// Default ACP permission policy for tasks without an explicit role/policy.
+    pub default_permission_policy: PermissionPolicy,
+    /// Shell program; defaults to `$SHELL` or `/bin/sh`.
+    pub default_shell: Option<String>,
+    /// Root directory for git worktrees (default `~/.konsol/worktrees`).
+    pub worktree_root: Option<String>,
+    /// Scrollback capacity per terminal.
+    pub scrollback_lines: usize,
+    /// A task becomes `waiting` after its terminal has been silent this long.
+    pub idle_after_ms: u64,
+    /// Append a short Konsol/MCP footer to agent task prompts so workers can
+    /// report status and message other agents.
+    pub inject_agent_context: bool,
+    /// Queued follow-up prompts are delivered after the terminal has been
+    /// silent for this many milliseconds.
+    pub queue_idle_ms: u64,
+    /// When a delegated child task finishes, queue a wake-up prompt on its
+    /// parent task (in addition to posting the result to the parent's inbox).
+    pub auto_wake_parent: bool,
+    /// Automatically run `verify_cmd` before marking a task `done`.
+    pub auto_verify: bool,
+    /// Default max automatic retry prompts when `verify_cmd` fails.
+    pub max_verify_retries: u32,
+    /// Persist tasks, worktrees, messages and ACP session ids under the state dir.
+    pub persist_state: bool,
+    pub agents: BTreeMap<String, AgentConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mcp: McpConfig::default(),
+            ui: UiConfig::default(),
+            default_agent: "opencode".to_string(),
+            default_runtime: RuntimeKind::Auto,
+            default_permission_policy: PermissionPolicy::AutoInWorktree,
+            default_shell: None,
+            worktree_root: None,
+            scrollback_lines: 5000,
+            idle_after_ms: 8000,
+            inject_agent_context: true,
+            queue_idle_ms: 1500,
+            auto_wake_parent: true,
+            auto_verify: true,
+            max_verify_retries: 2,
+            persist_state: true,
+            agents: default_agents(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: 7777,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub left_width: u16,
+    pub right_width: u16,
+    /// Seed new tabs with the default widgets.
+    pub default_panels: bool,
+    /// Close a user-opened shell/agent tab automatically when its process exits.
+    pub close_shell_on_exit: bool,
+    /// Close orchestration task tabs automatically when their process exits.
+    /// Off by default so finished threads stay open for review.
+    pub close_task_tabs_on_exit: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            left_width: 26,
+            right_width: 30,
+            default_panels: true,
+            close_shell_on_exit: true,
+            close_task_tabs_on_exit: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct AgentConfig {
+    /// Executable to run in PTY mode. Empty (or "shell") means the user's shell.
+    pub command: String,
+    pub args: Vec<String>,
+    /// Wait this long after spawning before typing a task prompt in PTY mode.
+    pub startup_delay_ms: u64,
+    pub description: String,
+    /// Preferred runtime driver for prompt tasks using this preset.
+    pub runtime: RuntimeKind,
+    /// Executable to run in ACP mode (e.g. `opencode`, `claude-agent-acp`, `codex-acp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_command: Option<String>,
+    /// Arguments passed to `acp_command` (e.g. `["acp"]` for `opencode acp`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_args: Vec<String>,
+    /// How Konsol injects its per-task MCP server into PTY launches.
+    pub mcp_inject: McpInjectMode,
+    /// Optional regex waited for on the PTY screen before typing the initial prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_pattern: Option<String>,
+    /// Curated models offered in the Orchestration model picker for this agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+impl AgentConfig {
+    pub fn is_shell_like(&self) -> bool {
+        let c = self.command.trim();
+        c.is_empty() || c == "shell"
+    }
+}
+
+/// Built-in curated model presets per agent, also used as a fallback when an
+/// existing user `config.toml` does not specify `models = [...]`.
+pub fn default_models_for_agent(agent: &str) -> Vec<String> {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "opencode" => vec![
+            "anthropic/claude-sonnet-4-6".to_string(),
+            "anthropic/claude-opus-4-6".to_string(),
+            "openai/gpt-5.3-codex".to_string(),
+            "google/gemini-2.5-pro".to_string(),
+        ],
+        "claude" => vec![
+            "opus".to_string(),
+            "sonnet".to_string(),
+            "haiku".to_string(),
+            "opusplan".to_string(),
+            "opus[1m]".to_string(),
+            "sonnet[1m]".to_string(),
+            "best".to_string(),
+        ],
+        "codex" => vec![
+            "gpt-5.4".to_string(),
+            "gpt-5.3-codex".to_string(),
+            "gpt-5.2-codex".to_string(),
+            "o3".to_string(),
+            "o4-mini".to_string(),
+        ],
+        "antigravity" | "agy" => vec![
+            "gemini-2.5-pro".to_string(),
+            "gemini-2.5-flash".to_string(),
+            "gemini-3-pro".to_string(),
+            "gemini-4-neon".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn default_agents() -> BTreeMap<String, AgentConfig> {
+    let mut agents = BTreeMap::new();
+    agents.insert(
+        "shell".to_string(),
+        AgentConfig {
+            command: String::new(),
+            args: Vec::new(),
+            startup_delay_ms: 0,
+            description: "System shell".to_string(),
+            runtime: RuntimeKind::Pty,
+            acp_command: None,
+            acp_args: Vec::new(),
+            mcp_inject: McpInjectMode::None,
+            ready_pattern: None,
+            models: Vec::new(),
+        },
+    );
+    agents.insert(
+        "opencode".to_string(),
+        AgentConfig {
+            command: "opencode".to_string(),
+            args: Vec::new(),
+            startup_delay_ms: 1800,
+            description: "OpenCode coding agent".to_string(),
+            runtime: RuntimeKind::Auto,
+            acp_command: Some("opencode".to_string()),
+            acp_args: vec!["acp".to_string()],
+            mcp_inject: McpInjectMode::OpenCodeEnv,
+            ready_pattern: None,
+            models: default_models_for_agent("opencode"),
+        },
+    );
+    agents.insert(
+        "claude".to_string(),
+        AgentConfig {
+            command: "claude".to_string(),
+            args: Vec::new(),
+            startup_delay_ms: 1500,
+            description: "Claude Code".to_string(),
+            runtime: RuntimeKind::Auto,
+            acp_command: Some("claude-agent-acp".to_string()),
+            acp_args: Vec::new(),
+            mcp_inject: McpInjectMode::ClaudeConfig,
+            ready_pattern: None,
+            models: default_models_for_agent("claude"),
+        },
+    );
+    agents.insert(
+        "codex".to_string(),
+        AgentConfig {
+            command: "codex".to_string(),
+            args: Vec::new(),
+            startup_delay_ms: 1500,
+            description: "OpenAI Codex CLI".to_string(),
+            runtime: RuntimeKind::Auto,
+            acp_command: Some("codex-acp".to_string()),
+            acp_args: Vec::new(),
+            mcp_inject: McpInjectMode::CodexFlag,
+            ready_pattern: None,
+            models: default_models_for_agent("codex"),
+        },
+    );
+    agents.insert(
+        "antigravity".to_string(),
+        AgentConfig {
+            command: "agy".to_string(),
+            args: Vec::new(),
+            startup_delay_ms: 1800,
+            description: "Google Antigravity CLI (agy)".to_string(),
+            runtime: RuntimeKind::Auto,
+            acp_command: None,
+            acp_args: Vec::new(),
+            mcp_inject: McpInjectMode::AntigravityConfig,
+            ready_pattern: None,
+            models: default_models_for_agent("antigravity"),
+        },
+    );
+    agents
+}
+
+impl Config {
+    pub fn path() -> Result<PathBuf> {
+        let base = dirs::config_dir()
+            .ok_or_else(|| anyhow::anyhow!("cannot determine config directory"))?;
+        Ok(base.join("konsol").join("config.toml"))
+    }
+
+    /// Load `~/.config/konsol/config.toml`, creating it with defaults first
+    /// if it does not exist yet.
+    pub fn load_or_init() -> Result<(Self, PathBuf)> {
+        let path = Self::path()?;
+        if !path.exists() {
+            let cfg = Config::default();
+            cfg.save_to(&path)?;
+            return Ok((cfg, path));
+        }
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let cfg: Config = toml::from_str(&text)
+            .with_context(|| format!("invalid config at {}", path.display()))?;
+        Ok((cfg, path))
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn shell(&self) -> String {
+        self.default_shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string())
+    }
+
+    pub fn worktree_root(&self) -> PathBuf {
+        match &self.worktree_root {
+            Some(raw) if !raw.trim().is_empty() => expand_tilde(raw.trim()),
+            _ => konsol_home_dir().join("worktrees"),
+        }
+    }
+}
+
+/// Universal user home data directory (`~/.konsol`, overridable via `KONSOL_HOME`).
+/// Holds persistent cross-directory assets such as saved Orchestrations and git worktrees.
+pub fn konsol_home_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("KONSOL_HOME") {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".konsol");
+    }
+    PathBuf::from(".konsol")
+}
+
+/// Universal directory holding saved Orchestration definitions (`~/.konsol/orchestrations`).
+pub fn orchestrations_dir() -> PathBuf {
+    konsol_home_dir().join("orchestrations")
+}
+
+/// Directory holding the instance file and logs.
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("KONSOL_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".local").join("state").join("konsol");
+    }
+    PathBuf::from(".konsol-state")
+}
+
+/// Information about the running instance, written to `instance.json` so CLI
+/// helpers (`konsol mcp-url`, `konsol mcp-bridge`) can find the MCP endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceInfo {
+    pub pid: u32,
+    pub url: Option<String>,
+    pub port: Option<u16>,
+    pub cwd: String,
+    pub version: String,
+    pub started_at: String,
+}
+
+impl InstanceInfo {
+    pub fn path() -> Result<PathBuf> {
+        Ok(state_dir().join("instance.json"))
+    }
+
+    pub fn write(&self) -> Result<()> {
+        let path = Self::path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn read() -> Result<Self> {
+        let path = Self::path()?;
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("no running konsol instance found at {}", path.display()))?;
+        serde_json::from_str(&text).context("invalid instance file")
+    }
+
+    pub fn remove() {
+        if let Ok(path) = Self::path() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_through_toml() {
+        let cfg = Config::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.mcp.port, 7777);
+        assert_eq!(parsed.agents.len(), 5);
+        assert!(parsed.agents["claude"].command == "claude");
+        assert!(parsed.agents["shell"].is_shell_like());
+        assert_eq!(parsed.default_agent, "opencode");
+    }
+
+    #[test]
+    fn partial_config_uses_defaults() {
+        let cfg: Config = toml::from_str("[ui]\nleft_width = 30\n").unwrap();
+        assert_eq!(cfg.ui.left_width, 30);
+        assert_eq!(cfg.ui.right_width, 30);
+        assert!(cfg.mcp.enabled);
+    }
+}

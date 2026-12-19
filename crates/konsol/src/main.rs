@@ -1,0 +1,600 @@
+//! Konsol — MCP-customisable terminal workspace and coding-agent orchestrator.
+
+mod app;
+mod commands;
+mod config;
+mod models;
+mod orchestration;
+mod store;
+mod worktree;
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand};
+use crossterm::cursor::Show;
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use futures::StreamExt;
+use konsol_acp::AcpEvent;
+use konsol_core::{CommandBus, Tone, expand_tilde};
+use konsol_mcp::{McpState, bridge, serve, tools::all_tools};
+use konsol_term::TerminalEvent;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc::unbounded_channel;
+
+use crate::app::{App, AppSignal};
+use crate::config::{Config, InstanceInfo, orchestrations_dir, state_dir};
+use crate::store::StateStore;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "konsol",
+    version,
+    about = "Konsol — MCP-customisable terminal workspace & coding-agent orchestrator",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    /// Working directory for the initial tab (defaults to the current directory)
+    #[arg(short = 'C', long = "cwd", value_name = "DIR")]
+    cwd: Option<PathBuf>,
+    /// Override the MCP HTTP port from the config file
+    #[arg(long = "mcp-port", value_name = "PORT")]
+    mcp_port: Option<u16>,
+    /// Do not start the MCP server
+    #[arg(long = "no-mcp")]
+    no_mcp: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// Command to run in the first tab, e.g. `konsol -- opencode`
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    initial: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Print the MCP endpoint URL of the running Konsol instance
+    McpUrl,
+    /// Bridge stdio MCP (newline-delimited JSON-RPC) to a running instance
+    McpBridge {
+        /// Endpoint URL; defaults to the running instance's URL
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Inspect the configuration file
+    Config {
+        #[command(subcommand)]
+        cmd: Option<ConfigCmd>,
+    },
+    /// Inspect or clear persisted orchestration state
+    State {
+        #[command(subcommand)]
+        cmd: Option<StateCmd>,
+    },
+    /// Print environment, config and agent availability diagnostics
+    Doctor,
+}
+
+#[derive(Subcommand, Debug)]
+enum StateCmd {
+    /// Print the persisted state snapshot path
+    Path,
+    /// Print the last persisted state snapshot JSON
+    Show,
+    /// Clear persisted state snapshot and event log
+    Clear,
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCmd {
+    /// Print the config file path
+    Path,
+    /// Print the effective configuration
+    Show,
+    /// Create the config file with defaults if it does not exist
+    Init,
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        eprintln!("konsol: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match &cli.command {
+        Some(Command::McpUrl) => {
+            let info = InstanceInfo::read()?;
+            match info.url {
+                Some(url) => {
+                    println!("{url}");
+                    Ok(())
+                }
+                None => bail!("the running konsol instance has the MCP server disabled"),
+            }
+        }
+        Some(Command::McpBridge { url }) => {
+            let url = match url {
+                Some(url) => url.clone(),
+                None => InstanceInfo::read()?.url.ok_or_else(|| {
+                    anyhow!("no MCP endpoint in the running instance; is konsol running?")
+                })?,
+            };
+            bridge::run_stdio_bridge(url).await
+        }
+        Some(Command::Config { cmd }) => run_config(cmd.as_ref()),
+        Some(Command::State { cmd }) => run_state(cmd.as_ref()),
+        Some(Command::Doctor) => run_doctor(),
+        None => run_tui(cli).await,
+    }
+}
+
+fn run_config(cmd: Option<&ConfigCmd>) -> Result<()> {
+    let path = Config::path()?;
+    match cmd {
+        None | Some(ConfigCmd::Path) => {
+            println!("{}", path.display());
+            Ok(())
+        }
+        Some(ConfigCmd::Show) => {
+            let (cfg, path) = Config::load_or_init()?;
+            println!("# {}", path.display());
+            print!("{}", toml::to_string_pretty(&cfg)?);
+            Ok(())
+        }
+        Some(ConfigCmd::Init) => {
+            if path.exists() {
+                println!("{} (already exists)", path.display());
+            } else {
+                Config::default().save_to(&path)?;
+                println!("{}", path.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_state(cmd: Option<&StateCmd>) -> Result<()> {
+    let store = StateStore::with_orchestrations_dir(&state_dir(), &orchestrations_dir());
+    match cmd {
+        None | Some(StateCmd::Path) => {
+            println!("{}", store.snapshot_path().display());
+            println!("{}", store.orchestrations_dir().display());
+            Ok(())
+        }
+        Some(StateCmd::Show) => match store.load_snapshot()? {
+            Some(state) => {
+                println!("{}", serde_json::to_string_pretty(&state)?);
+                Ok(())
+            }
+            None => {
+                println!(
+                    "no persisted state found at {}",
+                    store.snapshot_path().display()
+                );
+                Ok(())
+            }
+        },
+        Some(StateCmd::Clear) => {
+            store.clear()?;
+            println!("cleared {}", store.snapshot_path().display());
+            Ok(())
+        }
+    }
+}
+
+fn command_on_path(program: &str) -> bool {
+    let program = program.trim();
+    if program.is_empty() {
+        return true;
+    }
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        .unwrap_or(false)
+}
+
+fn run_doctor() -> Result<()> {
+    let cfg_path = Config::path()?;
+    let (cfg, _) = Config::load_or_init()?;
+    let info = InstanceInfo::read().ok();
+    println!("konsol {}", env!("CARGO_PKG_VERSION"));
+    println!("config     {}", cfg_path.display());
+    println!("state dir  {}", state_dir().display());
+    println!("orchs dir  {}", orchestrations_dir().display());
+    println!(
+        "instance   {}",
+        match &info {
+            Some(info) => match &info.url {
+                Some(url) => format!("pid {} · {url} · {}", info.pid, info.cwd),
+                None => format!("pid {} · MCP disabled · {}", info.pid, info.cwd),
+            },
+            None => "not running".to_string(),
+        }
+    );
+    let git_ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    println!(
+        "git        {}",
+        if git_ok {
+            "available"
+        } else {
+            "NOT FOUND (worktree orchestration needs git)"
+        }
+    );
+    println!("shell      {}", cfg.shell());
+    println!("worktrees  {}", cfg.worktree_root().display());
+    println!(
+        "runtime    default={} · permission_policy={} · auto_verify={} · persist_state={}",
+        cfg.default_runtime.as_str(),
+        cfg.default_permission_policy.as_str(),
+        cfg.auto_verify,
+        cfg.persist_state
+    );
+    println!(
+        "mcp        {}:{} ({}), {} tools + /hooks/event",
+        cfg.mcp.host,
+        cfg.mcp.port,
+        if cfg.mcp.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        all_tools().len()
+    );
+    println!("agents:");
+    for (name, agent) in &cfg.agents {
+        let (label, available) = if agent.is_shell_like() {
+            ("$SHELL".to_string(), true)
+        } else {
+            let cmd = if command_on_path(&agent.command) {
+                agent.command.clone()
+            } else if name == "antigravity" && agent.command == "antigravity" && command_on_path("agy") {
+                "agy".to_string()
+            } else if name == "antigravity" && agent.command == "agy" && command_on_path("antigravity") {
+                "antigravity".to_string()
+            } else {
+                agent.command.clone()
+            };
+            let ok = command_on_path(&cmd);
+            (cmd, ok)
+        };
+        let acp_info = match &agent.acp_command {
+            Some(cmd) if !cmd.trim().is_empty() => {
+                let ok = command_on_path(cmd);
+                let args = if agent.acp_args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", agent.acp_args.join(" "))
+                };
+                format!(
+                    "acp:{cmd}{args} ({})",
+                    if ok { "found" } else { "missing" }
+                )
+            }
+            _ => "acp:none".to_string(),
+        };
+        println!(
+            "  {name:<12} {:<14} {:<7}  {:<28}  {}",
+            label,
+            if available { "found" } else { "missing" },
+            acp_info,
+            agent.description
+        );
+    }
+    Ok(())
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+/// Set when we pushed the kitty keyboard enhancement flags, so we can pop them.
+static KEYBOARD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn restore_terminal() {
+    if KEYBOARD_ENHANCED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
+}
+
+fn setup_logging(state: &Path) -> Option<PathBuf> {
+    let _ = std::fs::create_dir_all(state);
+    let log_path = state.join("konsol.log");
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("konsol=info,warn"));
+    let path_for_writer = log_path.clone();
+    let result = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(move || -> Box<dyn Write + Send> {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path_for_writer)
+            {
+                Ok(file) => Box::new(file),
+                Err(_) => Box::new(std::io::sink()),
+            }
+        })
+        .try_init();
+    if result.is_ok() { Some(log_path) } else { None }
+}
+
+async fn run_tui(cli: Cli) -> Result<()> {
+    let cwd = match &cli.cwd {
+        Some(dir) => {
+            let expanded = expand_tilde(&dir.to_string_lossy());
+            if !expanded.is_dir() {
+                bail!("--cwd directory does not exist: {}", expanded.display());
+            }
+            expanded
+        }
+        None => std::env::current_dir().context("cannot determine current directory")?,
+    };
+
+    let (mut cfg, _) = Config::load_or_init()?;
+    if let Some(port) = cli.mcp_port {
+        cfg.mcp.port = port;
+    }
+    if cli.no_mcp {
+        cfg.mcp.enabled = false;
+    }
+
+    let state = state_dir();
+    let _ = std::fs::create_dir_all(&state);
+    let log_path = setup_logging(&state);
+    tracing::info!(
+        "konsol {} starting in {}",
+        env!("CARGO_PKG_VERSION"),
+        cwd.display()
+    );
+
+    let (bus, mut cmd_rx) = CommandBus::channel(128);
+    let (term_tx, mut term_rx) = unbounded_channel::<TerminalEvent>();
+    let (acp_tx, mut acp_rx) = unbounded_channel::<AcpEvent>();
+    let (signal_tx, mut signal_rx) = unbounded_channel::<AppSignal>();
+
+    let mut running_server = None;
+    let mut mcp_error: Option<String> = None;
+    if cfg.mcp.enabled {
+        let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"));
+        match serve(mcp_state, &cfg.mcp.host, cfg.mcp.port).await {
+            Ok(server) => {
+                tracing::info!("MCP server listening on {}", server.url);
+                running_server = Some(server);
+            }
+            Err(err) => {
+                tracing::warn!("MCP server failed to start: {err:#}");
+                mcp_error = Some(err.to_string());
+            }
+        }
+    }
+    let mcp_url = running_server.as_ref().map(|s| s.url.clone());
+
+    let instance = InstanceInfo {
+        pid: std::process::id(),
+        url: mcp_url.clone(),
+        port: running_server.as_ref().map(|s| s.port),
+        cwd: cwd.to_string_lossy().into_owned(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        started_at: chrono::Local::now().to_rfc3339(),
+    };
+    if let Err(err) = instance.write() {
+        tracing::warn!("could not write instance file: {err:#}");
+    }
+
+    let mut app = App::new(
+        cfg,
+        cwd,
+        mcp_url,
+        term_tx.clone(),
+        acp_tx.clone(),
+        signal_tx.clone(),
+    );
+    app.attach_store(StateStore::with_orchestrations_dir(
+        &state,
+        &orchestrations_dir(),
+    ));
+    app.restore_persisted_state();
+    app.prewarm_models();
+    if let Some(err) = mcp_error {
+        app.toast(format!("MCP server failed: {err}"), Tone::Danger);
+    }
+    let initial = if cli.initial.is_empty() {
+        None
+    } else {
+        Some((cli.initial[0].clone(), cli.initial[1..].to_vec()))
+    };
+    app.open_initial(initial);
+
+    // --- Enter the alternate screen ------------------------------------
+    enable_raw_mode().context("failed to enable raw mode")?;
+    let _guard = TerminalGuard;
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous_hook(info);
+    }));
+    let mut stdout = io::stdout();
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )
+    .context("failed to initialize the terminal")?;
+    // Ask supporting terminals (kitty protocol: kitty, Ghostty, WezTerm,
+    // iTerm2, foot, ...) to disambiguate Esc and modified keys. That is what
+    // makes Ctrl+Esc distinguishable from a plain Esc. Unsupported terminals
+    // simply ignore the sequence.
+    if execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok()
+    {
+        KEYBOARD_ENHANCED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend).context("failed to create the terminal backend")?;
+    terminal.clear().ok();
+
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sigint = Box::pin(tokio::signal::ctrl_c());
+
+    loop {
+        if app.needs_draw {
+            app.needs_draw = false;
+            if let Err(err) = app.draw(&mut terminal) {
+                tracing::error!("draw failed: {err:#}");
+                return Err(err).context("failed to draw the TUI");
+            }
+        }
+        if app.should_quit {
+            break;
+        }
+        tokio::select! {
+            biased;
+            Some(signal) = signal_rx.recv() => {
+                app.handle_signal(signal);
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(acp_event) = acp_rx.recv() => {
+                app.handle_acp_event(acp_event);
+                while let Ok(more) = acp_rx.try_recv() {
+                    app.handle_acp_event(more);
+                }
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(envelope) = cmd_rx.recv() => {
+                let konsol_core::CommandEnvelope { command, reply } = envelope;
+                let result = app.execute_command(command).await;
+                let _ = reply.send(result);
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(event) = term_rx.recv() => {
+                app.handle_terminal_event(event);
+                while let Ok(more) = term_rx.try_recv() {
+                    app.handle_terminal_event(more);
+                }
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(event) = events.next() => {
+                match event {
+                    Ok(event) => {
+                        app.handle_event(event);
+                        app.drain_pending().await;
+                        app.needs_draw = true;
+                    }
+                    Err(err) => tracing::warn!("terminal event error: {err}"),
+                }
+            }
+            _ = tick.tick() => {
+                if app.on_tick() {
+                    app.drain_pending().await;
+                    app.needs_draw = true;
+                }
+            }
+            _ = &mut sigint => {
+                app.should_quit = true;
+            }
+        }
+    }
+
+    // --- Shut down cleanly ---------------------------------------------
+    app.persist_state(Some("shutdown"), None);
+    app.shutdown_all().await;
+    restore_terminal();
+    InstanceInfo::remove();
+    if let Some(server) = running_server {
+        server.task.abort();
+    }
+    tracing::info!("konsol exiting");
+    if let Some(log_path) = log_path {
+        let _ = log_path;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_subcommands_and_initial_command() {
+        let cli = Cli::try_parse_from(["konsol", "--", "opencode", "--model", "x"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.initial, vec!["opencode", "--model", "x"]);
+
+        let cli = Cli::try_parse_from([
+            "konsol",
+            "-C",
+            "/tmp",
+            "--no-mcp",
+            "--mcp-port",
+            "9999",
+            "--",
+            "claude",
+        ])
+        .unwrap();
+        assert!(cli.no_mcp);
+        assert_eq!(cli.mcp_port, Some(9999));
+        assert_eq!(cli.initial, vec!["claude"]);
+
+        let cli = Cli::try_parse_from(["konsol", "mcp-url"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::McpUrl)));
+
+        let cli =
+            Cli::try_parse_from(["konsol", "mcp-bridge", "--url", "http://127.0.0.1:7777/mcp"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::McpBridge { url: Some(_) })
+        ));
+
+        let cli = Cli::try_parse_from(["konsol", "config", "show"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Config {
+                cmd: Some(ConfigCmd::Show)
+            })
+        ));
+    }
+}

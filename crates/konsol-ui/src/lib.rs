@@ -1,0 +1,15 @@
+//! Ratatui user interface for Konsol.
+//!
+//! The crate is a pure renderer: [`draw`] takes a [`ScreenModel`] built by the
+//! application and returns [`UiHits`] describing what the user can click.
+
+pub mod model;
+pub mod panel_lines;
+pub mod render;
+pub mod terminal;
+pub mod text;
+pub mod theme;
+
+pub use model::*;
+pub use render::draw;
+pub use theme::Theme;

@@ -1,0 +1,372 @@
+//! View-model passed from the application to the pure renderer.
+
+use konsol_core::{ActivityEvent, Focus, Side, Task, TaskStatus, Tone, TranscriptEntry, Widget};
+use konsol_term::TerminalHandle;
+use ratatui::layout::Rect;
+
+use crate::theme::Theme;
+
+/// Static information available to widgets in a panel.
+#[derive(Clone, Copy)]
+pub struct PanelData<'a> {
+    pub tasks: &'a [Task],
+    pub activity: &'a [ActivityEvent],
+    pub workspace: &'a str,
+    pub tab_title: &'a str,
+    pub terminal_program: &'a str,
+    pub mcp_url: Option<&'a str>,
+    pub agents: &'a [AgentView<'a>],
+}
+
+#[derive(Clone, Copy)]
+pub struct AgentView<'a> {
+    pub name: &'a str,
+    pub command: &'a str,
+}
+
+/// One user-opened terminal in the left navigation.
+pub struct NavShell<'a> {
+    pub tab_id: &'a str,
+    pub title: &'a str,
+    pub alive: bool,
+    pub active: bool,
+}
+
+/// One orchestration task in the left navigation tree (depth = lineage level).
+pub struct NavTask<'a> {
+    pub task_id: &'a str,
+    pub title: &'a str,
+    pub status: TaskStatus,
+    pub depth: usize,
+    pub tab_id: Option<&'a str>,
+    pub active: bool,
+    pub queued: usize,
+    pub is_acp: bool,
+    pub pending_perms: usize,
+}
+
+/// One member agent listed under an Orchestration in the left navigation.
+pub struct NavOrchAgent<'a> {
+    pub agent_id: &'a str,
+    pub agent: &'a str,
+    pub role_title: &'a str,
+    pub status: Option<TaskStatus>,
+    pub tab_id: Option<&'a str>,
+    pub active: bool,
+}
+
+/// One dedicated Orchestration workspace in the left navigation.
+pub struct NavOrch<'a> {
+    pub orch_id: &'a str,
+    pub name: &'a str,
+    pub active: bool,
+    pub running_count: usize,
+    pub total_agents: usize,
+    pub agents: Vec<NavOrchAgent<'a>>,
+}
+
+/// Fixed navigation shown at the top of the left panel: user shells and the
+/// orchestration tree with "+ New shell" / "+ New" entries.
+#[derive(Default)]
+pub struct NavModel<'a> {
+    pub shells: Vec<NavShell<'a>>,
+    pub orchestrations: Vec<NavOrch<'a>>,
+    pub tasks: Vec<NavTask<'a>>,
+}
+
+pub struct PanelModel<'a> {
+    pub side: Side,
+    pub title: &'a str,
+    pub widgets: &'a [Widget],
+    pub data: PanelData<'a>,
+    pub scroll: u16,
+    pub selected: Option<&'a str>,
+    pub focused: bool,
+    pub nav: Option<NavModel<'a>>,
+}
+
+/// Structured transcript view for ACP-driven agent tabs.
+pub struct AcpTranscriptView<'a> {
+    pub entries: &'a [TranscriptEntry],
+    pub scroll: usize,
+    pub input: &'a str,
+    pub pending_permissions: usize,
+    pub session_id: Option<&'a str>,
+}
+
+/// Aggregate live statistics shown on an Orchestration dashboard screen.
+#[derive(Debug, Clone, Default)]
+pub struct OrchestrationStats {
+    pub total_agents: usize,
+    pub running: usize,
+    pub waiting: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub idle: usize,
+    pub worktrees: usize,
+    pub messages: usize,
+    pub pending_approvals: usize,
+    pub verified_passed: usize,
+    pub verified_total: usize,
+    pub total_bytes: u64,
+    pub elapsed_secs: u64,
+}
+
+/// One agent card rendered inside an Orchestration dashboard screen.
+pub struct OrchestrationAgentCard<'a> {
+    pub id: &'a str,
+    pub agent: &'a str,
+    pub role_title: &'a str,
+    pub role_tone: Tone,
+    pub role_preview: &'a str,
+    pub is_custom_role: bool,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub worktree: bool,
+    pub worktree_branch: Option<&'a str>,
+    pub runtime_label: &'a str,
+    pub status: Option<TaskStatus>,
+    pub tab_id: Option<&'a str>,
+    pub bytes_read: u64,
+    pub note: Option<&'a str>,
+    pub selected: bool,
+    /// Focused interactive cell on the selected row:
+    /// 0=Role, 1=Model, 2=Effort, 3=Worktree, 4=Mode/Runtime, 5=Start/Open, 6=Remove.
+    pub focused_field: Option<usize>,
+}
+
+/// Which sub-view is active inside an Orchestration screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrchestrationTab {
+    #[default]
+    Overview,
+    Comms,
+}
+
+/// Filter applied to the Agent Comms timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommsFilter {
+    #[default]
+    All,
+    Direct,
+    Broadcast,
+}
+
+/// Compact per-agent communication chip shown at the top of the Comms UI.
+pub struct CommsAgentSummary {
+    pub target_index: usize,
+    pub label: String,
+    pub tone: Tone,
+    pub running: bool,
+    pub sent: usize,
+    pub received: usize,
+    pub is_selected_target: bool,
+}
+
+/// One formatted inter-agent message shown in the Orchestration Comms UI.
+pub struct CommsMessageView {
+    pub at: String,
+    pub from_label: String,
+    pub from_tone: Tone,
+    pub to_label: String,
+    pub to_tone: Tone,
+    pub text: String,
+    pub read: bool,
+    pub is_broadcast: bool,
+    pub is_from_user: bool,
+    pub is_result: bool,
+}
+
+/// Dedicated per-orchestration workspace UI rendered in the center pane.
+pub struct OrchestrationView<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub goal: Option<&'a str>,
+    pub cwd: &'a str,
+    pub in_git_repo: bool,
+    pub active_tab: OrchestrationTab,
+    pub stats: OrchestrationStats,
+    pub agents: Vec<OrchestrationAgentCard<'a>>,
+    pub comms: Vec<CommsMessageView>,
+    pub comms_agents: Vec<CommsAgentSummary>,
+    pub comms_filter: CommsFilter,
+    pub comms_target_label: &'a str,
+    pub comms_input: &'a str,
+    pub comms_composing: bool,
+    pub scroll: usize,
+}
+
+pub struct CenterModel<'a> {
+    pub title: &'a str,
+    pub program: &'a str,
+    pub handle: Option<&'a TerminalHandle>,
+    pub transcript: Option<AcpTranscriptView<'a>>,
+    pub orchestration: Option<OrchestrationView<'a>>,
+    pub error: Option<&'a str>,
+    pub focused: bool,
+    pub status_text: &'a str,
+    pub status_tone: Tone,
+}
+
+pub struct TabChip<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub alive: bool,
+    pub active: bool,
+}
+
+pub struct PickerItem<'a> {
+    pub name: &'a str,
+    pub command: &'a str,
+    pub description: &'a str,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogStep {
+    Name,
+    Agent,
+    Prompt,
+}
+
+pub struct NewThreadModel<'a> {
+    pub step: DialogStep,
+    pub name: &'a str,
+    pub prompt: &'a str,
+    /// Currently highlighted agent preset name.
+    pub agent: &'a str,
+    pub selected_agent: usize,
+    pub items: Vec<PickerItem<'a>>,
+    pub worktree: bool,
+    /// False when the active workspace is not a git repository.
+    pub worktree_enabled: bool,
+    pub error: Option<&'a str>,
+}
+
+pub enum OverlayModel<'a> {
+    Help,
+    AgentPicker {
+        selected: usize,
+        items: Vec<PickerItem<'a>>,
+    },
+    Rename {
+        heading: &'a str,
+        current_name: &'a str,
+        value: &'a str,
+    },
+    McpInfo {
+        url: Option<&'a str>,
+        lines: Vec<&'a str>,
+    },
+    NewThread(NewThreadModel<'a>),
+    NewOrchestration {
+        step: usize,
+        name: &'a str,
+        goal: &'a str,
+        error: Option<&'a str>,
+    },
+    OrchAddAgent {
+        orch_name: &'a str,
+        selected: usize,
+        items: Vec<PickerItem<'a>>,
+    },
+    OrchRolePicker {
+        agent_label: &'a str,
+        selected: usize,
+        items: Vec<(&'a str, &'a str, Tone)>,
+        custom_mode: bool,
+        custom_field: usize,
+        custom_title: &'a str,
+        custom_instructions: &'a str,
+        error: Option<&'a str>,
+    },
+    OrchModelPicker {
+        agent_label: &'a str,
+        selected: usize,
+        models: Vec<&'a str>,
+        filter: &'a str,
+        source: &'a str,
+        loading: bool,
+        custom_mode: bool,
+        custom_value: &'a str,
+    },
+    OrchEffortPicker {
+        agent_label: &'a str,
+        selected: usize,
+    },
+    OrchEditGoal {
+        orch_name: &'a str,
+        value: &'a str,
+    },
+    ConfirmDeleteOrchestration {
+        orch_name: &'a str,
+        cwd: &'a str,
+        agent_count: usize,
+        running_count: usize,
+        is_legacy_task: bool,
+        confirm_input: &'a str,
+        error: Option<&'a str>,
+    },
+    ConfirmQuit {
+        /// 0 = OK (close Konsol), 1 = Cancel.
+        selected: usize,
+        open_tabs: usize,
+        running_processes: usize,
+    },
+}
+
+pub struct ScreenModel<'a> {
+    pub theme: &'a Theme,
+    pub brand: &'a str,
+    pub tabs: Vec<TabChip<'a>>,
+    pub active_tab: usize,
+    pub left: Option<PanelModel<'a>>,
+    pub right: Option<PanelModel<'a>>,
+    pub center: Option<CenterModel<'a>>,
+    pub focus: Focus,
+    pub prefix: bool,
+    pub zoom: bool,
+    pub hint: &'a str,
+    pub right_status: &'a str,
+    pub toast: Option<(&'a str, Tone)>,
+    pub overlay: Option<OverlayModel<'a>>,
+    pub left_width: u16,
+    pub right_width: u16,
+}
+
+/// Interaction regions captured while rendering. The app stores these to
+/// resolve mouse clicks, panel selection and scroll limits.
+#[derive(Debug, Clone, Default)]
+pub struct UiHits {
+    pub tabs: Vec<(Rect, String)>,
+    pub plus: Option<Rect>,
+    pub left_rect: Option<Rect>,
+    pub center_rect: Option<Rect>,
+    pub right_rect: Option<Rect>,
+    /// Every clickable line in each panel: (absolute line index, action id).
+    pub action_positions: [Vec<(u16, String)>; 2],
+    /// Unique action ids in visual order, used for keyboard navigation.
+    pub action_order: [Vec<String>; 2],
+    /// Visible clickable line rects.
+    pub action_rects: [Vec<(Rect, String)>; 2],
+    pub max_scroll: [u16; 2],
+    pub applied_scroll: [u16; 2],
+    pub view_height: [u16; 2],
+    /// Clickable tab close buttons ("×") in the top bar and left navigation:
+    /// (rect, tab id).
+    pub close_tab_rects: Vec<(Rect, String)>,
+    /// Clickable rows/buttons inside overlays.
+    pub overlay_hits: Vec<(Rect, String)>,
+    /// Clickable buttons/badges inside the center Orchestration UI.
+    pub center_hits: Vec<(Rect, String)>,
+}
+
+impl UiHits {
+    pub fn action_at(&self, side: Side, x: u16, y: u16) -> Option<&str> {
+        let pos = ratatui::layout::Position::new(x, y);
+        self.action_rects[side.index()]
+            .iter()
+            .find(|(rect, _)| rect.contains(pos))
+            .map(|(_, id)| id.as_str())
+    }
+}

@@ -1,0 +1,1564 @@
+//! Dedicated per-Orchestration workspace controller: roster management, live
+//! statistics, Task & Role (preset + custom), Model & Effort selection, and
+//! launching/stopping member agents.
+
+use std::path::Path;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use konsol_core::{
+    AgentAssignment, AppCommand, EffortLevel, Focus, Orchestration, OrchestrationAgent,
+    RuntimeKind, TaskSpec, TaskStatus, Tone, display_path,
+};
+use konsol_ui::model::{
+    CommsAgentSummary, CommsFilter, CommsMessageView, NavOrch, NavOrchAgent,
+    OrchestrationAgentCard, OrchestrationStats, OrchestrationTab, OrchestrationView,
+};
+use serde_json::json;
+
+use crate::app::{App, AppSignal, DeleteTarget, Overlay, RenameTarget, clock_now};
+
+impl App {
+    pub fn open_new_orchestration_dialog(&mut self) {
+        self.overlay = Some(Overlay::NewOrchestration {
+            step: 0,
+            name: String::new(),
+            goal: String::new(),
+            error: None,
+        });
+    }
+
+    pub fn create_orchestration(&mut self, name: String, goal: Option<String>) -> String {
+        let id = self.next_id("orch");
+        let raw_cwd = self.active_workspace_dir();
+        let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let orch = Orchestration {
+            id: id.clone(),
+            name: name.clone(),
+            goal: goal.filter(|g| !g.trim().is_empty()),
+            cwd: cwd_str.clone(),
+            created_at: clock_now(),
+            created_epoch_secs: chrono::Utc::now().timestamp(),
+            agents: Vec::new(),
+        };
+        self.orchestrations.push(orch);
+        self.active_orchestration = Some(id.clone());
+        self.orch_selected_agent.insert(id.clone(), 0);
+        self.orch_scroll.insert(id.clone(), 0);
+        self.focus = Focus::Center;
+        self.log_activity(
+            "orchestration",
+            format!("Created orchestration '{name}' ({})", display_path(&cwd)),
+            Tone::Accent,
+            None,
+            None,
+        );
+        self.persist_state(
+            Some("orchestration_created"),
+            Some(json!({"id": id, "name": name, "cwd": cwd_str})),
+        );
+        id
+    }
+
+    pub fn open_rename_orchestration(&mut self, orch_id: &str) {
+        if let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) {
+            self.overlay = Some(Overlay::Rename {
+                target: RenameTarget::Orchestration(orch.id.clone()),
+                value: orch.name.clone(),
+            });
+        }
+    }
+
+    pub fn rename_orchestration(
+        &mut self,
+        orch_id: &str,
+        new_name: &str,
+    ) -> Result<(), konsol_core::CommandError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(konsol_core::CommandError::new(
+                "orchestration name must not be empty",
+            ));
+        }
+        if trimmed.chars().count() > 80 {
+            return Err(konsol_core::CommandError::new(
+                "orchestration name is too long (max 80 characters)",
+            ));
+        }
+        let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+            return Err(konsol_core::CommandError::new("orchestration not found"));
+        };
+        let old_name = orch.name.clone();
+        orch.name = trimmed.to_string();
+        self.log_activity(
+            "orchestration",
+            format!("Renamed orchestration '{old_name}' -> '{trimmed}'"),
+            Tone::Info,
+            None,
+            None,
+        );
+        self.toast(format!("Renamed orchestration to '{trimmed}'"), Tone::Info);
+        self.persist_state(
+            Some("orchestration_renamed"),
+            Some(json!({"id": orch_id, "name": trimmed})),
+        );
+        Ok(())
+    }
+
+    pub fn request_delete_orchestration(&mut self, orch_id: &str) {
+        if self.orchestrations.iter().any(|o| o.id == orch_id) {
+            self.overlay = Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::Orchestration(orch_id.to_string()),
+                confirm_input: String::new(),
+                error: None,
+            });
+        }
+    }
+
+    pub fn request_delete_legacy_task(&mut self, task_id: &str) {
+        if self.tasks.iter().any(|t| t.id == task_id) {
+            self.overlay = Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::LegacyTask(task_id.to_string()),
+                confirm_input: String::new(),
+                error: None,
+            });
+        }
+    }
+
+    /// Remove a legacy/broken standalone task entry from Konsol state.
+    /// NEVER touches files on disk.
+    pub fn delete_legacy_task(&mut self, task_id: &str) {
+        let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) else {
+            return;
+        };
+        let removed = self.tasks.remove(pos);
+        if let Some(tab_id) = removed.tab_id
+            && let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id)
+        {
+            let _ = self.close_tab(ti);
+        }
+        self.log_activity(
+            "task",
+            format!("Removed legacy task '{}' from Konsol", removed.title),
+            Tone::Warning,
+            None,
+            None,
+        );
+        self.toast(
+            format!("Removed '{}' from Konsol (project folder untouched)", removed.title),
+            Tone::Info,
+        );
+        self.persist_state(
+            Some("legacy_task_deleted"),
+            Some(json!({"task_id": task_id, "title": removed.title})),
+        );
+    }
+
+    /// Remove an orchestration from Konsol UI & `~/.konsol/orchestrations/<id>.json`.
+    /// NEVER deletes the user's project workspace directory or files on disk.
+    pub fn delete_orchestration(&mut self, orch_id: &str) {
+        let Some(pos) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        let removed = self.orchestrations.remove(pos);
+        // Stop any running member agent tasks and close their tabs.
+        for member in &removed.agents {
+            if let Some(tid) = &member.task_id {
+                self.pending_commands.push(AppCommand::TaskCancel {
+                    task: tid.clone(),
+                    close_tab: true,
+                    cascade: true,
+                });
+            }
+        }
+        // Clean up per-orchestration UI state maps.
+        self.orch_selected_agent.remove(orch_id);
+        self.orch_selected_field.remove(orch_id);
+        self.orch_tab.remove(orch_id);
+        self.orch_comms_target.remove(orch_id);
+        self.orch_comms_input.remove(orch_id);
+        self.orch_comms_composing.remove(orch_id);
+        self.orch_comms_filter.remove(orch_id);
+        self.orch_scroll.remove(orch_id);
+
+        if self.active_orchestration.as_deref() == Some(orch_id) {
+            self.active_orchestration = self.orchestrations.first().map(|o| o.id.clone());
+        }
+        if let Some(store) = &self.store
+            && let Err(err) = store.delete_orchestration(orch_id)
+        {
+            tracing::warn!("failed to remove orchestration file {orch_id}: {err:#}");
+        }
+        self.log_activity(
+            "orchestration",
+            format!(
+                "Removed orchestration '{}' from Konsol (workspace files untouched)",
+                removed.name
+            ),
+            Tone::Warning,
+            None,
+            None,
+        );
+        self.toast(
+            format!(
+                "Removed '{}' from Konsol (project folder untouched)",
+                removed.name
+            ),
+            Tone::Info,
+        );
+        self.persist_state(
+            Some("orchestration_deleted"),
+            Some(json!({"id": orch_id, "name": removed.name})),
+        );
+    }
+
+    pub fn select_orchestration(&mut self, orch_id: &str) {
+        if self.orchestrations.iter().any(|o| o.id == orch_id) {
+            self.active_orchestration = Some(orch_id.to_string());
+            self.focus = Focus::Center;
+        }
+    }
+
+    pub fn open_orch_add_agent(&mut self, orch_id: &str) {
+        let agents = self.orchestration_agents();
+        if agents.is_empty() {
+            self.toast("No agent presets configured", Tone::Warning);
+            return;
+        }
+        self.overlay = Some(Overlay::OrchAddAgent {
+            orch_id: orch_id.to_string(),
+            selected: 0,
+            agents,
+        });
+    }
+
+    pub fn add_agent_to_orchestration(&mut self, orch_id: &str, agent_name: &str) -> Option<String> {
+        let idx = self.orchestrations.iter().position(|o| o.id == orch_id)?;
+        let existing_count = self.orchestrations[idx].agents.len();
+        let in_git = self.in_git_repo(Path::new(&self.orchestrations[idx].cwd));
+        // Cycle sensible default roles as the user adds agents (Implementation -> Research -> Review -> Test -> Planning).
+        let default_assignment = match existing_count % 5 {
+            0 => AgentAssignment::Implementation,
+            1 => AgentAssignment::Research,
+            2 => AgentAssignment::Review,
+            3 => AgentAssignment::Test,
+            _ => AgentAssignment::Planning,
+        };
+        let worktree = in_git && default_assignment.default_worktree();
+        let agent_id = self.next_id("oa");
+        let member = OrchestrationAgent {
+            id: agent_id.clone(),
+            agent: agent_name.to_string(),
+            assignment: default_assignment,
+            model: None,
+            effort: EffortLevel::Default,
+            worktree,
+            runtime: RuntimeKind::Pty,
+            task_id: None,
+            tab_id: None,
+            added_at: clock_now(),
+        };
+        self.orchestrations[idx].agents.push(member);
+        let new_sel = self.orchestrations[idx].agents.len().saturating_sub(1);
+        self.orch_selected_agent.insert(orch_id.to_string(), new_sel);
+        let orch_name = self.orchestrations[idx].name.clone();
+        self.log_activity(
+            "orchestration",
+            format!("Added '{agent_name}' to '{orch_name}'"),
+            Tone::Info,
+            None,
+            None,
+        );
+        self.persist_state(
+            Some("orchestration_agent_added"),
+            Some(json!({"orch_id": orch_id, "agent_id": agent_id, "agent": agent_name})),
+        );
+        Some(agent_id)
+    }
+
+    pub fn open_orch_role_picker(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let (selected, custom_title, custom_instructions) = match &member.assignment {
+            AgentAssignment::Lead => (0, String::new(), String::new()),
+            AgentAssignment::Implementation => (1, String::new(), String::new()),
+            AgentAssignment::Research => (2, String::new(), String::new()),
+            AgentAssignment::Planning => (3, String::new(), String::new()),
+            AgentAssignment::Test => (4, String::new(), String::new()),
+            AgentAssignment::Review => (5, String::new(), String::new()),
+            AgentAssignment::Custom {
+                title,
+                instructions,
+            } => (6, title.clone(), instructions.clone()),
+        };
+        self.overlay = Some(Overlay::OrchRolePicker {
+            orch_id: orch_id.to_string(),
+            agent_id: agent_id.to_string(),
+            selected,
+            custom_mode: false,
+            custom_field: 0,
+            custom_title,
+            custom_instructions,
+            error: None,
+        });
+    }
+
+    pub fn apply_orch_role(&mut self, orch_id: &str, agent_id: &str, assignment: AgentAssignment) {
+        let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        let in_git = self.in_git_repo(Path::new(&self.orchestrations[oidx].cwd));
+        let Some(member) = self.orchestrations[oidx]
+            .agents
+            .iter_mut()
+            .find(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        let role_title = assignment.title().to_string();
+        let agent_name = member.agent.clone();
+        let started = member.task_id.is_some();
+        if !started {
+            member.worktree = in_git && assignment.default_worktree();
+        }
+        member.assignment = assignment.clone();
+        let maybe_task_id = member.task_id.clone();
+
+        if let Some(tid) = maybe_task_id {
+            if let Some(task) = self.tasks.iter_mut().find(|t| t.id == tid) {
+                task.role = Some(assignment.to_task_role());
+                task.note = Some(format!("Role: {role_title}"));
+                task.updated_at = clock_now();
+            }
+            // Also notify running agent of updated role instructions via task_send.
+            let update_msg = format!(
+                "[konsol] Your assigned Task & Role was updated to: {role_title}.\n{}",
+                assignment.instructions()
+            );
+            self.pending_commands.push(AppCommand::TaskSend {
+                task: tid,
+                text: update_msg,
+                submit: true,
+                mode: konsol_core::SendMode::Auto,
+            });
+        }
+        self.toast(
+            format!("{agent_name} → Task & Role: {role_title}"),
+            Tone::Info,
+        );
+        self.persist_state(
+            Some("orchestration_role_updated"),
+            Some(json!({"orch_id": orch_id, "agent_id": agent_id, "role": role_title})),
+        );
+    }
+
+    /// Kick off non-blocking background model discovery for the main configured
+    /// coding-agent presets so the Model picker opens with live models already cached.
+    pub fn prewarm_models(&mut self) {
+        let agents = self.orchestration_agents();
+        for agent in agents {
+            self.trigger_model_discovery(&agent, false);
+        }
+    }
+
+    /// Spawn a background task to dynamically discover live models for `agent_name`
+    /// (`opencode models`, `~/.codex/models_cache.json`, `agy models`, Claude aliases + settings).
+    pub fn trigger_model_discovery(&mut self, agent_name: &str, force: bool) {
+        if !force && self.discovered_models.contains_key(agent_name) {
+            return;
+        }
+        if !self.discovering_models.insert(agent_name.to_string()) {
+            return;
+        }
+        let configured_cmd = self
+            .cfg
+            .agents
+            .get(agent_name)
+            .map(|p| p.command.clone())
+            .unwrap_or_else(|| agent_name.to_string());
+        let resolved_cmd = self.resolve_agent_command(agent_name, &configured_cmd);
+        let agent = agent_name.to_string();
+        let signal_tx = self.signal_tx.clone();
+        tokio::spawn(async move {
+            let discovered = crate::models::discover_models(&agent, &resolved_cmd).await;
+            let _ = signal_tx.send(AppSignal::ModelsDiscovered {
+                agent,
+                models: discovered.models,
+                source: discovered.source,
+            });
+        });
+    }
+
+    /// Assemble the current model list for an agent (`default` + live discovered
+    /// or config/fallback models + current custom value if set).
+    pub fn models_for_agent(&self, agent_name: &str, current: Option<&str>) -> (Vec<String>, String) {
+        let mut models = vec!["default".to_string()];
+        let source = if let Some((live, src)) = self.discovered_models.get(agent_name) {
+            for m in live {
+                if !models.contains(m) {
+                    models.push(m.clone());
+                }
+            }
+            src.clone()
+        } else {
+            let configured = self
+                .cfg
+                .agents
+                .get(agent_name)
+                .map(|p| p.models.as_slice())
+                .unwrap_or(&[]);
+            let fallback: Vec<String> = if configured.is_empty() {
+                crate::config::default_models_for_agent(agent_name)
+            } else {
+                configured.to_vec()
+            };
+            for m in fallback {
+                if !models.contains(&m) {
+                    models.push(m);
+                }
+            }
+            "defaults (loading live…)".to_string()
+        };
+        if let Some(cur) = current
+            && !cur.trim().is_empty()
+            && !models.iter().any(|x| x == cur)
+        {
+            models.push(cur.to_string());
+        }
+        (models, source)
+    }
+
+    pub fn open_orch_model_picker(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let agent_name = member.agent.clone();
+        let cur_model = member.model.clone();
+        let needs_fetch = !self.discovered_models.contains_key(&agent_name);
+        if needs_fetch {
+            self.trigger_model_discovery(&agent_name, false);
+        }
+        let (models, source) = self.models_for_agent(&agent_name, cur_model.as_deref());
+        let selected = cur_model
+            .as_deref()
+            .and_then(|m| models.iter().position(|x| x == m))
+            .unwrap_or(0);
+        let custom_value = cur_model.unwrap_or_default();
+        let loading = self.discovering_models.contains(&agent_name);
+        self.overlay = Some(Overlay::OrchModelPicker {
+            orch_id: orch_id.to_string(),
+            agent_id: agent_id.to_string(),
+            agent_name,
+            selected,
+            models,
+            filter: String::new(),
+            source,
+            loading,
+            custom_mode: false,
+            custom_value,
+        });
+    }
+
+    pub fn apply_orch_model(&mut self, orch_id: &str, agent_id: &str, model: Option<String>) {
+        let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter_mut().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let cleaned = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty() && m != "default");
+        let label = cleaned.clone().unwrap_or_else(|| "default".to_string());
+        let agent_name = member.agent.clone();
+        member.model = cleaned;
+        self.toast(format!("{agent_name} → Model: {label}"), Tone::Info);
+        self.persist_state(
+            Some("orchestration_model_updated"),
+            Some(json!({"orch_id": orch_id, "agent_id": agent_id, "model": label})),
+        );
+    }
+
+    pub fn open_orch_effort_picker(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let selected = EffortLevel::ALL
+            .iter()
+            .position(|e| *e == member.effort)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::OrchEffortPicker {
+            orch_id: orch_id.to_string(),
+            agent_id: agent_id.to_string(),
+            selected,
+        });
+    }
+
+    pub fn apply_orch_effort(&mut self, orch_id: &str, agent_id: &str, effort: EffortLevel) {
+        let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(member) = orch.agents.iter_mut().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let agent_name = member.agent.clone();
+        member.effort = effort;
+        self.toast(
+            format!("{agent_name} → Effort: {}", effort.label()),
+            Tone::Info,
+        );
+        self.persist_state(
+            Some("orchestration_effort_updated"),
+            Some(json!({"orch_id": orch_id, "agent_id": agent_id, "effort": effort.as_str()})),
+        );
+    }
+
+    pub fn toggle_orch_runtime(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(aidx) = self.orchestrations[oidx]
+            .agents
+            .iter()
+            .position(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        if self.orchestrations[oidx].agents[aidx].tab_id.is_some() {
+            self.toast(
+                "Runtime (PTY/ACP) can only be changed before starting the agent",
+                Tone::Warning,
+            );
+            return;
+        }
+        let agent_name = self.orchestrations[oidx].agents[aidx].agent.clone();
+        let has_acp = self
+            .cfg
+            .agents
+            .get(&agent_name)
+            .and_then(|p| p.acp_command.as_deref())
+            .is_some_and(|c| !c.trim().is_empty());
+        let next = match self.orchestrations[oidx].agents[aidx].runtime {
+            RuntimeKind::Pty => {
+                if has_acp {
+                    RuntimeKind::Acp
+                } else {
+                    self.toast(
+                        format!("{agent_name} has no ACP adapter configured; staying on PTY"),
+                        Tone::Warning,
+                    );
+                    return;
+                }
+            }
+            RuntimeKind::Acp => RuntimeKind::Auto,
+            RuntimeKind::Auto => RuntimeKind::Pty,
+        };
+        self.orchestrations[oidx].agents[aidx].runtime = next;
+        self.toast(
+            format!("{agent_name} → Runtime: {}", next.as_str()),
+            Tone::Info,
+        );
+        self.persist_state(None, None);
+    }
+
+    pub fn toggle_orch_worktree(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        if !self.in_git_repo(Path::new(&self.orchestrations[oidx].cwd)) {
+            self.toast("Workspace is not a git repository", Tone::Warning);
+            return;
+        }
+        let Some(member) = self.orchestrations[oidx]
+            .agents
+            .iter_mut()
+            .find(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        if member.tab_id.is_some() {
+            self.toast(
+                "Worktree mode can only be toggled before starting the agent",
+                Tone::Warning,
+            );
+            return;
+        }
+        member.worktree = !member.worktree;
+        let state = if member.worktree { "isolated" } else { "shared" };
+        let name = member.agent.clone();
+        self.toast(format!("{name} → Worktree: {state}"), Tone::Info);
+        self.persist_state(None, None);
+    }
+
+    /// Start an orchestration agent (or jump to its tab if already running).
+    pub fn start_or_open_orch_agent(&mut self, orch_id: &str, agent_id: &str, activate: bool) {
+        let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(aidx) = self.orchestrations[oidx]
+            .agents
+            .iter()
+            .position(|a| a.id == agent_id)
+        else {
+            return;
+        };
+
+        // If already running with an open tab, jump straight to that tab.
+        if let Some(tab_id) = self.orchestrations[oidx].agents[aidx].tab_id.clone()
+            && let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id)
+        {
+            self.active_orchestration = None;
+            self.select_tab(ti);
+            self.focus = Focus::Center;
+            return;
+        }
+
+        let orch_name = self.orchestrations[oidx].name.clone();
+        let orch_goal = self.orchestrations[oidx].goal.clone();
+        let orch_cwd = self.orchestrations[oidx].cwd.clone();
+        if !Path::new(&orch_cwd).is_dir() {
+            self.toast(
+                format!("Workspace directory no longer exists: {orch_cwd}"),
+                Tone::Danger,
+            );
+            return;
+        }
+        let member = self.orchestrations[oidx].agents[aidx].clone();
+
+        let mut prompt = format!(
+            "Orchestration: \"{orch_name}\" (id: {orch_id})\nTask & Role: {}\n\n{}",
+            member.assignment.title(),
+            member.assignment.instructions()
+        );
+        if let Some(goal) = orch_goal.filter(|g| !g.trim().is_empty()) {
+            prompt.push_str(&format!("\n\nOrchestration Goal:\n{goal}"));
+        }
+        // Always share the live Team Roster with EVERY orchestration agent so
+        // teammates know who else is working alongside them and can communicate
+        // directly over Konsol MCP (`message_send` / `message_inbox`).
+        let teammates: Vec<String> = self.orchestrations[oidx]
+            .agents
+            .iter()
+            .filter(|other| other.id != member.id)
+            .map(|other| {
+                let status_part = other
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .map(|t| format!("status={} task_id={}", t.status.label(), t.id))
+                    .unwrap_or_else(|| "status=not_started".to_string());
+                let model_part = other.model.as_deref().unwrap_or("default");
+                format!(
+                    "- {} · Role: {} · model={} · effort={} · worktree={} · {}",
+                    other.agent,
+                    other.assignment.title(),
+                    model_part,
+                    other.effort.label(),
+                    if other.worktree { "isolated" } else { "shared" },
+                    status_part
+                )
+            })
+            .collect();
+        if !teammates.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nOrchestration Team Roster:\n{}",
+                teammates.join("\n")
+            ));
+            if matches!(member.assignment, AgentAssignment::Lead) {
+                prompt.push_str(&format!(
+                    "\n\nTeam Coordination (Lead): Use Konsol MCP tools `task_list`, `task_send`, `delegate_task`, `task_wait`, `message_send` (to a teammate's task_id/name or `{orch_id}` for team broadcast with `deliver: true`), `message_inbox`, `git_diff`, and `worktree_merge`."
+                ));
+            } else {
+                prompt.push_str(&format!(
+                    "\n\nTeam Communication: Share important findings, blockers, or handoffs with teammates via Konsol MCP `message_send {{ \"to\": \"{orch_id}\", \"message\": \"...\", \"deliver\": true }}` (or address a specific teammate by name/role/task_id), check `message_inbox`, and call `task_complete` when done."
+                ));
+            }
+        }
+        let title = format!("{} · {}", member.agent, member.assignment.title());
+        let spec = TaskSpec {
+            title,
+            prompt: Some(prompt),
+            agent: Some(member.agent.clone()),
+            command: None,
+            cwd: Some(orch_cwd),
+            worktree: member.worktree,
+            base: None,
+            activate: Some(activate),
+            parent: Some(orch_id.to_string()),
+            role: Some(member.assignment.to_task_role()),
+            scope: None,
+            depends_on: Vec::new(),
+            verify_cmd: None,
+            max_verify_retries: None,
+            permission_policy: Some(member.assignment.to_task_role().default_permission_policy()),
+            runtime: Some(member.runtime),
+            model: member.model.clone(),
+            effort: member.effort,
+            orchestration_id: Some(format!("{orch_id}:{agent_id}")),
+        };
+        if activate {
+            self.active_orchestration = None;
+        }
+        self.pending_commands
+            .push(AppCommand::TaskCreate { spec, activate });
+    }
+
+    pub fn start_all_orch_agents(&mut self, orch_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let to_start: Vec<String> = orch
+            .agents
+            .iter()
+            .filter(|a| a.tab_id.is_none())
+            .map(|a| a.id.clone())
+            .collect();
+        if to_start.is_empty() {
+            self.toast("All agents in this orchestration are already started", Tone::Info);
+            return;
+        }
+        let count = to_start.len();
+        for aid in to_start {
+            self.start_or_open_orch_agent(orch_id, &aid, false);
+        }
+        self.toast(format!("Starting {count} agent(s)…"), Tone::Success);
+    }
+
+    pub fn stop_all_orch_agents(&mut self, orch_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let task_ids: Vec<String> = orch
+            .agents
+            .iter()
+            .filter_map(|a| a.task_id.clone())
+            .collect();
+        let mut count = 0usize;
+        for tid in task_ids {
+            if self
+                .tasks
+                .iter()
+                .any(|t| t.id == tid && !t.status.is_terminal())
+            {
+                self.pending_commands.push(AppCommand::TaskCancel {
+                    task: tid,
+                    close_tab: false,
+                    cascade: true,
+                });
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.toast("No running agents to stop", Tone::Muted);
+        } else {
+            self.toast(format!("Stopping {count} running agent(s)"), Tone::Warning);
+        }
+    }
+
+    pub fn open_orch_shell(&mut self, orch_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        let cwd = orch.cwd.clone();
+        if !Path::new(&cwd).is_dir() {
+            self.toast(
+                format!("Workspace directory no longer exists: {cwd}"),
+                Tone::Danger,
+            );
+            return;
+        }
+        let title = format!("{} shell", orch.name);
+        self.active_orchestration = None;
+        self.pending_commands.push(AppCommand::TabCreate {
+            spec: konsol_core::TabSpec {
+                title: Some(title),
+                command: None,
+                agent: Some("shell".to_string()),
+                cwd: Some(cwd),
+            },
+            activate: true,
+        });
+    }
+
+    pub fn remove_orch_agent(&mut self, orch_id: &str, agent_id: &str) {
+        let Some(oidx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        let Some(aidx) = self.orchestrations[oidx]
+            .agents
+            .iter()
+            .position(|a| a.id == agent_id)
+        else {
+            return;
+        };
+        let removed = self.orchestrations[oidx].agents.remove(aidx);
+        if let Some(tid) = removed.task_id {
+            self.pending_commands.push(AppCommand::TaskCancel {
+                task: tid,
+                close_tab: true,
+                cascade: true,
+            });
+        }
+        let len = self.orchestrations[oidx].agents.len();
+        let sel = self
+            .orch_selected_agent
+            .get(orch_id)
+            .copied()
+            .unwrap_or(0)
+            .min(len.saturating_sub(1));
+        self.orch_selected_agent.insert(orch_id.to_string(), sel);
+        self.toast(format!("Removed '{}' from orchestration", removed.agent), Tone::Muted);
+        self.persist_state(
+            Some("orchestration_agent_removed"),
+            Some(json!({"orch_id": orch_id, "agent_id": agent_id})),
+        );
+    }
+
+    /// Link a newly created `Task` back to its `OrchestrationAgent` slot when
+    /// `spec.orchestration_id` has the form `"<orch_id>:<agent_id>"`.
+    pub fn link_task_to_orchestration(
+        &mut self,
+        orch_binding: &str,
+        task_id: &str,
+        tab_id: &str,
+    ) {
+        let Some((orch_id, agent_id)) = orch_binding.split_once(':') else {
+            return;
+        };
+        if let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id)
+            && let Some(member) = orch.agents.iter_mut().find(|a| a.id == agent_id)
+        {
+            member.task_id = Some(task_id.to_string());
+            member.tab_id = Some(tab_id.to_string());
+        }
+    }
+
+    /// Handle keyboard shortcuts when the center pane displays an Orchestration screen.
+    pub fn handle_orchestration_key(&mut self, key: KeyEvent) {
+        let Some(orch_id) = self.active_orchestration.clone() else {
+            return;
+        };
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            self.active_orchestration = None;
+            return;
+        };
+        let len = orch.agents.len();
+        let cur_sel = self
+            .orch_selected_agent
+            .get(&orch_id)
+            .copied()
+            .unwrap_or(0)
+            .min(len.saturating_sub(1));
+        let cur_field = self
+            .orch_selected_field
+            .get(&orch_id)
+            .copied()
+            .unwrap_or(0)
+            .min(6);
+        let selected_agent_id = orch.agents.get(cur_sel).map(|a| a.id.clone());
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            return;
+        }
+        let active_tab = self
+            .orch_tab
+            .get(&orch_id)
+            .copied()
+            .unwrap_or(OrchestrationTab::Overview);
+        if active_tab == OrchestrationTab::Comms {
+            self.handle_orchestration_comms_key(&orch_id, key);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('1') => {
+                self.orch_tab.insert(orch_id, OrchestrationTab::Overview);
+            }
+            KeyCode::Char('2') | KeyCode::Char('C') => {
+                self.orch_tab.insert(orch_id.clone(), OrchestrationTab::Comms);
+                self.orch_scroll.insert(orch_id, 0);
+            }
+            KeyCode::Char('n') | KeyCode::Char('R') => {
+                self.open_rename_orchestration(&orch_id);
+            }
+            KeyCode::Char('v') => {
+                if let Some(aid) = selected_agent_id {
+                    self.orch_selected_field.insert(orch_id.clone(), 4);
+                    self.toggle_orch_runtime(&orch_id, &aid);
+                }
+            }
+            KeyCode::Char('a') | KeyCode::Char('+') => self.open_orch_add_agent(&orch_id),
+            KeyCode::Char('g') => {
+                let value = orch.goal.clone().unwrap_or_default();
+                self.overlay = Some(Overlay::OrchEditGoal { orch_id, value });
+            }
+            KeyCode::Char('s') => self.start_all_orch_agents(&orch_id),
+            KeyCode::Char('S') => self.stop_all_orch_agents(&orch_id),
+            KeyCode::Char('c') => self.open_orch_shell(&orch_id),
+            KeyCode::Char('X') => self.request_delete_orchestration(&orch_id),
+            // Clean 2D table navigation:
+            // ↑/↓ (k/j) always switch agents (preserving focused column).
+            // ←/→ (h/l) and Tab/BackTab cycle the 7 interactive columns:
+            //   0=Role, 1=Model, 2=Effort, 3=Worktree, 4=Mode, 5=Start/Open, 6=Remove
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if len > 0 => {
+                let next_field = (cur_field + 1) % 7;
+                self.orch_selected_field.insert(orch_id, next_field);
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') if len > 0 => {
+                let next_field = if cur_field == 0 { 6 } else { cur_field - 1 };
+                self.orch_selected_field.insert(orch_id, next_field);
+            }
+            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                let next_agent = (cur_sel + 1) % len;
+                self.orch_selected_agent.insert(orch_id, next_agent);
+            }
+            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                let prev_agent = if cur_sel == 0 { len - 1 } else { cur_sel - 1 };
+                self.orch_selected_agent.insert(orch_id, prev_agent);
+            }
+            KeyCode::Char('r') => {
+                if let Some(aid) = selected_agent_id {
+                    self.orch_selected_field.insert(orch_id.clone(), 0);
+                    self.open_orch_role_picker(&orch_id, &aid);
+                }
+            }
+            KeyCode::Char('m') => {
+                if let Some(aid) = selected_agent_id {
+                    self.orch_selected_field.insert(orch_id.clone(), 1);
+                    self.open_orch_model_picker(&orch_id, &aid);
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(aid) = selected_agent_id {
+                    self.orch_selected_field.insert(orch_id.clone(), 2);
+                    self.open_orch_effort_picker(&orch_id, &aid);
+                }
+            }
+            KeyCode::Char('w') => {
+                if let Some(aid) = selected_agent_id {
+                    self.orch_selected_field.insert(orch_id.clone(), 3);
+                    self.toggle_orch_worktree(&orch_id, &aid);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(aid) = selected_agent_id {
+                    match cur_field {
+                        0 => self.open_orch_role_picker(&orch_id, &aid),
+                        1 => self.open_orch_model_picker(&orch_id, &aid),
+                        2 => self.open_orch_effort_picker(&orch_id, &aid),
+                        3 => self.toggle_orch_worktree(&orch_id, &aid),
+                        4 => self.toggle_orch_runtime(&orch_id, &aid),
+                        5 => self.start_or_open_orch_agent(&orch_id, &aid, true),
+                        6 => self.remove_orch_agent(&orch_id, &aid),
+                        _ => self.start_or_open_orch_agent(&orch_id, &aid, true),
+                    }
+                } else {
+                    self.open_orch_add_agent(&orch_id);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(aid) = selected_agent_id {
+                    self.remove_orch_agent(&orch_id, &aid);
+                }
+            }
+            KeyCode::PageUp => {
+                let cur = self.orch_scroll.get(&orch_id).copied().unwrap_or(0);
+                self.orch_scroll.insert(orch_id, cur.saturating_sub(6));
+            }
+            KeyCode::PageDown => {
+                let cur = self.orch_scroll.get(&orch_id).copied().unwrap_or(0);
+                self.orch_scroll.insert(orch_id, cur.saturating_add(6));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_orchestration_comms_key(&mut self, orch_id: &str, key: KeyEvent) {
+        let composing = self.orch_comms_composing.get(orch_id).copied().unwrap_or(false);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if composing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.orch_comms_composing.insert(orch_id.to_string(), false);
+                }
+                KeyCode::Tab => {
+                    self.cycle_orch_comms_target(orch_id);
+                }
+                KeyCode::Enter => {
+                    self.send_orch_comms_message(orch_id);
+                }
+                KeyCode::Backspace => {
+                    if let Some(buf) = self.orch_comms_input.get_mut(orch_id) {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char(c) if !alt => {
+                    let buf = self.orch_comms_input.entry(orch_id.to_string()).or_default();
+                    if buf.chars().count() < 4000 {
+                        buf.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char('1') | KeyCode::Char('C') | KeyCode::Esc => {
+                self.orch_tab
+                    .insert(orch_id.to_string(), OrchestrationTab::Overview);
+                self.orch_scroll.insert(orch_id.to_string(), 0);
+            }
+            KeyCode::Char('f') => {
+                let cur = self
+                    .orch_comms_filter
+                    .get(orch_id)
+                    .copied()
+                    .unwrap_or(CommsFilter::All);
+                let next = match cur {
+                    CommsFilter::All => CommsFilter::Direct,
+                    CommsFilter::Direct => CommsFilter::Broadcast,
+                    CommsFilter::Broadcast => CommsFilter::All,
+                };
+                self.orch_comms_filter.insert(orch_id.to_string(), next);
+                self.orch_scroll.insert(orch_id.to_string(), 0);
+            }
+            KeyCode::Tab => self.cycle_orch_comms_target(orch_id),
+            KeyCode::Char('i') | KeyCode::Enter => {
+                self.orch_comms_composing.insert(orch_id.to_string(), true);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let cur = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
+                self.orch_scroll
+                    .insert(orch_id.to_string(), cur.saturating_add(2));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let cur = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
+                self.orch_scroll
+                    .insert(orch_id.to_string(), cur.saturating_sub(2));
+            }
+            KeyCode::PageUp => {
+                let cur = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
+                self.orch_scroll
+                    .insert(orch_id.to_string(), cur.saturating_add(8));
+            }
+            KeyCode::PageDown => {
+                let cur = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
+                self.orch_scroll
+                    .insert(orch_id.to_string(), cur.saturating_sub(8));
+            }
+            KeyCode::End => {
+                self.orch_scroll.insert(orch_id.to_string(), 0);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cycle_orch_comms_target(&mut self, orch_id: &str) {
+        let count = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| o.agents.len() + 1) // 0 = Team Broadcast, 1..=N = specific agent
+            .unwrap_or(1);
+        let cur = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        let next = (cur + 1) % count.max(1);
+        self.orch_comms_target.insert(orch_id.to_string(), next);
+    }
+
+    pub fn send_orch_comms_message(&mut self, orch_id: &str) {
+        let text = self
+            .orch_comms_input
+            .get_mut(orch_id)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        let target_id = if target_idx == 0 {
+            orch_id.to_string()
+        } else {
+            self.orchestrations
+                .iter()
+                .find(|o| o.id == orch_id)
+                .and_then(|o| o.agents.get(target_idx - 1))
+                .and_then(|m| m.task_id.clone().or_else(|| Some(m.agent.clone())))
+                .unwrap_or_else(|| orch_id.to_string())
+        };
+        let has_live_tab = if target_id == orch_id {
+            true
+        } else {
+            self.tasks
+                .iter()
+                .find(|t| t.id == target_id)
+                .and_then(|t| t.tab_id.as_deref())
+                .is_some_and(|tid| self.tabs.iter().any(|tab| tab.id == tid && tab.terminal.is_alive()))
+        };
+        self.pending_commands.push(AppCommand::MessageSend {
+            from: Some("you".to_string()),
+            to: target_id,
+            message: trimmed,
+            deliver: has_live_tab,
+        });
+        self.orch_scroll.insert(orch_id.to_string(), 0);
+    }
+
+    /// Handle a click inside the center Orchestration UI.
+    pub fn handle_orchestration_click(&mut self, token: &str) -> bool {
+        let Some(orch_id) = self.active_orchestration.clone() else {
+            return false;
+        };
+        match token {
+            "@orch:tab:overview" => {
+                self.orch_tab
+                    .insert(orch_id.clone(), OrchestrationTab::Overview);
+                self.orch_comms_composing.insert(orch_id.clone(), false);
+                self.orch_scroll.insert(orch_id, 0);
+                true
+            }
+            "@orch:tab:comms" => {
+                self.orch_tab
+                    .insert(orch_id.clone(), OrchestrationTab::Comms);
+                self.orch_scroll.insert(orch_id, 0);
+                true
+            }
+            "@orch:comms:target" => {
+                self.cycle_orch_comms_target(&orch_id);
+                true
+            }
+            "@orch:comms:compose" => {
+                self.orch_comms_composing.insert(orch_id, true);
+                true
+            }
+            "@orch:comms:send" => {
+                self.send_orch_comms_message(&orch_id);
+                true
+            }
+            "@orch:comms:filter:all" => {
+                self.orch_comms_filter
+                    .insert(orch_id.clone(), CommsFilter::All);
+                self.orch_scroll.insert(orch_id, 0);
+                true
+            }
+            "@orch:comms:filter:direct" => {
+                self.orch_comms_filter
+                    .insert(orch_id.clone(), CommsFilter::Direct);
+                self.orch_scroll.insert(orch_id, 0);
+                true
+            }
+            "@orch:comms:filter:broadcast" => {
+                self.orch_comms_filter
+                    .insert(orch_id.clone(), CommsFilter::Broadcast);
+                self.orch_scroll.insert(orch_id, 0);
+                true
+            }
+            "@orch:rename" => {
+                self.open_rename_orchestration(&orch_id);
+                true
+            }
+            "@orch:delete" => {
+                self.request_delete_orchestration(&orch_id);
+                true
+            }
+            "@orch:add-agent" => {
+                self.open_orch_add_agent(&orch_id);
+                true
+            }
+            "@orch:start-all" => {
+                self.start_all_orch_agents(&orch_id);
+                true
+            }
+            "@orch:stop-all" => {
+                self.stop_all_orch_agents(&orch_id);
+                true
+            }
+            "@orch:goal" => {
+                let value = self
+                    .orchestrations
+                    .iter()
+                    .find(|o| o.id == orch_id)
+                    .and_then(|o| o.goal.clone())
+                    .unwrap_or_default();
+                self.overlay = Some(Overlay::OrchEditGoal { orch_id, value });
+                true
+            }
+            "@orch:shell" => {
+                self.open_orch_shell(&orch_id);
+                true
+            }
+            _ => {
+                if let Some(idx) = token
+                    .strip_prefix("@orch:comms:target:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.orch_comms_target.insert(orch_id, idx);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:select:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:role:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 0);
+                    self.open_orch_role_picker(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:model:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 1);
+                    self.open_orch_model_picker(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:effort:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 2);
+                    self.open_orch_effort_picker(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:worktree:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 3);
+                    self.toggle_orch_worktree(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:runtime:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 4);
+                    self.toggle_orch_runtime(&orch_id, aid);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:start:") {
+                    self.select_orch_agent_by_id(&orch_id, aid);
+                    self.orch_selected_field.insert(orch_id.clone(), 5);
+                    self.start_or_open_orch_agent(&orch_id, aid, true);
+                    true
+                } else if let Some(aid) = token.strip_prefix("@oa:remove:") {
+                    self.remove_orch_agent(&orch_id, aid);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn select_orch_agent_by_id(&mut self, orch_id: &str, agent_id: &str) {
+        if let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id)
+            && let Some(pos) = orch.agents.iter().position(|a| a.id == agent_id)
+        {
+            self.orch_selected_agent.insert(orch_id.to_string(), pos);
+        }
+    }
+
+    /// Build left-panel navigation entries for all Orchestrations.
+    pub fn build_nav_orchestrations(&self) -> Vec<NavOrch<'_>> {
+        let active_tab_id = self.tabs.get(self.active).map(|t| t.id.as_str());
+        self.orchestrations
+            .iter()
+            .map(|orch| {
+                let mut running_count = 0usize;
+                let agents: Vec<NavOrchAgent<'_>> = orch
+                    .agents
+                    .iter()
+                    .map(|member| {
+                        let task = member
+                            .task_id
+                            .as_deref()
+                            .and_then(|tid| self.tasks.iter().find(|t| t.id == tid));
+                        let status = task.map(|t| t.status);
+                        if matches!(
+                            status,
+                            Some(TaskStatus::Starting | TaskStatus::Working | TaskStatus::Waiting)
+                        ) {
+                            running_count += 1;
+                        }
+                        let open_tab = member
+                            .tab_id
+                            .as_deref()
+                            .filter(|tid| self.tabs.iter().any(|t| t.id == *tid));
+                        NavOrchAgent {
+                            agent_id: member.id.as_str(),
+                            agent: member.agent.as_str(),
+                            role_title: member.assignment.title(),
+                            status,
+                            tab_id: open_tab,
+                            active: self.active_orchestration.is_none()
+                                && open_tab.is_some()
+                                && open_tab == active_tab_id,
+                        }
+                    })
+                    .collect();
+                NavOrch {
+                    orch_id: orch.id.as_str(),
+                    name: orch.name.as_str(),
+                    active: self.active_orchestration.as_deref() == Some(orch.id.as_str()),
+                    running_count,
+                    total_agents: orch.agents.len(),
+                    agents,
+                }
+            })
+            .collect()
+    }
+
+    fn resolve_comms_party(
+        &self,
+        orch: &Orchestration,
+        raw: &str,
+    ) -> (String, Tone) {
+        if raw == "you" || raw == "user" {
+            return ("you".to_string(), Tone::Accent);
+        }
+        if raw == "*" || raw == orch.id {
+            return ("* Team Broadcast".to_string(), Tone::Info);
+        }
+        if raw == "orchestrator" {
+            return ("orchestrator".to_string(), Tone::Warning);
+        }
+        if let Some(member) = orch
+            .agents
+            .iter()
+            .find(|m| m.task_id.as_deref() == Some(raw) || m.id == raw)
+        {
+            return (
+                format!("{} · {}", member.agent, member.assignment.title()),
+                member.assignment.tone(),
+            );
+        }
+        if let Some(task) = self.tasks.iter().find(|t| t.id == raw) {
+            return (task.title.clone(), Tone::Info);
+        }
+        (raw.to_string(), Tone::Neutral)
+    }
+
+    /// Compute live stats and build the [`OrchestrationView`] for the active
+    /// orchestration screen.
+    pub fn build_active_orchestration_view<'a>(
+        &'a self,
+        cwd_storage: &'a mut String,
+        target_label_storage: &'a mut String,
+    ) -> Option<OrchestrationView<'a>> {
+        let orch_id = self.active_orchestration.as_deref()?;
+        let orch = self.orchestrations.iter().find(|o| o.id == orch_id)?;
+        *cwd_storage = display_path(Path::new(&orch.cwd));
+        let in_git_repo = self.in_git_repo(Path::new(&orch.cwd));
+        let active_tab = self
+            .orch_tab
+            .get(orch_id)
+            .copied()
+            .unwrap_or(OrchestrationTab::Overview);
+        let selected_idx = self
+            .orch_selected_agent
+            .get(orch_id)
+            .copied()
+            .unwrap_or(0)
+            .min(orch.agents.len().saturating_sub(1));
+        let selected_field = self
+            .orch_selected_field
+            .get(orch_id)
+            .copied()
+            .unwrap_or(0)
+            .min(6);
+        let scroll = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
+        let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        *target_label_storage = if target_idx == 0 {
+            "* All agents (broadcast)".to_string()
+        } else if let Some(m) = orch.agents.get(target_idx - 1) {
+            format!("{} · {}", m.agent, m.assignment.title())
+        } else {
+            "* All agents (broadcast)".to_string()
+        };
+        let comms_input = self
+            .orch_comms_input
+            .get(orch_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let comms_composing = self.orch_comms_composing.get(orch_id).copied().unwrap_or(false);
+
+        let now_secs = chrono::Utc::now().timestamp();
+        let elapsed_secs = if orch.created_epoch_secs > 0 {
+            now_secs.saturating_sub(orch.created_epoch_secs) as u64
+        } else {
+            0
+        };
+
+        let mut stats = OrchestrationStats {
+            total_agents: orch.agents.len(),
+            elapsed_secs,
+            ..Default::default()
+        };
+        let mut member_task_ids: Vec<&str> = Vec::new();
+        let mut cards = Vec::with_capacity(orch.agents.len());
+
+        for (i, member) in orch.agents.iter().enumerate() {
+            let task = member
+                .task_id
+                .as_deref()
+                .and_then(|tid| self.tasks.iter().find(|t| t.id == tid));
+            let open_tab = member
+                .tab_id
+                .as_deref()
+                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid));
+            let status = task.map(|t| t.status);
+            match status {
+                Some(TaskStatus::Starting | TaskStatus::Working) => stats.running += 1,
+                Some(TaskStatus::Waiting) => stats.waiting += 1,
+                Some(TaskStatus::Done) => stats.done += 1,
+                Some(TaskStatus::Failed) => stats.failed += 1,
+                _ => stats.idle += 1,
+            }
+            if let Some(t) = task {
+                member_task_ids.push(t.id.as_str());
+                if t.worktree.is_some() {
+                    stats.worktrees += 1;
+                }
+                if let Some(v) = &t.verification {
+                    stats.verified_total += 1;
+                    if v.passed {
+                        stats.verified_passed += 1;
+                    }
+                }
+            }
+            let bytes_read = open_tab
+                .and_then(|tab| tab.terminal.handle.as_ref().map(|h| h.runtime().bytes_read))
+                .unwrap_or(0);
+            stats.total_bytes += bytes_read;
+
+            let runtime_label = match open_tab {
+                Some(tab) if tab.terminal.is_acp() => "acp",
+                Some(_) => "pty",
+                None => member.runtime.as_str(),
+            };
+            cards.push(OrchestrationAgentCard {
+                id: member.id.as_str(),
+                agent: member.agent.as_str(),
+                role_title: member.assignment.title(),
+                role_tone: member.assignment.tone(),
+                role_preview: member.assignment.short_description(),
+                is_custom_role: matches!(member.assignment, AgentAssignment::Custom { .. }),
+                model: member.model.as_deref().unwrap_or("default"),
+                effort: member.effort.label(),
+                worktree: member.worktree,
+                worktree_branch: task
+                    .and_then(|t| t.worktree.as_ref())
+                    .map(|w| w.branch.as_str()),
+                runtime_label,
+                status,
+                tab_id: open_tab.map(|t| t.id.as_str()),
+                bytes_read,
+                note: task.and_then(|t| t.note.as_deref()),
+                selected: i == selected_idx,
+                focused_field: if i == selected_idx {
+                    Some(selected_field)
+                } else {
+                    None
+                },
+            });
+        }
+
+        let comms_filter = self
+            .orch_comms_filter
+            .get(orch_id)
+            .copied()
+            .unwrap_or(CommsFilter::All);
+        let orch_messages: Vec<&konsol_core::AgentMessage> = self
+            .messages
+            .iter()
+            .filter(|m| {
+                m.to == orch.id
+                    || m.from == orch.id
+                    || m.to == "*"
+                    || member_task_ids.contains(&m.from.as_str())
+                    || member_task_ids.contains(&m.to.as_str())
+            })
+            .collect();
+        let comms_agents: Vec<CommsAgentSummary> = orch
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(i, member)| {
+                let tid = member.task_id.as_deref();
+                let running = member
+                    .tab_id
+                    .as_deref()
+                    .and_then(|tb| self.tabs.iter().find(|t| t.id == tb))
+                    .is_some_and(|t| t.terminal.is_alive());
+                let sent = tid
+                    .map(|id| orch_messages.iter().filter(|m| m.from == id).count())
+                    .unwrap_or(0);
+                let received = tid
+                    .map(|id| {
+                        orch_messages
+                            .iter()
+                            .filter(|m| {
+                                m.to == id || ((m.to == orch.id || m.to == "*") && m.from != id)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                CommsAgentSummary {
+                    target_index: i + 1,
+                    label: format!("{} · {}", member.agent, member.assignment.title()),
+                    tone: member.assignment.tone(),
+                    running,
+                    sent,
+                    received,
+                    is_selected_target: target_idx == i + 1,
+                }
+            })
+            .collect();
+        let comms: Vec<CommsMessageView> = orch_messages
+            .into_iter()
+            .map(|m| {
+                let (from_label, from_tone) = self.resolve_comms_party(orch, &m.from);
+                let (to_label, to_tone) = self.resolve_comms_party(orch, &m.to);
+                let is_from_user = m.from == "you" || m.from == "user";
+                let is_result = m.text.starts_with("Task result from ");
+                CommsMessageView {
+                    at: m.at.clone(),
+                    from_label,
+                    from_tone,
+                    to_label,
+                    to_tone,
+                    text: m.text.clone(),
+                    read: m.read,
+                    is_broadcast: m.to == "*" || m.to == orch.id,
+                    is_from_user,
+                    is_result,
+                }
+            })
+            .collect();
+        stats.messages = comms.len();
+        stats.pending_approvals = self
+            .permissions
+            .iter()
+            .filter(|p| {
+                p.status.is_pending()
+                    && p.task_id
+                        .as_deref()
+                        .is_some_and(|tid| member_task_ids.contains(&tid))
+            })
+            .count();
+
+        Some(OrchestrationView {
+            id: orch.id.as_str(),
+            name: orch.name.as_str(),
+            goal: orch.goal.as_deref(),
+            cwd: cwd_storage.as_str(),
+            in_git_repo,
+            active_tab,
+            stats,
+            agents: cards,
+            comms,
+            comms_agents,
+            comms_filter,
+            comms_target_label: target_label_storage.as_str(),
+            comms_input,
+            comms_composing,
+            scroll,
+        })
+    }
+}
