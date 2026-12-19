@@ -5,22 +5,27 @@
 Konsol is a Rust TUI where every tab pairs a real PTY (your shell or an interactive coding-agent TUI) or a structured **ACP (Agent Client Protocol)** session transcript in the centre with **left and right sidebars shaped live by agents over MCP**.
 
 ```
- konsol  1 ● shell ×  2 ● Lead shell ×   +         ● mcp :7777 · 2 tasks  [Plugins 2/4]
+ konsol  1 ● konsol ×  2 ● Lead shell ×   +    ● mcp :7777 · 2 tasks  [Plugins 2/4] [Settings]
+ ╭─▶─╮ Run App (project)   [▶ Ping]                                               [ + Action ]
 ╭────────────────────────╮╭ ● Lead shell · Lead shell ────────────────────────── ready ╮
 │▍ Shells                ││ ...                                                        │
-│  ▸ shell             × ││                                                            │
+│  ▸ konsol            × ││                                                            │
 │  + New shell           ││                                                            │
 │                        ││                                                            │
-│▍ Orchestration         ││                                                            │
-│  ● Spacecraft (2/2)  × ││                                                            │
-│    ● Lead shell      × ││                                                            │
-│    ✓ Child research  × ││                                                            │
+│▍ Projects              ││                                                            │
+│  ▸ spacecraft          ││                                                            │
+│    ● Spacecraft (2/2)× ││                                                            │
 │  + New                 ││                                                            │
+│  ≡ List                ││                                                            │
 ╰────────────────────────╯╰────────────────────────────────────────────────────────────╯
-  Click tabs · × closes · Drag copies · Ctrl+B menu · Ctrl+B P plugins · Ctrl+Esc quit
+  Click tabs · × closes · Drag copies · Cmd+Shift+P settings · Ctrl+B menu · Ctrl+Esc quit
 ```
 
-- **Clean, clickable TUI:** Top tab bar with `×` close buttons and a top-right **`Plugins N/M`** ACP adapter manager; fixed left navigation with **Shells** (user-opened terminals + `+ New shell`) and **Orchestration** (expandable rooms, live status, and `×` remove buttons + `+ New`). By default the right sidebar stays hidden so shells and full-screen agent TUIs (OpenCode, Claude Code, Codex) get full horizontal width, and opens automatically when MCP widgets or ACP approvals are added. Right-click any shell tab or orchestration to rename it; custom-unnamed shells automatically sync with terminal `OSC 0/2` window titles.
+- **Clean, clickable TUI:** Top tab bar with `×` close buttons, top-right **`Plugins N/M`** ACP adapter manager, and **`Settings`** button; a **customizable Action Ribbon** between the top tab bar and the terminal/workspace area; and fixed left navigation with **Shells** (user-opened terminals + `+ New shell`) and **Projects** (recent 4 projects with nested orchestrations indented 2 spaces, `+ New` macOS-safe folder picker, and `≡ List` full searchable project browser). By default the right sidebar stays hidden so shells and full-screen agent TUIs (OpenCode, Claude Code, Codex) get full horizontal width, and opens automatically when MCP widgets or ACP approvals are added. Right-click any shell tab, project, or orchestration to rename it; custom-unnamed shells automatically track the active folder name (`OSC 7`) or terminal/agent session title (`OSC 0/2`).
+- **Settings, Theme Accent & Live Server Port (`Cmd+Shift+P` / `Ctrl+Shift+P` / `Ctrl+B ,`):** Opens the **Settings** dialog showing the current Konsol version (`v0.1.0`), config path, live **Theme Accent** picker (8 presets: `Blue`, `Cyan`, `Green`, `Orange`, `Purple`, `Rose`, `Amber`, `Mono` plus custom `#RRGGBB` hex input, persisted in `config.toml` `[ui].accent` to recolor borders, focus highlights, and active indicators), **MCP & Hooks Server** controls (enable/disable and port editor — changing the port or toggling automatically saves `config.toml`, gracefully restarts the HTTP server on the new port, and updates `instance.json`), and a direct **`ACP Plugins`** entry to open the adapter manager.
+- **Customizable Action Ribbon (Global + Per-Project, MCP & Manual):** A dedicated bar between the top tab strip and the terminal area where both users (`[ + Add Action ]` / Project Overview) and agents over MCP (`toolbar_get`, `toolbar_upsert_button`, `toolbar_remove_button`) can inspect the layout and place clickable action buttons (e.g., Run App, Test, Build, Open Tab, Notify). Supports both **Global** (`~/.konsol/toolbar.json`) and **Project** (`~/.konsol/projects/<id>.json`) scopes, and **dynamically expands from 1 line to 3-line mini-TUI tiles** whenever any button supplies a 2-line ASCII/Unicode TUI art `icon`.
+- **Projects Hierarchy, Overview & macOS-Safe Folder Picker:** Clicking **`+ New`** under **Projects** opens a directory picker starting at `$HOME` with **`Go`**, **`Choose`**, **`+ New Folder`**, and hidden-file toggle (`.`). Directory reads stay strictly single-level and handle macOS `PermissionDenied` folders cleanly without hanging or triggering unsolicited permission cascades. The sidebar always shows the **4 most recently opened visible projects** with each project's orchestrations indented 2 spaces underneath; each project row provides **`-`** (hide from sidebar while keeping it accessible and restorable in **`≡ List`**) and **`×`** (safe `"delete"` confirmation dialog removing it from Konsol only — never touching files on disk). Clicking a project opens its dedicated **Project Overview** screen (git branch, path, `[ + New Orchestration ]`, `[ Open Shell ]`, `[ + Action Button ]`, `[ Rename ]`, `[ Remove ]`, orchestration list, and interactive Action Ribbon manager).
+- **Per-Agent Colors & Comms Color Coding:** Built-in brand defaults (`claude` orange, `antigravity` purple, `codex` cyan, `opencode` green) with an interactive per-agent color picker (`k` or click color swatch) that tints messages in the **Agent Comms** timeline.
 - **Native Text Selection & Clipboard Copy (Shells, OpenCode & Orchestration):** Drag with the mouse anywhere in the center pane (Shell, ACP Transcript, or Orchestration screens) to highlight and auto-copy to the OS clipboard (`pbcopy` on macOS; `wl-copy`/`xclip`/`xsel` on Linux) + host `OSC 52`. Inside mouse-capturing TUIs like OpenCode or vim, hold **`Shift` (or `Alt`) + drag** to select directly, or let the child TUI copy via `OSC 52` (which Konsol forwards straight to the system clipboard). Press **`Ctrl+Shift+C`** or **`Ctrl+B y`** to copy the active selection (or visible pane text).
 - **One-Click ACP Adapter Installer (`Plugins N/M` / `Ctrl+B P`):** Click **`Plugins N/M`** in the top-right corner (or press `Ctrl+B P`) to inspect installed ACP adapters (`opencode`, `claude-agent-acp`, `codex-acp`, `agy`) and install missing npm-based adapters (`opencode-ai`, `@agentclientprotocol/claude-agent-acp`, `@agentclientprotocol/codex-acp`) in the background with live PATH detection (`r` to refresh).
 - **Dedicated per-Orchestration workspace UI (universal `~/.konsol/orchestrations/`):** Clicking `+ New` under **Orchestration** creates a named Orchestration room (e.g. `Spacecraft`) saved universally under `~/.konsol/orchestrations/<id>.json` (overrideable via `KONSOL_HOME`) with its canonical workspace path (`cwd`), goal, and agent roster. Launching Konsol from *any* directory loads all saved orchestrations and always resumes/runs each orchestration's agents and `[ Open Shell ]` (`c`) in that orchestration's original workspace directory:
@@ -90,6 +95,7 @@ Prefix key: **`Ctrl+B`** (tmux-style). Available prefix shortcuts appear in the 
 
 | Key | Action |
 |---|---|
+| `Cmd+Shift+P` / `Ctrl+Shift+P` / `Ctrl+B ,` | Open the Settings dialog (Theme accent color, version, ACP Plugins) |
 | `Ctrl+Esc` / `Ctrl+Q` | Open the Quit confirmation dialog (`OK` / `Cancel`) from anywhere |
 | `Ctrl+B` `1..9` / `n` / `p` | Switch to tab / next / previous |
 | `Ctrl+B` `c` | Open a new shell tab |
@@ -142,14 +148,14 @@ claude mcp add --transport http konsol "$(konsol mcp-url)"
 # command: konsol   args: ["mcp-bridge"]
 ```
 
-Every connected agent gets access to **39 tools**. When connected via the per-task URL (`/mcp?task=<id>&tab=<id>`), `task`, `from`, `parent`, and `tab` are resolved automatically when omitted. Full schemas and examples are also exposed as MCP resources: `konsol://help` and `konsol://state`.
+Every connected agent gets access to **42 tools**. When connected via the per-task URL (`/mcp?task=<id>&tab=<id>`), `task`, `from`, `parent`, and `tab` are resolved automatically when omitted. Full schemas and examples are also exposed as MCP resources: `konsol://help` and `konsol://state`.
 
-### Tools (39)
+### Tools (42)
 
 | Group | Tools |
 |---|---|
 | State | `konsol_get_state`, `tab_list`, `task_list`, `task_get`, `task_wait`, `worktree_list`, `git_diff` |
-| UI | `ui_add_widget`, `ui_update_widget`, `ui_remove_widget`, `ui_clear_panel`, `ui_set_panel_title`, `action_invoke`, `notify` |
+| UI & Action Ribbon | `ui_add_widget`, `ui_update_widget`, `ui_remove_widget`, `ui_clear_panel`, `ui_set_panel_title`, `action_invoke`, `notify`, **`toolbar_get`**, **`toolbar_upsert_button`**, **`toolbar_remove_button`** |
 | Tabs & terminals | `tab_create`, `tab_select`, `tab_rename`, `tab_close`, `terminal_send`, `terminal_key`, `terminal_read`, `terminal_wait`, `terminal_interrupt` |
 | Orchestration | `task_create`, `task_orchestrate`, **`delegate_task`**, **`task_complete`**, **`task_verify`**, `task_send` (`mode: auto/steer/queue`), `task_interrupt`, `task_cancel` (`cascade`), `task_set_status` |
 | ACP permissions | **`permission_list`**, **`permission_respond`** (`allow_once` / `allow_always` / `reject`) |
@@ -308,6 +314,7 @@ right_width = 30
 default_panels = true
 close_shell_on_exit = true      # close user shell tabs automatically on exit
 close_task_tabs_on_exit = false # keep task tabs open for inspection
+accent = "blue"                 # blue | cyan | green | orange | purple | rose | amber | mono | #RRGGBB
 
 [agents.shell]
 command = ""
@@ -365,7 +372,7 @@ crates/
   konsol-core/   domain models, UI schema, task contracts (Role/Scope/Permission/Verification), AppCommand + CommandBus (zero I/O)
   konsol-term/   portable-pty + vt100 emulator, TerminalHandle, key->byte encoder
   konsol-acp/    Agent Client Protocol (JSON-RPC 2.0 over stdio) client: initialize, session/new+mcpServers, session/load, prompt, cancel, permissions, scoped fs
-  konsol-mcp/    Streamable HTTP MCP server (axum), 39 tools, per-task caller identity, /hooks/event webhook, stdio bridge, konsol://help
+  konsol-mcp/    Streamable HTTP MCP server (axum), 42 tools, per-task caller identity, /hooks/event webhook, stdio bridge, konsol://help
   konsol-ui/     pure ratatui renderer: ScreenModel -> draw -> UiHits (sidebars, PTY terminal view, ACP structured transcript & prompt box)
   konsol/        binary: CLI, config, StateStore (persistence), single-owner App, hybrid ACP+PTY orchestration, DAG, verify gates, git worktree + merge
 ```
@@ -380,7 +387,7 @@ Detailed architecture guide: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · P
 ## Testing
 
 ```bash
-cargo test --workspace                                 # 92 unit & integration tests
+cargo test --workspace                                 # 97 unit & integration tests
 cargo clippy --workspace --all-targets -- -D warnings  # 0 warnings
 cargo build --release
 ```

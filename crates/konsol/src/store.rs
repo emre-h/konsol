@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use konsol_core::{
-    ActivityEvent, AgentMessage, Orchestration, PermissionRequestRecord, PermissionStatus, Task,
-    TaskStatus, WorktreeRecord,
+    ActivityEvent, AgentMessage, Orchestration, PermissionRequestRecord, PermissionStatus, Project,
+    Task, TaskStatus, ToolbarButton, WorktreeRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +35,10 @@ pub struct PersistedState {
     pub permissions: Vec<PermissionRequestRecord>,
     #[serde(default)]
     pub orchestrations: Vec<Orchestration>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    #[serde(default)]
+    pub global_toolbar: Vec<ToolbarButton>,
 }
 
 impl PersistedState {
@@ -49,6 +53,8 @@ pub struct StateStore {
     snapshot_path: PathBuf,
     events_path: PathBuf,
     orchestrations_dir: PathBuf,
+    projects_dir: PathBuf,
+    global_toolbar_path: PathBuf,
 }
 
 impl StateStore {
@@ -58,14 +64,22 @@ impl StateStore {
             snapshot_path: dir.join("state.json"),
             events_path: dir.join("events.jsonl"),
             orchestrations_dir: dir.join("orchestrations"),
+            projects_dir: dir.join("projects"),
+            global_toolbar_path: dir.join("toolbar.json"),
         }
     }
 
     pub fn with_orchestrations_dir(state_dir: &Path, orchestrations_dir: &Path) -> Self {
+        let base = orchestrations_dir
+            .parent()
+            .unwrap_or(orchestrations_dir)
+            .to_path_buf();
         Self {
             snapshot_path: state_dir.join("state.json"),
             events_path: state_dir.join("events.jsonl"),
             orchestrations_dir: orchestrations_dir.to_path_buf(),
+            projects_dir: base.join("projects"),
+            global_toolbar_path: base.join("toolbar.json"),
         }
     }
 
@@ -167,6 +181,94 @@ impl StateStore {
         Ok(out)
     }
 
+    fn project_file(&self, project_id: &str) -> PathBuf {
+        let safe: String = project_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.projects_dir.join(format!("{safe}.json"))
+    }
+
+    /// Atomically save a single project record to `<projects_dir>/<id>.json`.
+    pub fn save_project(&self, project: &Project) -> Result<()> {
+        fs::create_dir_all(&self.projects_dir).with_context(|| {
+            format!("cannot create projects dir {}", self.projects_dir.display())
+        })?;
+        let path = self.project_file(&project.id);
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(project)?;
+        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<()> {
+        let path = self.project_file(project_id);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Load all saved projects from `<projects_dir>/*.json`.
+    pub fn load_projects(&self) -> Result<Vec<Project>> {
+        if !self.projects_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.projects_dir).with_context(|| {
+            format!("cannot read projects dir {}", self.projects_dir.display())
+        })? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            match serde_json::from_str::<Project>(&text) {
+                Ok(proj) => out.push(proj),
+                Err(err) => {
+                    tracing::warn!("ignoring invalid project file {}: {err}", path.display());
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.last_opened_epoch_secs
+                .cmp(&a.last_opened_epoch_secs)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    /// Atomically save the universal Action Ribbon buttons to `<konsol_home>/toolbar.json`.
+    pub fn save_global_toolbar(&self, buttons: &[ToolbarButton]) -> Result<()> {
+        if let Some(parent) = self.global_toolbar_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = self.global_toolbar_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(buttons)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &self.global_toolbar_path)?;
+        Ok(())
+    }
+
+    pub fn load_global_toolbar(&self) -> Result<Vec<ToolbarButton>> {
+        if !self.global_toolbar_path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(&self.global_toolbar_path)?;
+        let buttons = serde_json::from_str::<Vec<ToolbarButton>>(&text).unwrap_or_default();
+        Ok(buttons)
+    }
+
     /// Atomically write the latest workspace snapshot (`state.json.tmp` -> `state.json`)
     /// and mirror every orchestration into `<orchestrations_dir>/<id>.json`.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -219,13 +321,15 @@ impl StateStore {
     /// cancelled).
     pub fn load_snapshot(&self) -> Result<Option<PersistedState>> {
         let dir_orchs = self.load_orchestrations().unwrap_or_default();
+        let dir_projects = self.load_projects().unwrap_or_default();
+        let dir_global_tb = self.load_global_toolbar().unwrap_or_default();
         let mut state = if self.snapshot_path.exists() {
             let text = fs::read_to_string(&self.snapshot_path)
                 .with_context(|| format!("cannot read {}", self.snapshot_path.display()))?;
             serde_json::from_str::<PersistedState>(&text).with_context(|| {
                 format!("invalid state snapshot {}", self.snapshot_path.display())
             })?
-        } else if !dir_orchs.is_empty() {
+        } else if !dir_orchs.is_empty() || !dir_projects.is_empty() || !dir_global_tb.is_empty() {
             PersistedState {
                 version: PersistedState::CURRENT_VERSION,
                 saved_at: String::new(),
@@ -236,6 +340,8 @@ impl StateStore {
                 activity: Vec::new(),
                 permissions: Vec::new(),
                 orchestrations: Vec::new(),
+                projects: Vec::new(),
+                global_toolbar: Vec::new(),
             }
         } else {
             return Ok(None);
@@ -302,6 +408,35 @@ impl StateStore {
             }
         }
         state.orchestrations = merged;
+
+        // Merge projects from universal ~/.konsol/projects/*.json
+        let mut merged_projects = dir_projects;
+        for legacy in std::mem::take(&mut state.projects) {
+            if !merged_projects.iter().any(|p| p.id == legacy.id) {
+                merged_projects.push(legacy);
+            }
+        }
+        merged_projects.sort_by(|a, b| {
+            b.last_opened_epoch_secs
+                .cmp(&a.last_opened_epoch_secs)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        for proj in &merged_projects {
+            if let Some(n) = proj
+                .id
+                .strip_prefix("proj-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let entry = state.counters.entry("proj".to_string()).or_insert(0);
+                if n > *entry {
+                    *entry = n;
+                }
+            }
+        }
+        state.projects = merged_projects;
+        if !dir_global_tb.is_empty() {
+            state.global_toolbar = dir_global_tb;
+        }
         Ok(Some(state))
     }
 
@@ -372,6 +507,8 @@ mod tests {
             activity: Vec::new(),
             permissions: Vec::new(),
             orchestrations: Vec::new(),
+            projects: Vec::new(),
+            global_toolbar: Vec::new(),
         };
         store.save_snapshot(&state).unwrap();
         store

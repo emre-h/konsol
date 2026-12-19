@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use konsol_core::{
     ActionSpec, AppCommand, CallerIdentity, CommandBus, EffortLevel, PermissionDecision,
     PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, TaskRole, TaskScope, TaskSpec,
-    TaskStatus, Tone, Widget, WidgetBody, WidgetPatch,
+    TaskStatus, Tone, ToolbarButton, ToolbarScope, Widget, WidgetBody, WidgetPatch,
 };
 
 use regex::Regex;
@@ -19,6 +19,43 @@ use crate::protocol::{RpcError, ToolCallResult};
 /// Identity inferred from the MCP HTTP request (`/mcp?task=...&tab=...&token=...`
 /// or `X-Konsol-Task-Id` / `X-Konsol-Tab-Id` / `X-Konsol-Token` headers).
 pub type CallerContext = CallerIdentity;
+
+#[derive(Deserialize)]
+struct ToolbarGetArgs {
+    scope: Option<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IconInput {
+    Single(String),
+    Lines(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct ToolbarButtonInput {
+    id: Option<String>,
+    label: String,
+    icon: Option<IconInput>,
+    description: Option<String>,
+    tone: Option<String>,
+    action: ActionSpec,
+}
+
+#[derive(Deserialize)]
+struct ToolbarUpsertArgs {
+    scope: Option<String>,
+    cwd: Option<String>,
+    button: ToolbarButtonInput,
+}
+
+#[derive(Deserialize)]
+struct ToolbarRemoveArgs {
+    id: String,
+    scope: Option<String>,
+    cwd: Option<String>,
+}
 
 fn yes() -> bool {
     true
@@ -964,6 +1001,94 @@ pub async fn call_tool(
                     path: a.path,
                     task,
                     max_chars: a.max_chars.unwrap_or(40_000).clamp(1_000, 500_000),
+                },
+            )
+            .await
+        }
+        "toolbar_get" => {
+            let a: ToolbarGetArgs = parse(args)?;
+            run_as(
+                bus,
+                caller,
+                AppCommand::ToolbarGet {
+                    scope: a.scope,
+                    cwd: a.cwd,
+                },
+            )
+            .await
+        }
+        "toolbar_upsert_button" => {
+            let a: ToolbarUpsertArgs = parse(args)?;
+            let scope = match a.scope.as_deref() {
+                Some(raw) => ToolbarScope::parse(raw).ok_or_else(|| {
+                    RpcError::InvalidParams(format!(
+                        "invalid toolbar scope '{raw}'; use 'global' or 'project'"
+                    ))
+                })?,
+                None => ToolbarScope::Project,
+            };
+            let icon: Vec<String> = match a.button.icon {
+                Some(IconInput::Single(s)) => {
+                    let trimmed = s.trim().to_string();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else if trimmed.contains('\n') {
+                        trimmed.lines().take(2).map(str::to_string).collect()
+                    } else {
+                        vec![trimmed]
+                    }
+                }
+                Some(IconInput::Lines(lines)) => lines
+                    .into_iter()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(2)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let tone = a
+                .button
+                .tone
+                .as_deref()
+                .and_then(Tone::parse)
+                .unwrap_or(Tone::Accent);
+            let button = ToolbarButton {
+                id: a.button.id.unwrap_or_default(),
+                label: a.button.label,
+                icon,
+                description: a.button.description,
+                tone,
+                action: a.button.action,
+            };
+            button.validate().map_err(RpcError::InvalidParams)?;
+            button.action.validate().map_err(RpcError::InvalidParams)?;
+            run_as(
+                bus,
+                caller,
+                AppCommand::ToolbarUpsertButton {
+                    scope,
+                    cwd: a.cwd,
+                    button,
+                },
+            )
+            .await
+        }
+        "toolbar_remove_button" => {
+            let a: ToolbarRemoveArgs = parse(args)?;
+            let scope = match a.scope.as_deref() {
+                Some(raw) => ToolbarScope::parse(raw).ok_or_else(|| {
+                    RpcError::InvalidParams(format!(
+                        "invalid toolbar scope '{raw}'; use 'global' or 'project'"
+                    ))
+                })?,
+                None => ToolbarScope::Project,
+            };
+            run_as(
+                bus,
+                caller,
+                AppCommand::ToolbarRemoveButton {
+                    scope,
+                    cwd: a.cwd,
+                    id: a.id,
                 },
             )
             .await

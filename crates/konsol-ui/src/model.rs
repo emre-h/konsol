@@ -1,7 +1,8 @@
 //! View-model passed from the application to the pure renderer.
 
 use konsol_core::{
-    ActivityEvent, AgentColor, Focus, Side, Task, TaskStatus, Tone, TranscriptEntry, Widget,
+    ActivityEvent, AgentColor, Focus, Side, Task, TaskStatus, Tone, ToolbarScope, TranscriptEntry,
+    Widget,
 };
 use konsol_term::TerminalHandle;
 use ratatui::layout::Rect;
@@ -67,11 +68,22 @@ pub struct NavOrch<'a> {
     pub agents: Vec<NavOrchAgent<'a>>,
 }
 
+/// One saved Project directory shown under `Projects` in the left navigation,
+/// with its Orchestrations indented 2 spaces underneath.
+pub struct NavProject<'a> {
+    pub project_id: &'a str,
+    pub name: &'a str,
+    pub active: bool,
+    pub orchestrations: Vec<NavOrch<'a>>,
+}
+
 /// Fixed navigation shown at the top of the left panel: user shells and the
-/// orchestration tree with "+ New shell" / "+ New" entries.
+/// projects/orchestrations tree with "+ New shell", "+ New", and "≡ List".
 #[derive(Default)]
 pub struct NavModel<'a> {
     pub shells: Vec<NavShell<'a>>,
+    pub projects: Vec<NavProject<'a>>,
+    pub total_projects: usize,
     pub orchestrations: Vec<NavOrch<'a>>,
     pub tasks: Vec<NavTask<'a>>,
 }
@@ -202,12 +214,53 @@ pub struct OrchestrationView<'a> {
     pub scroll: usize,
 }
 
+/// One button rendered inside the customizable Action Ribbon (toolbar).
+pub struct ToolbarButtonView<'a> {
+    pub id: &'a str,
+    pub scope: ToolbarScope,
+    pub label: &'a str,
+    pub icon: &'a [String],
+    pub description: Option<&'a str>,
+    pub tone: Tone,
+}
+
+/// View model for the customizable Action Ribbon between the top tab bar and
+/// the main workspace/terminal area.
+#[derive(Default)]
+pub struct ToolbarView<'a> {
+    pub project_name: Option<&'a str>,
+    pub buttons: Vec<ToolbarButtonView<'a>>,
+    pub multiline: bool,
+}
+
+/// Summary row for one Orchestration inside a Project Overview screen.
+pub struct ProjectOrchSummary<'a> {
+    pub orch_id: &'a str,
+    pub name: &'a str,
+    pub goal: Option<&'a str>,
+    pub running: usize,
+    pub total: usize,
+}
+
+/// Dedicated Project Overview & Action Ribbon customization screen.
+pub struct ProjectView<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub path: &'a str,
+    pub git_branch: Option<&'a str>,
+    pub orchestrations: Vec<ProjectOrchSummary<'a>>,
+    pub project_toolbar: Vec<ToolbarButtonView<'a>>,
+    pub global_toolbar: Vec<ToolbarButtonView<'a>>,
+    pub scroll: usize,
+}
+
 pub struct CenterModel<'a> {
     pub title: &'a str,
     pub program: &'a str,
     pub handle: Option<&'a TerminalHandle>,
     pub transcript: Option<AcpTranscriptView<'a>>,
     pub orchestration: Option<OrchestrationView<'a>>,
+    pub project: Option<ProjectView<'a>>,
     pub error: Option<&'a str>,
     pub focused: bool,
     pub status_text: &'a str,
@@ -282,6 +335,20 @@ pub struct PluginItem<'a> {
     pub status_note: Option<&'a str>,
 }
 
+pub struct FolderEntryView<'a> {
+    pub name: &'a str,
+    pub is_parent: bool,
+}
+
+pub struct ProjectListItem<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub path: &'a str,
+    pub orch_count: usize,
+    pub toolbar_count: usize,
+    pub hidden: bool,
+}
+
 pub enum OverlayModel<'a> {
     Help,
     AgentPicker {
@@ -347,6 +414,7 @@ pub enum OverlayModel<'a> {
         agent_count: usize,
         running_count: usize,
         is_legacy_task: bool,
+        is_project: bool,
         confirm_input: &'a str,
         error: Option<&'a str>,
     },
@@ -361,6 +429,46 @@ pub enum OverlayModel<'a> {
         selected: usize,
         items: Vec<PluginItem<'a>>,
     },
+    Settings {
+        version: &'a str,
+        config_path: &'a str,
+        accent: &'a str,
+        custom_hex: &'a str,
+        editing_hex: bool,
+        mcp_enabled: bool,
+        mcp_host: &'a str,
+        mcp_port_input: &'a str,
+        editing_port: bool,
+        mcp_active_url: Option<&'a str>,
+        selected: usize,
+        plugins_installed: usize,
+        plugins_total: usize,
+        error: Option<&'a str>,
+    },
+    FolderPicker {
+        current_dir: &'a str,
+        entries: Vec<FolderEntryView<'a>>,
+        selected: usize,
+        show_hidden: bool,
+        creating_folder: bool,
+        new_folder_name: &'a str,
+        error: Option<&'a str>,
+    },
+    ProjectsList {
+        items: Vec<ProjectListItem<'a>>,
+        selected: usize,
+        filter: &'a str,
+    },
+    ToolbarEditor {
+        is_edit: bool,
+        scope: ToolbarScope,
+        label: &'a str,
+        icon_input: &'a str,
+        command: &'a str,
+        tone: Tone,
+        active_field: usize,
+        error: Option<&'a str>,
+    },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
@@ -374,6 +482,7 @@ pub struct ScreenModel<'a> {
     pub brand: &'a str,
     pub tabs: Vec<TabChip<'a>>,
     pub active_tab: usize,
+    pub toolbar: ToolbarView<'a>,
     pub left: Option<PanelModel<'a>>,
     pub right: Option<PanelModel<'a>>,
     pub center: Option<CenterModel<'a>>,
@@ -398,7 +507,10 @@ pub struct ScreenModel<'a> {
 pub struct UiHits {
     pub tabs: Vec<(Rect, String)>,
     pub plus: Option<Rect>,
+    pub settings: Option<Rect>,
     pub plugins: Option<Rect>,
+    /// Clickable buttons inside the customizable Action Ribbon.
+    pub toolbar_hits: Vec<(Rect, String)>,
     pub left_rect: Option<Rect>,
     pub center_rect: Option<Rect>,
     pub center_inner: Option<Rect>,

@@ -1,7 +1,9 @@
 //! Top-level TUI renderer: turns a [`ScreenModel`] into ratatui calls and
 //! returns the [`UiHits`] needed for interaction.
 
-use konsol_core::{AgentColor, Side, Tone, TranscriptEntry, TranscriptKind};
+use konsol_core::{
+    AgentColor, Side, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry, TranscriptKind,
+};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -42,10 +44,26 @@ pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
         .set_style(area, Style::new().bg(theme.bg).fg(theme.text));
 
     let top = Rect::new(area.x, area.y, area.width, 1);
+    let toolbar_h: u16 = if area.height < 10 {
+        0
+    } else if model.toolbar.multiline {
+        3
+    } else {
+        1
+    };
+    let toolbar_rect = Rect::new(area.x, area.y + 1, area.width, toolbar_h);
     let bottom = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-    let main = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+    let main = Rect::new(
+        area.x,
+        area.y + 1 + toolbar_h,
+        area.width,
+        area.height.saturating_sub(2 + toolbar_h),
+    );
 
     render_top_bar(frame.buffer_mut(), model, top, &mut hits);
+    if toolbar_h > 0 {
+        render_toolbar(frame.buffer_mut(), &model.toolbar, toolbar_rect, &mut hits, theme);
+    }
     render_footer(frame.buffer_mut(), model, bottom);
 
     let has_left = !model.zoom && model.left.is_some() && main.width >= 48;
@@ -144,15 +162,34 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
     buf.set_line(x, y, &brand, bw);
     x += bw + 1;
 
-    // Right-aligned Plugins button + status summary.
+    // Right-aligned Settings + Plugins buttons + status summary.
+    let mut right_edge = area.right().saturating_sub(1);
+    let settings_label = " Settings ";
+    let settings_w = str_width(settings_label) as u16;
+    let settings_x = right_edge.saturating_sub(settings_w);
+    if settings_x > x + 16 {
+        let s_rect = Rect::new(settings_x, y, settings_w, 1);
+        buf.set_style(s_rect, Style::new().bg(theme.surface_alt).fg(theme.muted));
+        buf.set_line(
+            settings_x,
+            y,
+            &Line::from(Span::styled(
+                settings_label,
+                Style::new().fg(theme.text),
+            )),
+            settings_w,
+        );
+        hits.settings = Some(s_rect);
+        right_edge = settings_x.saturating_sub(1);
+    }
+
     let plugins_label = if model.plugins_total > 0 {
         format!(" Plugins {}/{} ", model.plugins_installed, model.plugins_total)
     } else {
         " Plugins ".to_string()
     };
     let plugins_w = str_width(&plugins_label) as u16;
-    let plugins_x = area.right().saturating_sub(plugins_w + 1);
-    let mut right_edge = area.right().saturating_sub(1);
+    let plugins_x = right_edge.saturating_sub(plugins_w);
     if plugins_w > 0 && plugins_x > x + 6 {
         let p_rect = Rect::new(plugins_x, y, plugins_w, 1);
         let p_fg = if model.plugins_total > 0 && model.plugins_installed == model.plugins_total {
@@ -363,7 +400,9 @@ fn render_center(
     );
 
     hits.center_inner = Some(inner);
-    if let Some(orch) = &center.orchestration {
+    if let Some(proj) = &center.project {
+        render_project_screen(frame, inner, proj, &mut hits.center_hits, theme);
+    } else if let Some(orch) = &center.orchestration {
         render_orchestration_screen(frame, inner, orch, &mut hits.center_hits, theme);
     } else if let Some(handle) = center.handle {
         handle.resize(inner.height, inner.width);
@@ -438,6 +477,491 @@ fn render_center(
                 }
             }
         }
+    }
+}
+
+fn render_toolbar(
+    buf: &mut Buffer,
+    toolbar: &ToolbarView<'_>,
+    area: Rect,
+    hits: &mut UiHits,
+    theme: &Theme,
+) {
+    if area.height == 0 || area.width < 12 {
+        return;
+    }
+    buf.set_style(area, Style::new().bg(theme.bg).fg(theme.text));
+
+    // Right-aligned "+ Action" chip so users can customize the Action Ribbon manually at any time.
+    let add_label = if toolbar.buttons.is_empty() {
+        " + Add Action "
+    } else {
+        " + "
+    };
+    let add_w = str_width(add_label) as u16;
+    let add_x = area.right().saturating_sub(add_w + 1);
+    let limit_x = add_x.saturating_sub(1);
+    if add_x > area.x + 8 {
+        let add_y = area.y + area.height / 2;
+        let add_rect = Rect::new(add_x, add_y, add_w, 1);
+        buf.set_style(add_rect, Style::new().bg(theme.surface_alt).fg(theme.accent));
+        buf.set_line(
+            add_x,
+            add_y,
+            &Line::from(Span::styled(
+                add_label,
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )),
+            add_w,
+        );
+        hits.toolbar_hits.push((add_rect, "@tb:add".to_string()));
+    }
+
+    let mut x = area.x + 1;
+    if toolbar.buttons.is_empty() {
+        let ctx = match toolbar.project_name {
+            Some(p) => format!("Actions · {p}  (agents can add buttons via MCP or click + Add Action)"),
+            None => "Actions  (agents can add buttons via MCP or click + Add Action)".to_string(),
+        };
+        let avail = limit_x.saturating_sub(x) as usize;
+        if avail > 4 {
+            let shown = ellipsize(&ctx, avail);
+            buf.set_line(
+                x,
+                area.y,
+                &Line::from(Span::styled(shown, Style::new().fg(theme.dim))),
+                avail as u16,
+            );
+        }
+        return;
+    }
+
+    if !toolbar.multiline || area.height < 3 {
+        for btn in &toolbar.buttons {
+            let glyph = btn.icon.first().map(String::as_str).unwrap_or("");
+            let text = if glyph.is_empty() {
+                format!(" {} ", btn.label)
+            } else {
+                format!(" {glyph} {} ", btn.label)
+            };
+            let w = (str_width(&text) as u16).min(limit_x.saturating_sub(x));
+            if w < 3 {
+                break;
+            }
+            let rect = Rect::new(x, area.y, w, 1);
+            let fg = theme.tone(btn.tone);
+            buf.set_style(rect, Style::new().bg(theme.surface_alt).fg(fg));
+            buf.set_line(
+                x,
+                area.y,
+                &Line::from(Span::styled(
+                    ellipsize(&text, w as usize),
+                    Style::new().fg(fg).add_modifier(Modifier::BOLD),
+                )),
+                w,
+            );
+            hits.toolbar_hits
+                .push((rect, format!("@tb:{}:{}", btn.scope.as_str(), btn.id)));
+            x = x.saturating_add(w + 1);
+        }
+    } else {
+        for btn in &toolbar.buttons {
+            let icon0 = btn.icon.first().map(String::as_str).unwrap_or("");
+            let icon1 = btn.icon.get(1).map(String::as_str).unwrap_or("");
+            let content_w = str_width(btn.label)
+                .max(str_width(icon0))
+                .max(str_width(icon1))
+                .clamp(4, 20);
+            let tile_w = (content_w + 2) as u16;
+            if x + tile_w > limit_x {
+                break;
+            }
+            let rect = Rect::new(x, area.y, tile_w, 3);
+            let fg = theme.tone(btn.tone);
+            buf.set_style(rect, Style::new().bg(theme.surface_alt).fg(fg));
+
+            let center_text = |s: &str, w: usize| -> String {
+                let sw = str_width(s);
+                if sw >= w {
+                    ellipsize(s, w)
+                } else {
+                    let left = (w - sw) / 2;
+                    let right = w - sw - left;
+                    format!("{}{}{}", " ".repeat(left), s, " ".repeat(right))
+                }
+            };
+            let tw = tile_w as usize;
+            if btn.icon.len() >= 2 {
+                buf.set_line(
+                    x,
+                    area.y,
+                    &Line::from(Span::styled(center_text(icon0, tw), Style::new().fg(fg))),
+                    tile_w,
+                );
+                buf.set_line(
+                    x,
+                    area.y + 1,
+                    &Line::from(Span::styled(center_text(icon1, tw), Style::new().fg(fg))),
+                    tile_w,
+                );
+                buf.set_line(
+                    x,
+                    area.y + 2,
+                    &Line::from(Span::styled(
+                        center_text(btn.label, tw),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    )),
+                    tile_w,
+                );
+            } else {
+                let top_glyph = if icon0.is_empty() { "·" } else { icon0 };
+                buf.set_line(
+                    x,
+                    area.y,
+                    &Line::from(Span::styled(
+                        center_text(top_glyph, tw),
+                        Style::new().fg(fg).add_modifier(Modifier::BOLD),
+                    )),
+                    tile_w,
+                );
+                buf.set_line(
+                    x,
+                    area.y + 2,
+                    &Line::from(Span::styled(
+                        center_text(btn.label, tw),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    )),
+                    tile_w,
+                );
+            }
+            hits.toolbar_hits
+                .push((rect, format!("@tb:{}:{}", btn.scope.as_str(), btn.id)));
+            x = x.saturating_add(tile_w + 1);
+        }
+    }
+}
+
+/// Dedicated Project Overview & Action Ribbon customization screen.
+fn render_project_screen(
+    frame: &mut Frame,
+    area: Rect,
+    proj: &ProjectView<'_>,
+    center_hits: &mut Vec<(Rect, String)>,
+    theme: &Theme,
+) {
+    let buf = frame.buffer_mut();
+    buf.set_style(area, Style::new().bg(theme.terminal_bg).fg(theme.text));
+    if area.width < 24 || area.height < 6 {
+        return;
+    }
+    let pad_x = area.x + 2;
+    let content_w = (area.width as usize).saturating_sub(4).max(20);
+    let mut rows: Vec<(Vec<HitSpan>, Option<String>)> = Vec::new();
+    let empty_row = || (Vec::<HitSpan>::new(), None::<String>);
+
+    let mut title_spans = vec![HitSpan {
+        text: ellipsize(proj.name, content_w.saturating_sub(24).max(12)),
+        style: Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+        hit_id: None,
+    }];
+    if let Some(branch) = proj.git_branch {
+        title_spans.push(HitSpan {
+            text: format!("   git:{branch}"),
+            style: Style::new().fg(theme.success),
+            hit_id: None,
+        });
+    }
+    rows.push((title_spans, None));
+    rows.push((
+        vec![HitSpan {
+            text: ellipsize(proj.path, content_w),
+            style: Style::new().fg(theme.dim),
+            hit_id: None,
+        }],
+        None,
+    ));
+    rows.push(empty_row());
+
+    let actions = vec![
+        HitSpan {
+            text: " + New Orchestration ".into(),
+            style: Style::new()
+                .bg(theme.accent)
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@proj:new-orch".into()),
+        },
+        HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " Open Shell ".into(),
+            style: Style::new().bg(theme.surface_alt).fg(theme.text),
+            hit_id: Some("@proj:shell".into()),
+        },
+        HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " + Action Button ".into(),
+            style: Style::new()
+                .bg(theme.surface_alt)
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@proj:tb-add".into()),
+        },
+        HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " Rename ".into(),
+            style: Style::new().bg(theme.surface_alt).fg(theme.muted),
+            hit_id: Some("@proj:rename".into()),
+        },
+        HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " Remove ".into(),
+            style: Style::new().bg(theme.surface_alt).fg(theme.danger),
+            hit_id: Some("@proj:remove".into()),
+        },
+    ];
+    rows.push((actions, None));
+    rows.push(empty_row());
+    rows.push((
+        vec![HitSpan {
+            text: "─".repeat(content_w),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        }],
+        None,
+    ));
+
+    rows.push((
+        vec![HitSpan {
+            text: format!("▍ Orchestrations ({})", proj.orchestrations.len()),
+            style: Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            hit_id: None,
+        }],
+        None,
+    ));
+    if proj.orchestrations.is_empty() {
+        rows.push((
+            vec![HitSpan {
+                text: "  No orchestrations in this project yet. Click '+ New Orchestration' or press 'n'.".into(),
+                style: Style::new().fg(theme.dim),
+                hit_id: None,
+            }],
+            None,
+        ));
+    } else {
+        for o in &proj.orchestrations {
+            let dot = if o.running > 0 { "●" } else { "○" };
+            let dot_fg = if o.running > 0 {
+                theme.success
+            } else {
+                theme.muted
+            };
+            let goal_part = o
+                .goal
+                .map(|g| format!("  ·  {}", ellipsize(g, content_w.saturating_sub(36).max(12))))
+                .unwrap_or_default();
+            rows.push((
+                vec![
+                    HitSpan {
+                        text: format!("  {dot} "),
+                        style: Style::new().fg(dot_fg).add_modifier(Modifier::BOLD),
+                        hit_id: Some(format!("@proj:open-orch:{}", o.orch_id)),
+                    },
+                    HitSpan {
+                        text: o.name.to_string(),
+                        style: Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        hit_id: Some(format!("@proj:open-orch:{}", o.orch_id)),
+                    },
+                    HitSpan {
+                        text: format!("  ({}/{})", o.running, o.total),
+                        style: Style::new().fg(if o.running > 0 {
+                            theme.success
+                        } else {
+                            theme.dim
+                        }),
+                        hit_id: Some(format!("@proj:open-orch:{}", o.orch_id)),
+                    },
+                    HitSpan {
+                        text: goal_part,
+                        style: Style::new().fg(theme.muted),
+                        hit_id: Some(format!("@proj:open-orch:{}", o.orch_id)),
+                    },
+                ],
+                Some(format!("@proj:open-orch:{}", o.orch_id)),
+            ));
+        }
+    }
+
+    rows.push(empty_row());
+    rows.push((
+        vec![HitSpan {
+            text: "─".repeat(content_w),
+            style: Style::new().fg(theme.border),
+            hit_id: None,
+        }],
+        None,
+    ));
+
+    rows.push((
+        vec![HitSpan {
+            text: format!(
+                "▍ Action Ribbon · Project ({}) + Global ({})",
+                proj.project_toolbar.len(),
+                proj.global_toolbar.len()
+            ),
+            style: Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            hit_id: None,
+        }],
+        None,
+    ));
+    rows.push((
+        vec![HitSpan {
+            text: "  Customize buttons manually here or let agents manage them via MCP (toolbar_upsert_button).".into(),
+            style: Style::new().fg(theme.dim),
+            hit_id: None,
+        }],
+        None,
+    ));
+    let mut render_tb_list = |title: &str, scope: ToolbarScope, list: &[ToolbarButtonView<'_>]| {
+        rows.push(empty_row());
+        rows.push((
+            vec![HitSpan {
+                text: format!("  {title}"),
+                style: Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+                hit_id: None,
+            }],
+            None,
+        ));
+        if list.is_empty() {
+            rows.push((
+                vec![HitSpan {
+                    text: "    (none)".into(),
+                    style: Style::new().fg(theme.dim),
+                    hit_id: None,
+                }],
+                None,
+            ));
+            return;
+        }
+        for b in list {
+            let fg = theme.tone(b.tone);
+            let icon_preview = if b.icon.is_empty() {
+                "·".to_string()
+            } else {
+                b.icon.join(" / ")
+            };
+            let scope_s = scope.as_str();
+            let desc_part = b
+                .description
+                .map(|d| format!("  {}", ellipsize(d, 28)))
+                .unwrap_or_default();
+            rows.push((
+                vec![
+                    HitSpan {
+                        text: format!("    [{}] ", ellipsize(&icon_preview, 14)),
+                        style: Style::new().fg(fg),
+                        hit_id: Some(format!("@proj:tb-run:{scope_s}:{}", b.id)),
+                    },
+                    HitSpan {
+                        text: format!("{:<16}", ellipsize(b.label, 16)),
+                        style: Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        hit_id: Some(format!("@proj:tb-run:{scope_s}:{}", b.id)),
+                    },
+                    HitSpan {
+                        text: " Run ".into(),
+                        style: Style::new().bg(theme.surface_alt).fg(theme.success),
+                        hit_id: Some(format!("@proj:tb-run:{scope_s}:{}", b.id)),
+                    },
+                    HitSpan {
+                        text: " ".into(),
+                        style: Style::default(),
+                        hit_id: None,
+                    },
+                    HitSpan {
+                        text: " Edit ".into(),
+                        style: Style::new().bg(theme.surface_alt).fg(theme.info),
+                        hit_id: Some(format!("@proj:tb-edit:{scope_s}:{}", b.id)),
+                    },
+                    HitSpan {
+                        text: " ".into(),
+                        style: Style::default(),
+                        hit_id: None,
+                    },
+                    HitSpan {
+                        text: " × ".into(),
+                        style: Style::new().bg(theme.surface_alt).fg(theme.danger),
+                        hit_id: Some(format!("@proj:tb-del:{scope_s}:{}", b.id)),
+                    },
+                    HitSpan {
+                        text: desc_part,
+                        style: Style::new().fg(theme.dim),
+                        hit_id: None,
+                    },
+                ],
+                None,
+            ));
+        }
+    };
+    render_tb_list("Project buttons (this folder only)", ToolbarScope::Project, &proj.project_toolbar);
+    render_tb_list("Global buttons (every workspace)", ToolbarScope::Global, &proj.global_toolbar);
+
+    let legend_h = usize::from(area.height >= 10);
+    let view_h = (area.height as usize).saturating_sub(legend_h);
+    let max_scroll = rows.len().saturating_sub(view_h);
+    let scroll = proj.scroll.min(max_scroll);
+    let right = area.right().saturating_sub(1);
+    for (vi, (spans, fallback_hit)) in rows.into_iter().skip(scroll).take(view_h).enumerate() {
+        let y = area.y + vi as u16;
+        let mut x = pad_x;
+        for hs in spans {
+            if x >= right {
+                break;
+            }
+            let w = str_width(&hs.text) as u16;
+            let draw_w = w.min(right.saturating_sub(x));
+            if draw_w == 0 {
+                continue;
+            }
+            let line = Line::from(Span::styled(hs.text, hs.style));
+            buf.set_line(x, y, &line, draw_w);
+            if let Some(hit_id) = hs.hit_id {
+                center_hits.push((Rect::new(x, y, draw_w, 1), hit_id));
+            }
+            x = x.saturating_add(draw_w);
+        }
+        if let Some(fb) = fallback_hit
+            && x < right
+        {
+            center_hits.push((Rect::new(x, y, right - x, 1), fb));
+        }
+    }
+    if legend_h == 1 {
+        let ly = area.bottom().saturating_sub(1);
+        let legend = ellipsize(
+            "n new orchestration · c open shell · b add action button · r rename · X remove from Konsol",
+            content_w,
+        );
+        buf.set_line(
+            pad_x,
+            ly,
+            &Line::from(Span::styled(legend, Style::new().fg(theme.dim))),
+            content_w as u16,
+        );
     }
 }
 
@@ -2363,6 +2887,7 @@ fn render_overlay(
             agent_count,
             running_count,
             is_legacy_task,
+            is_project,
             confirm_input,
             error,
         } => {
@@ -2379,7 +2904,9 @@ fn render_overlay(
                 .bg(theme.surface_alt)
                 .fg(theme.bright)
                 .add_modifier(Modifier::BOLD);
-            let scope_note = if *is_legacy_task {
+            let scope_note = if *is_project {
+                "Only removes this project entry and its custom buttons from Konsol.".to_string()
+            } else if *is_legacy_task {
                 "Only removes this legacy task entry from Konsol state.".to_string()
             } else if *running_count > 0 {
                 format!(
@@ -2398,7 +2925,9 @@ fn render_overlay(
                 Span::raw("    "),
                 Span::styled("  Cancel  ", cancel_style),
             ]);
-            let kind_word = if *is_legacy_task {
+            let kind_word = if *is_project {
+                "Remove project "
+            } else if *is_legacy_task {
                 "Remove legacy entry "
             } else {
                 "Remove orchestration "
@@ -2446,7 +2975,12 @@ fn render_overlay(
                 "Type 'delete' then press Enter · Esc cancel",
                 Style::new().fg(theme.dim),
             ));
-            ("Delete Orchestration?", 70, lines)
+            let title = if *is_project {
+                "Delete Project?"
+            } else {
+                "Delete Orchestration?"
+            };
+            (title, 70, lines)
         }
         OverlayModel::ConfirmRemoveAgent {
             orch_name,
@@ -2576,6 +3110,518 @@ fn render_overlay(
                 Style::new().fg(theme.dim),
             ));
             ("Plugins · ACP Adapters", 88, lines)
+        }
+        OverlayModel::Settings {
+            version,
+            config_path,
+            accent,
+            custom_hex,
+            editing_hex,
+            mcp_enabled,
+            mcp_host,
+            mcp_port_input,
+            editing_port,
+            mcp_active_url,
+            selected,
+            plugins_installed,
+            plugins_total,
+            error,
+        } => {
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Konsol ", Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("v{version}"), Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled("   ·   config: ", Style::new().fg(theme.dim)),
+                    Span::styled(ellipsize(config_path, 46), Style::new().fg(theme.muted)),
+                ]),
+                plain_line("─".repeat(72), Style::new().fg(theme.border)),
+                plain_line(
+                    "Theme Accent Color (borders, focus, active indicators)",
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            let editing_any = *editing_hex || *editing_port;
+            for (i, &preset) in ThemeAccentPreset::ALL.iter().enumerate() {
+                let is_sel = *selected == i && !editing_any;
+                let is_active = ThemeAccentPreset::parse(accent) == Some(preset);
+                let (r, g, b) = preset.rgb();
+                let fg = Color::Rgb(r, g, b);
+                let marker = if is_sel { "▸ " } else { "  " };
+                let badge = if is_active { "  (active)" } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        marker.to_string(),
+                        if is_sel {
+                            Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+                        } else {
+                            Style::new().fg(theme.dim)
+                        },
+                    ),
+                    Span::styled("██ ", Style::new().fg(fg)),
+                    Span::styled(
+                        format!("{:<18}", preset.label()),
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(fg).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(
+                        format!("#{r:02X}{g:02X}{b:02X}{badge}"),
+                        Style::new().fg(if is_active { theme.success } else { theme.dim }),
+                    ),
+                ]));
+            }
+            let hex_idx = ThemeAccentPreset::ALL.len();
+            let hex_sel = (*selected == hex_idx && !*editing_port) || *editing_hex;
+            let hex_marker = if hex_sel { "▸ " } else { "  " };
+            let hex_display = if *editing_hex {
+                format!("{custom_hex}█")
+            } else if custom_hex.is_empty() {
+                "#RRGGBB (press Enter to enter custom hex)".to_string()
+            } else {
+                custom_hex.to_string()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(hex_marker, Style::new().fg(theme.accent)),
+                Span::styled(
+                    "Custom Hex: ",
+                    if hex_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+                Span::styled(
+                    hex_display,
+                    if *editing_hex {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.bright)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.info)
+                    },
+                ),
+            ]));
+            lines.push(Line::default());
+            let (srv_dot, srv_status, srv_color) = match mcp_active_url {
+                Some(url) => ("● ", url.to_string(), theme.success),
+                None => ("○ ", "stopped".to_string(), theme.dim),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "MCP & Hooks Server  ",
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(srv_dot, Style::new().fg(srv_color)),
+                Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
+            ]));
+            let mcp_toggle_idx = hex_idx + 1;
+            let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if mcp_toggle_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "Server Status: ",
+                    if mcp_toggle_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+                Span::styled(
+                    if *mcp_enabled {
+                        "[x] Enabled  (Enter/Space to stop)"
+                    } else {
+                        "[ ] Disabled (Enter/Space to start)"
+                    },
+                    Style::new().fg(if *mcp_enabled {
+                        theme.success
+                    } else {
+                        theme.warning
+                    }),
+                ),
+            ]));
+            let mcp_port_idx = hex_idx + 2;
+            let mcp_port_sel = (*selected == mcp_port_idx && !*editing_hex) || *editing_port;
+            let port_display = if *editing_port {
+                format!("{mcp_port_input}█")
+            } else {
+                format!("{mcp_port_input}  ({mcp_host} · Enter to edit & restart)")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if mcp_port_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "MCP Port:      ",
+                    if mcp_port_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+                Span::styled(
+                    port_display,
+                    if *editing_port {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.bright)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.info)
+                    },
+                ),
+            ]));
+            lines.push(Line::default());
+            let plug_idx = hex_idx + 3;
+            let plug_sel = *selected == plug_idx && !editing_any;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if plug_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    format!(" ACP Plugins ({plugins_installed}/{plugins_total} installed) — Open Manager "),
+                    if plug_sel {
+                        Style::new()
+                            .bg(theme.accent)
+                            .fg(theme.terminal_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                            .bg(theme.surface_alt)
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    },
+                ),
+            ]));
+            if let Some(err) = error {
+                lines.push(plain_line(format!("✗ {err}"), Style::new().fg(theme.danger)));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓/scroll choose · Enter edit/apply · Esc close  (Cmd+Shift+P / Ctrl+Shift+P / Ctrl+B ,)",
+                Style::new().fg(theme.dim),
+            ));
+            ("Settings", 78, lines)
+        }
+        OverlayModel::FolderPicker {
+            current_dir,
+            entries,
+            selected,
+            show_hidden,
+            creating_folder,
+            new_folder_name,
+            error,
+        } => {
+            let max_visible = 12usize;
+            let total = entries.len();
+            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(total);
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Folder: ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        ellipsize(current_dir, 66),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                plain_line("─".repeat(74), Style::new().fg(theme.border)),
+            ];
+            if *creating_folder {
+                lines.push(plain_line(
+                    "New folder name (created inside current folder):",
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(dialog_input_line(new_folder_name, theme));
+                if let Some(err) = error {
+                    lines.push(plain_line(format!("✗ {err}"), Style::new().fg(theme.danger)));
+                }
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    "Enter create & enter · Esc back",
+                    Style::new().fg(theme.dim),
+                ));
+                ("New Folder", 78, lines)
+            } else {
+                if entries.is_empty() {
+                    lines.push(plain_line("  (no subfolders)", Style::new().fg(theme.dim)));
+                } else {
+                    for (idx, entry) in entries.iter().enumerate().take(win_end).skip(win_start) {
+                        let is_sel = idx == sel;
+                        let marker = if is_sel { "▸ " } else { "  " };
+                        let icon = if entry.is_parent { "↩ " } else { "▪ " };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("{marker}{icon}"),
+                                if is_sel {
+                                    Style::new().bg(theme.selection_bg).fg(theme.accent)
+                                } else {
+                                    Style::new().fg(theme.muted)
+                                },
+                            ),
+                            Span::styled(
+                                ellipsize(entry.name, 66),
+                                if is_sel {
+                                    Style::new()
+                                        .bg(theme.selection_bg)
+                                        .fg(theme.selection_fg)
+                                        .add_modifier(Modifier::BOLD)
+                                } else if entry.is_parent {
+                                    Style::new().fg(theme.muted)
+                                } else {
+                                    Style::new().fg(theme.text)
+                                },
+                            ),
+                        ]));
+                    }
+                }
+                if let Some(err) = error {
+                    lines.push(Line::default());
+                    for w in wrap_plain(err, 72) {
+                        lines.push(plain_line(w, Style::new().fg(theme.danger)));
+                    }
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "   Go   ",
+                        Style::new()
+                            .bg(theme.surface_alt)
+                            .fg(theme.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        " Choose ",
+                        Style::new()
+                            .bg(theme.accent)
+                            .fg(theme.terminal_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        " + New Folder ",
+                        Style::new()
+                            .bg(theme.surface_alt)
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        " Cancel ",
+                        Style::new().bg(theme.surface_alt).fg(theme.muted),
+                    ),
+                ]));
+                lines.push(plain_line(
+                    format!(
+                        "↑↓/scroll select · Enter/→ Go · c/Space Choose · n New Folder · . hidden({}) · Esc",
+                        if *show_hidden { "on" } else { "off" }
+                    ),
+                    Style::new().fg(theme.dim),
+                ));
+                ("Select Project Folder", 80, lines)
+            }
+        }
+        OverlayModel::ProjectsList {
+            items,
+            selected,
+            filter,
+        } => {
+            let max_visible = 12usize;
+            let total = items.len();
+            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(total);
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Filter: ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        if filter.is_empty() {
+                            "(type to search projects)".to_string()
+                        } else {
+                            format!("{filter}█")
+                        },
+                        if filter.is_empty() {
+                            Style::new().fg(theme.dim)
+                        } else {
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                ]),
+                plain_line("─".repeat(74), Style::new().fg(theme.border)),
+            ];
+            if items.is_empty() {
+                lines.push(plain_line(
+                    "  No matching projects. Click '+ New Project' to add a folder.",
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                for (idx, item) in items.iter().enumerate().take(win_end).skip(win_start) {
+                    let is_sel = idx == sel;
+                    let marker = if is_sel { "▸ " } else { "  " };
+                    let hidden_tag = if item.hidden { " [hidden]" } else { "" };
+                    let meta = format!(
+                        " ({} orch · {} btn){hidden_tag} ",
+                        item.orch_count, item.toolbar_count
+                    );
+                    let name_col = format!("{:<18}", ellipsize(item.name, 18));
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{marker}{name_col}"),
+                            if is_sel {
+                                Style::new()
+                                    .bg(theme.selection_bg)
+                                    .fg(theme.selection_fg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                            },
+                        ),
+                        Span::styled(meta, Style::new().fg(theme.accent)),
+                        Span::styled(ellipsize(item.path, 34), Style::new().fg(theme.dim)),
+                    ]));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    " + New Project ",
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    "↑↓/scroll select · Enter open · Esc close",
+                    Style::new().fg(theme.dim),
+                ),
+            ]));
+            ("All Projects", 80, lines)
+        }
+        OverlayModel::ToolbarEditor {
+            is_edit,
+            scope,
+            label,
+            icon_input,
+            command,
+            tone,
+            active_field,
+            error,
+        } => {
+            let field_lbl = |idx: usize| {
+                if *active_field == idx {
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.muted)
+                }
+            };
+            let scope_text = match scope {
+                ToolbarScope::Project => "Project (this directory)",
+                ToolbarScope::Global => "Global (every workspace)",
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Scope (Tab/Space): ", field_lbl(0)),
+                    Span::styled(
+                        format!(" {scope_text} "),
+                        Style::new()
+                            .bg(theme.surface_alt)
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::default(),
+                plain_line("Label:", field_lbl(1)),
+                if *active_field == 1 {
+                    dialog_input_line(label, theme)
+                } else {
+                    plain_line(format!("  {label}"), Style::new().fg(theme.text))
+                },
+                Line::default(),
+                plain_line(
+                    "Icon (optional: single glyph e.g. ▶, or 2 TUI lines separated by | e.g. ╭▶╮|╰─╯):",
+                    field_lbl(2),
+                ),
+                if *active_field == 2 {
+                    dialog_input_line(icon_input, theme)
+                } else {
+                    plain_line(format!("  {icon_input}"), Style::new().fg(theme.text))
+                },
+                Line::default(),
+                plain_line("Command to run (executes in project workspace):", field_lbl(3)),
+                if *active_field == 3 {
+                    dialog_input_line(command, theme)
+                } else {
+                    plain_line(format!("  {command}"), Style::new().fg(theme.info))
+                },
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Tone (Space): ", field_lbl(4)),
+                    Span::styled(
+                        format!(" {:?} ", tone),
+                        Style::new()
+                            .bg(theme.surface_alt)
+                            .fg(theme.tone(*tone))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+            ];
+            if let Some(err) = error {
+                lines.push(plain_line(format!("✗ {err}"), Style::new().fg(theme.danger)));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "  Save  ",
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    " Cancel ",
+                    Style::new().bg(theme.surface_alt).fg(theme.muted),
+                ),
+            ]));
+            lines.push(plain_line(
+                "Tab / ↑↓ switch field · Space cycle Scope/Tone · Enter save · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            let title = if *is_edit {
+                "Edit Action Ribbon Button"
+            } else {
+                "New Action Ribbon Button"
+            };
+            (title, 82, lines)
         }
         OverlayModel::ConfirmQuit {
             selected,
@@ -2843,6 +3889,138 @@ fn render_overlay(
                         "@quit:cancel".into(),
                     ));
                 }
+            }
+        }
+        OverlayModel::Settings { .. } => {
+            for i in 0..ThemeAccentPreset::ALL.len() {
+                let row = (3 + i) as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@settings:accent:{i}"),
+                    ));
+                }
+            }
+            let hex_row = (3 + ThemeAccentPreset::ALL.len()) as u16;
+            if hex_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + hex_row, padded.width, 1),
+                    "@settings:hex".into(),
+                ));
+            }
+            // hex_row + 1 is blank, hex_row + 2 is MCP & Hooks Server header
+            let mcp_toggle_row = hex_row + 3;
+            if mcp_toggle_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + mcp_toggle_row, padded.width, 1),
+                    "@settings:mcp-toggle".into(),
+                ));
+            }
+            let mcp_port_row = hex_row + 4;
+            if mcp_port_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + mcp_port_row, padded.width, 1),
+                    "@settings:mcp-port".into(),
+                ));
+            }
+            // hex_row + 5 is blank, hex_row + 6 is ACP Plugins
+            let plug_row = hex_row + 6;
+            if plug_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + plug_row, padded.width, 1),
+                    "@settings:plugins".into(),
+                ));
+            }
+        }
+        OverlayModel::FolderPicker {
+            entries,
+            selected,
+            creating_folder: false,
+            error,
+            ..
+        } => {
+            let max_visible = 12usize;
+            let total = entries.len();
+            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(total);
+            let shown_rows = (win_end - win_start).max(1);
+            for (vi, idx) in (win_start..win_end).enumerate() {
+                let row = (2 + vi) as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@fp:row:{idx}"),
+                    ));
+                }
+            }
+            let err_rows = error
+                .map(|e| 1 + wrap_plain(e, 72).len())
+                .unwrap_or(0);
+            let btn_row = (2 + shown_rows + err_rows + 1) as u16;
+            if btn_row < padded.height {
+                let x0 = padded.x;
+                overlay_hits.push((Rect::new(x0, padded.y + btn_row, 8, 1), "@fp:go".into()));
+                overlay_hits.push((
+                    Rect::new(x0 + 10, padded.y + btn_row, 8, 1),
+                    "@fp:choose".into(),
+                ));
+                overlay_hits.push((
+                    Rect::new(x0 + 20, padded.y + btn_row, 14, 1),
+                    "@fp:mkdir".into(),
+                ));
+                overlay_hits.push((
+                    Rect::new(x0 + 36, padded.y + btn_row, 8, 1),
+                    "@fp:cancel".into(),
+                ));
+            }
+        }
+        OverlayModel::ProjectsList {
+            items, selected, ..
+        } => {
+            let max_visible = 12usize;
+            let total = items.len();
+            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(total);
+            let shown_rows = (win_end - win_start).max(1);
+            for (vi, idx) in (win_start..win_end).enumerate() {
+                let row = (2 + vi) as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@plist:{idx}"),
+                    ));
+                }
+            }
+            let btn_row = (2 + shown_rows + 1) as u16;
+            if btn_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + btn_row, 15, 1),
+                    "@plist:new".into(),
+                ));
+            }
+        }
+        OverlayModel::ToolbarEditor { error, .. } => {
+            let err_rows = usize::from(error.is_some());
+            let btn_row = (13 + err_rows) as u16;
+            if btn_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + btn_row, 8, 1),
+                    "@tbed:save".into(),
+                ));
+                overlay_hits.push((
+                    Rect::new(padded.x + 11, padded.y + btn_row, 8, 1),
+                    "@tbed:cancel".into(),
+                ));
             }
         }
         _ => {}
@@ -3129,6 +4307,7 @@ mod tests {
                 active: true,
             }],
             active_tab: 0,
+            toolbar: ToolbarView::default(),
             left: None,
             right: None,
             center: Some(CenterModel {
@@ -3143,6 +4322,7 @@ mod tests {
                     session_id: Some("sess-42"),
                 }),
                 orchestration: None,
+                project: None,
                 error: None,
                 focused: true,
                 status_text: "acp ready",

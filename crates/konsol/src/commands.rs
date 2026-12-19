@@ -305,6 +305,15 @@ impl App {
                 task,
                 max_chars,
             } => self.cmd_git_diff(path, task, max_chars).await,
+            AppCommand::ToolbarGet { scope, cwd } => {
+                self.cmd_toolbar_get(scope.as_deref(), cwd.as_deref())
+            }
+            AppCommand::ToolbarUpsertButton { scope, cwd, button } => {
+                self.cmd_toolbar_upsert_button(scope, cwd.as_deref(), button)
+            }
+            AppCommand::ToolbarRemoveButton { scope, cwd, id } => {
+                self.cmd_toolbar_remove_button(scope, cwd.as_deref(), &id)
+            }
         }
     }
 
@@ -4038,9 +4047,10 @@ mod tests {
             .join("\n");
         for needle in [
             "Shells",
-            "Orchestration",
+            "Projects",
             "+ New shell",
             "+ New",
+            "≡ List",
             "×",
         ] {
             assert!(
@@ -4084,13 +4094,13 @@ mod tests {
         assert_eq!(h.app.tabs.len(), 1, "clicking nav × closes the tab");
         assert_eq!(h.app.tabs[0].id, "tab-1");
 
-        // Clicking the "+ New" row opens the orchestration dialog.
+        // Clicking the "+ New" row under Projects opens the folder picker dialog.
         let draw_again = Terminal::new(TestBackend::new(110, 32));
         let _ = draw_again;
         h.app.draw(&mut terminal).unwrap();
         let new_rect = h.app.hits.action_rects[0]
             .iter()
-            .find(|(_, id)| id == "@new-orchestration")
+            .find(|(_, id)| id == "@new-project")
             .map(|(rect, _)| *rect)
             .expect("+ New row is clickable");
         let click = crossterm::event::MouseEvent {
@@ -4101,8 +4111,8 @@ mod tests {
         };
         h.app.handle_event(crossterm::event::Event::Mouse(click));
         assert!(
-            matches!(h.app.overlay, Some(Overlay::NewOrchestration { .. })),
-            "clicking + New opens the New Orchestration dialog"
+            matches!(h.app.overlay, Some(Overlay::FolderPicker { .. })),
+            "clicking + New under Projects opens the FolderPicker dialog"
         );
         assert!(
             h.app
@@ -6481,6 +6491,469 @@ time.sleep(2)
         assert!(
             found_colored_body,
             "Agent Comms message body text should render in the agent's selected Orange RGB color"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn settings_dialog_accent_presets_custom_hex_and_plugins_jump() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+
+        // 1. Cmd+Shift+P opens Settings dialog.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('P'),
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        )));
+        assert!(matches!(h.app.overlay, Some(Overlay::Settings { .. })));
+        h.app.draw(&mut terminal).unwrap();
+
+        // Click Orange preset (index 3 in ThemeAccentPreset::ALL).
+        let orange_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:accent:3")
+            .map(|(r, _)| *r)
+            .expect("Settings should have clickable Orange accent row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: orange_rect.x + 2,
+            row: orange_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(h.app.cfg.ui.accent, "orange");
+        assert_eq!(h.app.theme.accent, Color::Rgb(246, 157, 80));
+
+        // Enter custom #FF5500 hex color.
+        let hex_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:hex")
+            .map(|(r, _)| *r)
+            .expect("Settings should have clickable Custom Hex row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hex_rect.x + 2,
+            row: hex_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        for ch in "FF5500".chars() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(h.app.cfg.ui.accent, "#FF5500");
+        assert_eq!(h.app.theme.accent, Color::Rgb(0xFF, 0x55, 0x00));
+        assert_eq!(h.app.theme.border_focus, Color::Rgb(0xFF, 0x55, 0x00));
+
+        // Edit MCP server port in Settings -> queues live server restart with new port.
+        h.app.draw(&mut terminal).unwrap();
+        let port_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:mcp-port")
+            .map(|(r, _)| *r)
+            .expect("Settings should have clickable MCP Port row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: port_rect.x + 2,
+            row: port_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        for _ in 0..5 {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+            )));
+        }
+        for ch in "8901".chars() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(h.app.cfg.mcp.port, 8901);
+        assert!(h.app.cfg.mcp.enabled);
+        assert_eq!(
+            h.app.pending_mcp_restart.take(),
+            Some((true, "127.0.0.1".to_string(), 8901))
+        );
+        h.app.on_mcp_server_restarted(
+            true,
+            8901,
+            Some("http://127.0.0.1:8901/mcp".to_string()),
+            Some(8901),
+            None,
+        );
+        assert_eq!(
+            h.app.mcp_url.as_deref(),
+            Some("http://127.0.0.1:8901/mcp")
+        );
+
+        // Toggle MCP server off in Settings -> queues stop request.
+        h.app.draw(&mut terminal).unwrap();
+        let toggle_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:mcp-toggle")
+            .map(|(r, _)| *r)
+            .expect("Settings should have clickable MCP Status toggle row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle_rect.x + 2,
+            row: toggle_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.cfg.mcp.enabled);
+        assert_eq!(
+            h.app.pending_mcp_restart.take(),
+            Some((false, "127.0.0.1".to_string(), 8901))
+        );
+
+        // Clicking ACP Plugins inside Settings opens Overlay::Plugins.
+        h.app.draw(&mut terminal).unwrap();
+        let plug_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:plugins")
+            .map(|(r, _)| *r)
+            .expect("Settings should have ACP Plugins jump button");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: plug_rect.x + 2,
+            row: plug_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { .. })));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn customizable_action_ribbon_mcp_tools_multiline_tui_and_click() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+
+        // Initially empty.
+        let initial = h
+            .app
+            .execute_command(AppCommand::ToolbarGet {
+                scope: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(initial["layout_mode"], "empty");
+
+        // Add a single-line global button -> layout_mode becomes single_line.
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Global,
+                cwd: None,
+                button: ToolbarButton {
+                    id: "ping".into(),
+                    label: "Ping".into(),
+                    icon: vec!["▶".into()],
+                    description: Some("notify ping".into()),
+                    tone: Tone::Info,
+                    action: ActionSpec::Notify {
+                        message: "toolbar-ping-ok".into(),
+                        level: Some(Tone::Success),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let single = h
+            .app
+            .execute_command(AppCommand::ToolbarGet {
+                scope: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(single["layout_mode"], "single_line");
+
+        // Add a 2-line TUI art project button -> layout_mode dynamically switches to multi_line_tui!
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Project,
+                cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                button: ToolbarButton {
+                    id: "run-app".into(),
+                    label: "Run App".into(),
+                    icon: vec!["╭─▶─╮".into(), "╰───╯".into()],
+                    description: Some("run dev server".into()),
+                    tone: Tone::Success,
+                    action: ActionSpec::Notify {
+                        message: "ran-custom-tui-action".into(),
+                        level: Some(Tone::Success),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let multi = h
+            .app
+            .execute_command(AppCommand::ToolbarGet {
+                scope: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(multi["layout_mode"], "multi_line_tui");
+
+        // Render and verify 3-line tile hit rect exists, then click it!
+        h.app.draw(&mut terminal).unwrap();
+        let tile_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:project:run-app")
+            .map(|(r, _)| *r)
+            .expect("multi-line TUI toolbar button should be clickable");
+        assert_eq!(tile_rect.height, 3, "multi-line TUI button renders 3 rows tall");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tile_rect.x + 1,
+            row: tile_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app
+                .toasts
+                .iter()
+                .any(|t| t.message.contains("ran-custom-tui-action")),
+            "clicking Action Ribbon button executes its action"
+        );
+
+        // Remove the project button -> drops back to single_line.
+        h.app
+            .execute_command(AppCommand::ToolbarRemoveButton {
+                scope: ToolbarScope::Project,
+                cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                id: "run-app".into(),
+            })
+            .await
+            .unwrap();
+        let after = h
+            .app
+            .execute_command(AppCommand::ToolbarGet {
+                scope: None,
+                cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(after["layout_mode"], "single_line");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn projects_sidebar_recent_4_nested_orchestrations_folder_picker_and_overview() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(tmp.path());
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store);
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+
+        // Create 5 distinct project folders.
+        let mut dirs = Vec::new();
+        for i in 1..=5 {
+            let p = tmp.path().join(format!("proj-{i}"));
+            std::fs::create_dir_all(&p).unwrap();
+            let pid = h.app.ensure_project_for_path(&p, true);
+            // Force distinct monotonic recency timestamps so proj-5..proj-2 are top 4.
+            if let Some(proj) = h.app.projects.iter_mut().find(|x| x.id == pid) {
+                proj.last_opened_epoch_secs = 1_700_000_000 + i as i64;
+            }
+            dirs.push((pid, p));
+        }
+        h.app.sort_projects_by_recent();
+
+        // Create an orchestration under proj-5 and verify it nests under proj-5 in sidebar.
+        h.app.select_project(&dirs[4].0);
+        let orch_id = h
+            .app
+            .create_orchestration("SpaceOps".into(), Some("Orbit".into()));
+        h.app.draw(&mut terminal).unwrap();
+        let (nav_projs, _) = h.app.build_nav_projects_and_orphans();
+        assert_eq!(nav_projs.len(), 4, "sidebar shows only the 4 most recent projects");
+        assert_eq!(nav_projs[0].name, "proj-5");
+        assert!(
+            nav_projs[0]
+                .orchestrations
+                .iter()
+                .any(|o| o.orch_id == orch_id),
+            "orchestration is nested under its owning project"
+        );
+
+        // Open FolderPicker starting at tmp, create a New Folder, then Choose it -> opens ProjectView!
+        h.app.open_folder_picker(Some(tmp.path().to_path_buf()));
+        assert!(matches!(h.app.overlay, Some(Overlay::FolderPicker { .. })));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+        )));
+        for ch in "fresh-app".chars() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            tmp.path().join("fresh-app").is_dir(),
+            "New Folder creates directory on disk"
+        );
+        // Choose current folder ("fresh-app") as a Project.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert!(h.app.active_project.is_some());
+        h.app.draw(&mut terminal).unwrap();
+        let screen_text = h.app.hits.center_lines.join("\n");
+        assert!(
+            screen_text.contains("fresh-app") && screen_text.contains("Action Ribbon"),
+            "choosing a folder opens its dedicated Project Overview screen"
+        );
+
+        // ProjectsList shows all 6 projects and filters cleanly.
+        h.app.open_projects_list();
+        assert!(matches!(h.app.overlay, Some(Overlay::ProjectsList { .. })));
+        assert_eq!(h.app.filtered_project_indices("").len(), 6);
+        assert_eq!(h.app.filtered_project_indices("fresh-app").len(), 1);
+        h.app.overlay = None;
+
+        // Clicking "-" on a project row in the left sidebar hides it from the sidebar
+        // while keeping it in ProjectsList (and selecting it unhides it).
+        h.app.draw(&mut terminal).unwrap();
+        let fresh_id = h
+            .app
+            .projects
+            .iter()
+            .find(|p| p.name == "fresh-app")
+            .unwrap()
+            .id
+            .clone();
+        let hide_tok = format!("@hide-project:{fresh_id}");
+        let hide_rect = h
+            .app
+            .hits
+            .close_tab_rects
+            .iter()
+            .find(|(_, tok)| tok == &hide_tok)
+            .map(|(r, _)| *r)
+            .expect("project row should have clickable '-' hide button");
+        h.app.handle_event(Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: hide_rect.x,
+            row: hide_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let (nav_after_hide, _) = h.app.build_nav_projects_and_orphans();
+        assert!(
+            nav_after_hide.iter().all(|p| p.project_id != fresh_id),
+            "hidden project disappears from left sidebar"
+        );
+        assert_eq!(
+            h.app.filtered_project_indices("fresh-app").len(),
+            1,
+            "hidden project remains accessible in ProjectsList"
+        );
+        // Selecting it restores it to the sidebar.
+        h.app.select_project(&fresh_id);
+        let (nav_restored, _) = h.app.build_nav_projects_and_orphans();
+        assert!(
+            nav_restored.iter().any(|p| p.project_id == fresh_id),
+            "selecting hidden project restores it to the left sidebar"
+        );
+
+        // Clicking "×" on a project row opens the safe delete confirmation dialog
+        // and deletes ONLY from Konsol without touching the folder on disk.
+        let marker_file = tmp.path().join("fresh-app").join("keep-me.txt");
+        std::fs::write(&marker_file, "safe").unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let del_tok = format!("@project:{fresh_id}");
+        let del_rect = h
+            .app
+            .hits
+            .close_tab_rects
+            .iter()
+            .find(|(_, tok)| tok == &del_tok)
+            .map(|(r, _)| *r)
+            .expect("project row should have clickable '×' delete button");
+        h.app.handle_event(Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: del_rect.x,
+            row: del_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: crate::app::DeleteTarget::Project(_),
+                ..
+            })
+        ));
+        for ch in "delete".chars() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            h.app.projects.iter().all(|p| p.id != fresh_id),
+            "project removed from Konsol after typing delete"
+        );
+        assert!(
+            marker_file.is_file(),
+            "deleting a project from Konsol NEVER deletes files on disk"
         );
         h.app.shutdown_all().await;
     }

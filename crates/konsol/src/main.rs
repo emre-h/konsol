@@ -7,6 +7,7 @@ mod config;
 mod models;
 mod orchestration;
 mod plugins;
+mod projects;
 mod store;
 mod worktree;
 
@@ -404,7 +405,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     }
     let mcp_url = running_server.as_ref().map(|s| s.url.clone());
 
-    let instance = InstanceInfo {
+    let mut instance = InstanceInfo {
         pid: std::process::id(),
         url: mcp_url.clone(),
         port: running_server.as_ref().map(|s| s.port),
@@ -478,6 +479,45 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
 
     loop {
+        if let Some((enabled, host, port)) = app.pending_mcp_restart.take() {
+            if let Some(old) = running_server.take() {
+                old.stop().await;
+            }
+            if enabled {
+                let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"));
+                match serve(mcp_state, &host, port).await {
+                    Ok(server) => {
+                        tracing::info!("MCP server restarted on {}", server.url);
+                        let url = server.url.clone();
+                        let actual_port = server.port;
+                        instance.url = Some(url.clone());
+                        instance.port = Some(actual_port);
+                        let _ = instance.write();
+                        running_server = Some(server);
+                        app.on_mcp_server_restarted(true, port, Some(url), Some(actual_port), None);
+                    }
+                    Err(err) => {
+                        tracing::warn!("MCP server restart failed: {err:#}");
+                        instance.url = None;
+                        instance.port = None;
+                        let _ = instance.write();
+                        app.on_mcp_server_restarted(
+                            true,
+                            port,
+                            None,
+                            None,
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            } else {
+                tracing::info!("MCP server stopped via Settings");
+                instance.url = None;
+                instance.port = None;
+                let _ = instance.write();
+                app.on_mcp_server_restarted(false, port, None, None, None);
+            }
+        }
         if app.needs_draw {
             app.needs_draw = false;
             if let Err(err) = app.draw(&mut terminal) {
@@ -546,7 +586,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     restore_terminal();
     InstanceInfo::remove();
     if let Some(server) = running_server {
-        server.task.abort();
+        server.stop().await;
     }
     tracing::info!("konsol exiting");
     if let Some(log_path) = log_path {

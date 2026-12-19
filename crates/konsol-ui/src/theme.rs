@@ -1,6 +1,6 @@
 //! Colour palette for the Konsol TUI.
 
-use konsol_core::Tone;
+use konsol_core::{Tone, resolve_accent_rgb};
 use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Debug, Clone)]
@@ -35,24 +35,34 @@ impl Default for Theme {
 
 impl Theme {
     pub fn dark() -> Self {
+        Self::with_accent("blue")
+    }
+
+    pub fn with_accent(accent_spec: &str) -> Self {
+        let (r, g, b) = resolve_accent_rgb(accent_spec);
+        let accent = Color::Rgb(r, g, b);
+        let accent_soft = Color::Rgb(r / 2, g / 2, b / 2);
+        // Subtle selection background blending ~24% accent over dark surface (19, 24, 34).
+        let blend = |base: u8, top: u8| -> u8 { ((base as u16 * 76 + top as u16 * 24) / 100) as u8 };
+        let selection_bg = Color::Rgb(blend(19, r), blend(24, g), blend(34, b));
         Self {
             bg: Color::Rgb(13, 16, 23),
             surface: Color::Rgb(19, 24, 34),
             surface_alt: Color::Rgb(28, 35, 49),
             border: Color::Rgb(48, 60, 80),
-            border_focus: Color::Rgb(122, 162, 247),
+            border_focus: accent,
             text: Color::Rgb(214, 222, 235),
             bright: Color::Rgb(240, 244, 251),
             muted: Color::Rgb(139, 152, 171),
             dim: Color::Rgb(92, 106, 128),
-            accent: Color::Rgb(122, 162, 247),
-            accent_soft: Color::Rgb(60, 82, 128),
+            accent,
+            accent_soft,
             success: Color::Rgb(158, 206, 106),
             warning: Color::Rgb(224, 175, 104),
             danger: Color::Rgb(247, 118, 142),
             info: Color::Rgb(125, 207, 255),
             purple: Color::Rgb(187, 154, 247),
-            selection_bg: Color::Rgb(38, 54, 84),
+            selection_bg,
             selection_fg: Color::Rgb(240, 244, 251),
             terminal_bg: Color::Rgb(13, 16, 23),
             terminal_fg: Color::Rgb(214, 222, 235),

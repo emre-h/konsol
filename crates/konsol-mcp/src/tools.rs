@@ -821,6 +821,67 @@ pub fn all_tools() -> Vec<ToolDef> {
             read_only: true,
             destructive: false,
         },
+        ToolDef {
+            name: "toolbar_get",
+            title: "Inspect customizable Action Ribbon (toolbar)",
+            description: "Inspect the customizable UI Action Ribbon located between the top tab bar and the terminal/workspace area. Returns global buttons, per-project buttons, active directory/project info, and current layout mode (`empty`, `single_line`, or `multi_line_tui`). Call this first to see existing buttons before customizing.",
+            input_schema: obj(
+                json!({
+                    "scope": {"type": "string", "enum": ["all", "global", "project"], "description": "Which button scope to inspect (default: all)."},
+                    "cwd": {"type": "string", "description": "Optional project directory path to inspect (defaults to active project/tab directory)."}
+                }),
+                &[],
+            ),
+            read_only: true,
+            destructive: false,
+        },
+        ToolDef {
+            name: "toolbar_upsert_button",
+            title: "Add or update Action Ribbon button",
+            description: "Add or update a clickable button in Konsol's customizable Action Ribbon (either `global` for every workspace or `project` for a specific project directory). Supports single-line glyphs (`icon: \"▶\"`) or 2-line ASCII/Unicode TUI art icons (`icon: [\"╭─▶─╮\", \"╰───╯\"]`) rendered as compact 3-line mini-TUI tiles. Clicking the button executes `action` (e.g. `run_command`, `terminal_input`, `open_tab`, `agent_task`).",
+            input_schema: obj(
+                json!({
+                    "scope": {"type": "string", "enum": ["global", "project"], "default": "project", "description": "Target `global` (universal across all directories) or `project` (scoped to `cwd` / active project)."},
+                    "cwd": {"type": "string", "description": "Project directory path when scope is `project` (defaults to active project/tab directory)."},
+                    "button": {
+                        "type": "object",
+                        "required": ["label", "action"],
+                        "properties": {
+                            "id": {"type": "string", "description": "Stable button id (auto-generated if omitted; reuse to update in place)."},
+                            "label": {"type": "string", "description": "Short button label (max 32 chars)."},
+                            "icon": {
+                                "description": "Optional single-line glyph string (e.g. \"▶\") or array of 1-2 ASCII/Unicode TUI art lines (max 20 chars each) shown above the label.",
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {"type": "array", "items": {"type": "string"}, "maxItems": 2}
+                                ]
+                            },
+                            "description": {"type": "string", "description": "Optional short description shown in the Project overview toolbar editor."},
+                            "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger", "info", "muted"]},
+                            "action": action_schema()
+                        }
+                    }
+                }),
+                &["button"],
+            ),
+            read_only: false,
+            destructive: false,
+        },
+        ToolDef {
+            name: "toolbar_remove_button",
+            title: "Remove Action Ribbon button",
+            description: "Remove a button by `id` from the customizable Action Ribbon (`global` or `project` scope).",
+            input_schema: obj(
+                json!({
+                    "id": {"type": "string", "description": "Button id to remove."},
+                    "scope": {"type": "string", "enum": ["global", "project"], "default": "project"},
+                    "cwd": {"type": "string", "description": "Project directory path when scope is `project`."}
+                }),
+                &["id"],
+            ),
+            read_only: false,
+            destructive: false,
+        },
     ]
 }
 
@@ -870,7 +931,7 @@ mod tests {
             assert_eq!(tool.input_schema["type"], json!("object"));
             assert!(!tool.description.is_empty());
         }
-        assert!(tools.len() >= 39);
+        assert!(tools.len() >= 42);
         for expected in [
             "delegate_task",
             "task_wait",
@@ -882,6 +943,9 @@ mod tests {
             "message_send",
             "message_inbox",
             "action_invoke",
+            "toolbar_get",
+            "toolbar_upsert_button",
+            "toolbar_remove_button",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }

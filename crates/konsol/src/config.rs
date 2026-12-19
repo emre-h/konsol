@@ -117,6 +117,10 @@ pub struct UiConfig {
     /// Close orchestration task tabs automatically when their process exits.
     /// Off by default so finished threads stay open for review.
     pub close_task_tabs_on_exit: bool,
+    /// Accent color for UI borders, focus highlights, and active elements
+    /// (preset name like "blue", "cyan", "orange", "purple", "green", "rose",
+    /// "amber", "mono", or a custom `#RRGGBB` hex string).
+    pub accent: String,
 }
 
 impl Default for UiConfig {
@@ -127,6 +131,7 @@ impl Default for UiConfig {
             default_panels: true,
             close_shell_on_exit: true,
             close_task_tabs_on_exit: false,
+            accent: "blue".to_string(),
         }
     }
 }

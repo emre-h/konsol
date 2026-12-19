@@ -13,16 +13,17 @@ use konsol_acp::{
 use konsol_core::{
     ActionSpec, ActivityEvent, AgentAssignment, AgentColor, AgentMessage, AppCommand, Button,
     CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision, PermissionOption,
-    PermissionPolicy, PermissionRequestRecord, PermissionStatus, RuntimeKind, Side, TabSpec, Task,
-    TaskSpec, TaskStatus, Tone, TranscriptEntry, TranscriptKind, VerificationResult, Widget,
-    WidgetBody, WorktreeRecord, clamp_text, display_path, expand_tilde,
+    PermissionPolicy, PermissionRequestRecord, PermissionStatus, Project, RuntimeKind, Side,
+    TabSpec, Task, TaskSpec, TaskStatus, ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope,
+    TranscriptEntry, TranscriptKind, VerificationResult, Widget, WidgetBody, WorktreeRecord,
+    clamp_text, display_path, expand_tilde,
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
 use konsol_ui::model::{
-    AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, NavModel, NavShell,
-    NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel, PickerItem,
-    PluginItem, ScreenModel, TabChip, TextSelection, UiHits,
+    AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, FolderEntryView, NavModel,
+    NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel,
+    PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection, UiHits,
 };
 use ratatui::Frame;
 use ratatui::Terminal;
@@ -194,12 +195,14 @@ pub struct NewThreadState {
 pub enum RenameTarget {
     Tab(String),
     Orchestration(String),
+    Project(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
     Orchestration(String),
     LegacyTask(String),
+    Project(String),
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +275,37 @@ pub enum Overlay {
     },
     Plugins {
         selected: usize,
+    },
+    Settings {
+        selected: usize,
+        custom_hex: String,
+        editing_hex: bool,
+        mcp_port_input: String,
+        editing_port: bool,
+        error: Option<String>,
+    },
+    FolderPicker {
+        current_dir: PathBuf,
+        entries: Vec<crate::projects::FolderEntry>,
+        selected: usize,
+        show_hidden: bool,
+        creating_folder: bool,
+        new_folder_name: String,
+        error: Option<String>,
+    },
+    ProjectsList {
+        selected: usize,
+        filter: String,
+    },
+    ToolbarEditor {
+        editing_id: Option<String>,
+        scope: ToolbarScope,
+        label: String,
+        icon_input: String,
+        command: String,
+        tone: Tone,
+        active_field: usize,
+        error: Option<String>,
     },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
@@ -368,6 +402,21 @@ enum OverlayAction {
     },
     InstallPlugin(usize),
     RefreshPlugins,
+    OpenPluginsFromSettings,
+    ApplyAccent(String),
+    ToggleMcpServer,
+    ApplyMcpPort(u16),
+    ChooseProjectFolder(PathBuf),
+    SelectProjectById(String),
+    OpenFolderPickerFromList,
+    SaveToolbarButton {
+        editing_id: Option<String>,
+        scope: ToolbarScope,
+        label: String,
+        icon_input: String,
+        command: String,
+        tone: Tone,
+    },
     ConfirmQuit,
 }
 
@@ -384,6 +433,10 @@ pub struct App {
     pub overlay_scroll: u16,
     pub orchestrations: Vec<Orchestration>,
     pub active_orchestration: Option<String>,
+    pub projects: Vec<Project>,
+    pub active_project: Option<String>,
+    pub project_scroll: HashMap<String, usize>,
+    pub global_toolbar: Vec<ToolbarButton>,
     pub orch_selected_agent: HashMap<String, usize>,
     pub orch_selected_field: HashMap<String, usize>,
     pub orch_tab: HashMap<String, OrchestrationTab>,
@@ -410,6 +463,9 @@ pub struct App {
     pub panel_selected: [Option<String>; 2],
     pub hits: UiHits,
     pub mcp_url: Option<String>,
+    /// Set by Settings when the user changes MCP enabled state or port; the main
+    /// event loop drains this, stops the old server, and restarts it on the new port.
+    pub pending_mcp_restart: Option<(bool, String, u16)>,
     pub term_tx: UnboundedSender<TerminalEvent>,
     pub acp_tx: UnboundedSender<AcpEvent>,
     pub signal_tx: UnboundedSender<AppSignal>,
@@ -439,10 +495,11 @@ impl App {
     ) -> Self {
         let left_width = cfg.ui.left_width.clamp(16, 44);
         let right_width = cfg.ui.right_width.clamp(16, 44);
+        let theme = Theme::with_accent(&cfg.ui.accent);
         Self {
             cfg,
             cwd,
-            theme: Theme::dark(),
+            theme,
             tabs: Vec::new(),
             active: 0,
             focus: Focus::Center,
@@ -452,6 +509,10 @@ impl App {
             overlay_scroll: 0,
             orchestrations: Vec::new(),
             active_orchestration: None,
+            projects: Vec::new(),
+            active_project: None,
+            project_scroll: HashMap::new(),
+            global_toolbar: Vec::new(),
             orch_selected_agent: HashMap::new(),
             orch_selected_field: HashMap::new(),
             orch_tab: HashMap::new(),
@@ -477,6 +538,7 @@ impl App {
             panel_selected: [None, None],
             hits: UiHits::default(),
             mcp_url,
+            pending_mcp_restart: None,
             term_tx,
             acp_tx,
             signal_tx,
@@ -519,7 +581,10 @@ impl App {
                     self.permissions = state.permissions;
                 }
                 self.orchestrations = state.orchestrations;
+                self.projects = state.projects;
+                self.global_toolbar = state.global_toolbar;
                 self.reconcile_orchestrations();
+                self.sync_projects_from_orchestrations();
                 if !self.orchestrations.is_empty() {
                     self.log_activity(
                         "orchestration",
@@ -588,6 +653,8 @@ impl App {
             activity: self.activity.clone(),
             permissions: self.permissions.clone(),
             orchestrations: self.orchestrations.clone(),
+            projects: self.projects.clone(),
+            global_toolbar: self.global_toolbar.clone(),
         };
         if let Err(err) = store.save_snapshot_only(&snap) {
             tracing::warn!("failed to save state snapshot: {err:#}");
@@ -829,6 +896,16 @@ impl App {
     }
 
     fn active_workspace(&self) -> PathBuf {
+        if let Some(pid) = &self.active_project
+            && let Some(proj) = self.projects.iter().find(|p| &p.id == pid)
+        {
+            return PathBuf::from(&proj.path);
+        }
+        if let Some(oid) = &self.active_orchestration
+            && let Some(orch) = self.orchestrations.iter().find(|o| &o.id == oid)
+        {
+            return PathBuf::from(&orch.cwd);
+        }
         self.tabs
             .get(self.active)
             .map(|tab| tab.workspace.clone())
@@ -1496,6 +1573,7 @@ impl App {
             return;
         }
         self.active_orchestration = None;
+        self.active_project = None;
         if idx == self.active {
             return;
         }
@@ -1986,6 +2064,10 @@ impl App {
             }
             return true;
         }
+        if let Some(project_id) = id.strip_prefix("@project:") {
+            self.select_project(project_id);
+            return true;
+        }
         match id {
             "@new-shell" => {
                 self.new_shell_tab();
@@ -1993,6 +2075,14 @@ impl App {
             }
             "@new-orchestration" => {
                 self.open_new_orchestration_dialog();
+                true
+            }
+            "@new-project" => {
+                self.open_folder_picker(None);
+                true
+            }
+            "@list-projects" => {
+                self.open_projects_list();
                 true
             }
             _ => false,
@@ -3799,6 +3889,15 @@ impl App {
             }
             return;
         }
+        // Cmd+Shift+P (SUPER+SHIFT+P) or Ctrl+Shift+P opens Settings from anywhere.
+        let is_super = key.modifiers.contains(KeyModifiers::SUPER);
+        if (is_super || is_ctrl)
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+        {
+            self.open_settings();
+            return;
+        }
         // Ctrl+Shift+C copies the active drag selection (or visible center pane) to clipboard.
         if is_ctrl
             && key.modifiers.contains(KeyModifiers::SHIFT)
@@ -3830,6 +3929,10 @@ impl App {
     fn forward_key_to_terminal(&mut self, key: KeyEvent) {
         if self.active_orchestration.is_some() {
             self.handle_orchestration_key(key);
+            return;
+        }
+        if self.active_project.is_some() {
+            self.handle_project_key(key);
             return;
         }
         let is_acp = self
@@ -4645,6 +4748,383 @@ impl App {
                     _ => {}
                 }
             }
+            Overlay::Settings {
+                selected,
+                custom_hex,
+                editing_hex,
+                mcp_port_input,
+                editing_port,
+                error,
+            } => {
+                let preset_count = ThemeAccentPreset::ALL.len();
+                let hex_idx = preset_count;
+                let mcp_toggle_idx = preset_count + 1;
+                let mcp_port_idx = preset_count + 2;
+                let plugins_idx = preset_count + 3;
+                if *editing_hex {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *editing_hex = false;
+                            *error = None;
+                        }
+                        KeyCode::Backspace => {
+                            custom_hex.pop();
+                            *error = None;
+                        }
+                        KeyCode::Enter => {
+                            if konsol_core::parse_hex_rgb(custom_hex).is_some() {
+                                *editing_hex = false;
+                                *error = None;
+                                action = Some(OverlayAction::ApplyAccent(custom_hex.clone()));
+                            } else {
+                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
+                            }
+                        }
+                        KeyCode::Char(c)
+                            if (c == '#' || c.is_ascii_hexdigit()) && custom_hex.len() < 7 =>
+                        {
+                            custom_hex.push(c);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else if *editing_port {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *editing_port = false;
+                            *mcp_port_input = self.cfg.mcp.port.to_string();
+                            *error = None;
+                        }
+                        KeyCode::Backspace => {
+                            mcp_port_input.pop();
+                            *error = None;
+                        }
+                        KeyCode::Enter => {
+                            match mcp_port_input.trim().parse::<u16>() {
+                                Ok(port) if port > 0 => {
+                                    *editing_port = false;
+                                    *error = None;
+                                    action = Some(OverlayAction::ApplyMcpPort(port));
+                                }
+                                _ => {
+                                    *error = Some(
+                                        "Enter a valid port number (1-65535)".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if c.is_ascii_digit() && mcp_port_input.len() < 5 => {
+                            mcp_port_input.push(c);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => keep_open = false,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *selected < plugins_idx {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::Char(' ') if *selected == mcp_toggle_idx => {
+                            *error = None;
+                            action = Some(OverlayAction::ToggleMcpServer);
+                        }
+                        KeyCode::Enter => {
+                            if *selected < preset_count {
+                                let preset = ThemeAccentPreset::ALL[*selected];
+                                *error = None;
+                                action =
+                                    Some(OverlayAction::ApplyAccent(preset.as_str().to_string()));
+                            } else if *selected == hex_idx {
+                                *editing_hex = true;
+                                if custom_hex.is_empty() {
+                                    custom_hex.push('#');
+                                }
+                                *error = None;
+                            } else if *selected == mcp_toggle_idx {
+                                *error = None;
+                                action = Some(OverlayAction::ToggleMcpServer);
+                            } else if *selected == mcp_port_idx {
+                                *editing_port = true;
+                                *error = None;
+                            } else {
+                                action = Some(OverlayAction::OpenPluginsFromSettings);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Overlay::FolderPicker {
+                current_dir,
+                entries,
+                selected,
+                show_hidden,
+                creating_folder,
+                new_folder_name,
+                error,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if *creating_folder {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *creating_folder = false;
+                            new_folder_name.clear();
+                            *error = None;
+                        }
+                        KeyCode::Backspace => {
+                            new_folder_name.pop();
+                            *error = None;
+                        }
+                        KeyCode::Enter => {
+                            let clean = new_folder_name.trim();
+                            if clean.is_empty() || clean.contains('/') || clean == "." || clean == ".." {
+                                *error = Some("Enter a valid folder name (no slashes)".to_string());
+                            } else {
+                                let target = current_dir.join(clean);
+                                match std::fs::create_dir(&target) {
+                                    Ok(()) => {
+                                        *creating_folder = false;
+                                        new_folder_name.clear();
+                                        *current_dir = target;
+                                        *selected = 0;
+                                        match crate::projects::read_folder_entries_safe(
+                                            current_dir,
+                                            *show_hidden,
+                                        ) {
+                                            Ok(list) => {
+                                                *entries = list;
+                                                *error = None;
+                                            }
+                                            Err(err) => {
+                                                entries.clear();
+                                                *error = Some(err);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        *error = Some(format!("Cannot create folder: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && new_folder_name.chars().count() < 80 => {
+                            new_folder_name.push(c);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *selected + 1 < entries.len() {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::PageUp => {
+                            *selected = selected.saturating_sub(8);
+                        }
+                        KeyCode::PageDown => {
+                            if !entries.is_empty() {
+                                *selected = (*selected + 8).min(entries.len() - 1);
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                            if let Some(entry) = entries.get(*selected).cloned() {
+                                match crate::projects::read_folder_entries_safe(
+                                    &entry.path,
+                                    *show_hidden,
+                                ) {
+                                    Ok(list) => {
+                                        *current_dir = entry.path;
+                                        *entries = list;
+                                        *selected = 0;
+                                        *error = None;
+                                    }
+                                    Err(err) => {
+                                        *error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                            if let Some(parent) = current_dir.parent().map(Path::to_path_buf)
+                                && parent != *current_dir
+                            {
+                                match crate::projects::read_folder_entries_safe(
+                                    &parent,
+                                    *show_hidden,
+                                ) {
+                                    Ok(list) => {
+                                        *current_dir = parent;
+                                        *entries = list;
+                                        *selected = 0;
+                                        *error = None;
+                                    }
+                                    Err(err) => *error = Some(err),
+                                }
+                            }
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char(' ') => {
+                            action = Some(OverlayAction::ChooseProjectFolder(current_dir.clone()));
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => {
+                            *creating_folder = true;
+                            new_folder_name.clear();
+                            *error = None;
+                        }
+                        KeyCode::Char('.') => {
+                            *show_hidden = !*show_hidden;
+                            if let Ok(list) = crate::projects::read_folder_entries_safe(
+                                current_dir,
+                                *show_hidden,
+                            ) {
+                                *entries = list;
+                                *selected = 0;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Overlay::ProjectsList { selected, filter } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                let indices = self.filtered_project_indices(filter);
+                if *selected >= indices.len() && !indices.is_empty() {
+                    *selected = indices.len() - 1;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        if !filter.is_empty() {
+                            filter.clear();
+                            *selected = 0;
+                        } else {
+                            keep_open = false;
+                        }
+                    }
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if *selected + 1 < indices.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(&pi) = indices.get(*selected) {
+                            action = Some(OverlayAction::SelectProjectById(
+                                self.projects[pi].id.clone(),
+                            ));
+                        } else {
+                            action = Some(OverlayAction::OpenFolderPickerFromList);
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt && filter.chars().count() < 60 => {
+                        filter.push(c);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::ToolbarEditor {
+                editing_id,
+                scope,
+                label,
+                icon_input,
+                command,
+                tone,
+                active_field,
+                error,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                let all_tones = [
+                    Tone::Accent,
+                    Tone::Success,
+                    Tone::Info,
+                    Tone::Warning,
+                    Tone::Danger,
+                    Tone::Neutral,
+                    Tone::Muted,
+                ];
+                match key.code {
+                    KeyCode::Esc => keep_open = false,
+                    KeyCode::Tab | KeyCode::Down => {
+                        *active_field = (*active_field + 1) % 5;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        *active_field = if *active_field == 0 { 4 } else { *active_field - 1 };
+                    }
+                    KeyCode::Char(' ') if *active_field == 0 => {
+                        *scope = match *scope {
+                            ToolbarScope::Project => ToolbarScope::Global,
+                            ToolbarScope::Global => ToolbarScope::Project,
+                        };
+                    }
+                    KeyCode::Char(' ') if *active_field == 4 => {
+                        let cur = all_tones.iter().position(|t| t == tone).unwrap_or(0);
+                        *tone = all_tones[(cur + 1) % all_tones.len()];
+                    }
+                    KeyCode::Enter => {
+                        if label.trim().is_empty() {
+                            *error = Some("Label must not be empty".to_string());
+                            *active_field = 1;
+                        } else if command.trim().is_empty() {
+                            *error = Some("Command must not be empty".to_string());
+                            *active_field = 3;
+                        } else {
+                            action = Some(OverlayAction::SaveToolbarButton {
+                                editing_id: editing_id.clone(),
+                                scope: *scope,
+                                label: label.clone(),
+                                icon_input: icon_input.clone(),
+                                command: command.clone(),
+                                tone: *tone,
+                            });
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        match *active_field {
+                            1 => {
+                                label.pop();
+                            }
+                            2 => {
+                                icon_input.pop();
+                            }
+                            3 => {
+                                command.pop();
+                            }
+                            _ => {}
+                        }
+                        *error = None;
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        match *active_field {
+                            1 if label.chars().count() < 32 => label.push(c),
+                            2 if icon_input.chars().count() < 42 => icon_input.push(c),
+                            3 if command.chars().count() < 240 => command.push(c),
+                            _ => {}
+                        }
+                        *error = None;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         if !keep_open {
@@ -4652,12 +5132,14 @@ impl App {
             self.overlay_scroll = 0;
             return;
         }
-        // Put the overlay back unless the action consumes it.
         let keep_for_refresh = matches!(
             action,
             Some(OverlayAction::RefreshModels { .. })
                 | Some(OverlayAction::InstallPlugin(_))
                 | Some(OverlayAction::RefreshPlugins)
+                | Some(OverlayAction::ApplyAccent(_))
+                | Some(OverlayAction::ToggleMcpServer)
+                | Some(OverlayAction::ApplyMcpPort(_))
         );
         let consumed = action.is_some() && !keep_for_refresh;
         if !consumed {
@@ -4681,6 +5163,11 @@ impl App {
                         }
                         RenameTarget::Orchestration(orch_id) => {
                             if let Err(err) = self.rename_orchestration(&orch_id, &value) {
+                                self.toast(err.to_string(), Tone::Danger);
+                            }
+                        }
+                        RenameTarget::Project(project_id) => {
+                            if let Err(err) = self.rename_project(&project_id, &value) {
                                 self.toast(err.to_string(), Tone::Danger);
                             }
                         }
@@ -4751,6 +5238,7 @@ impl App {
                 match target {
                     DeleteTarget::Orchestration(orch_id) => self.delete_orchestration(&orch_id),
                     DeleteTarget::LegacyTask(task_id) => self.delete_legacy_task(&task_id),
+                    DeleteTarget::Project(project_id) => self.remove_project(&project_id),
                 }
             }
             Some(OverlayAction::ConfirmRemoveAgent { orch_id, agent_id }) => {
@@ -4763,6 +5251,63 @@ impl App {
             Some(OverlayAction::RefreshPlugins) => {
                 self.refresh_plugins();
                 self.toast("Refreshed ACP adapter availability", Tone::Info);
+            }
+            Some(OverlayAction::OpenPluginsFromSettings) => {
+                self.open_plugins();
+            }
+            Some(OverlayAction::ApplyAccent(spec)) => {
+                if let Err(err) = self.apply_theme_accent(&spec)
+                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
+                {
+                    *error = Some(err);
+                }
+            }
+            Some(OverlayAction::ToggleMcpServer) => {
+                let next_enabled = !self.cfg.mcp.enabled;
+                let port = self.cfg.mcp.port;
+                if let Err(err) = self.apply_mcp_server_settings(next_enabled, port)
+                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
+                {
+                    *error = Some(err);
+                }
+            }
+            Some(OverlayAction::ApplyMcpPort(port)) => {
+                if let Err(err) = self.apply_mcp_server_settings(true, port)
+                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
+                {
+                    *error = Some(err);
+                }
+            }
+            Some(OverlayAction::ChooseProjectFolder(path)) => {
+                self.overlay = None;
+                let pid = self.ensure_project_for_path(&path, true);
+                self.select_project(&pid);
+                self.toast(
+                    format!("Opened project '{}'", folder_title_for_cwd(&path)),
+                    Tone::Success,
+                );
+            }
+            Some(OverlayAction::SelectProjectById(pid)) => {
+                self.overlay = None;
+                self.select_project(&pid);
+            }
+            Some(OverlayAction::OpenFolderPickerFromList) => {
+                self.open_folder_picker(None);
+            }
+            Some(OverlayAction::SaveToolbarButton {
+                editing_id,
+                scope,
+                label,
+                icon_input,
+                command,
+                tone,
+            }) => {
+                self.overlay = None;
+                if let Err(err) =
+                    self.save_toolbar_editor(editing_id, scope, label, icon_input, command, tone)
+                {
+                    self.toast(err, Tone::Danger);
+                }
             }
             Some(OverlayAction::ConfirmQuit) => {
                 self.overlay = None;
@@ -4808,6 +5353,7 @@ impl App {
                 }
                 'p' => self.select_relative(-1),
                 'y' => self.copy_selection_or_visible(),
+                ',' => self.open_settings(),
                 'z' => self.zoom = !self.zoom,
                 '?' => self.overlay = Some(Overlay::Help),
                 'm' => self.overlay = Some(Overlay::McpInfo),
@@ -5026,6 +5572,10 @@ impl App {
                         self.open_rename_orchestration(orch_id);
                         return;
                     }
+                    if let Some(project_id) = action_id.strip_prefix("@project:") {
+                        self.open_rename_project(project_id);
+                        return;
+                    }
                 }
                 if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
                     self.focus = Focus::Center;
@@ -5049,6 +5599,14 @@ impl App {
                         self.request_delete_legacy_task(task_id);
                         return;
                     }
+                    if let Some(proj_id) = target.strip_prefix("@hide-project:") {
+                        self.hide_project(proj_id);
+                        return;
+                    }
+                    if let Some(proj_id) = target.strip_prefix("@project:") {
+                        self.request_delete_project(proj_id);
+                        return;
+                    }
                     if let Some(idx) = self.tabs.iter().position(|t| t.id == target) {
                         match self.close_tab(idx) {
                             Ok(_) => {}
@@ -5068,8 +5626,34 @@ impl App {
                     self.open_agent_picker();
                     return;
                 }
+                if self.hits.settings.is_some_and(|rect| rect.contains(pos)) {
+                    self.open_settings();
+                    return;
+                }
                 if self.hits.plugins.is_some_and(|rect| rect.contains(pos)) {
                     self.open_plugins();
+                    return;
+                }
+                if let Some((_, tok)) = self
+                    .hits
+                    .toolbar_hits
+                    .iter()
+                    .find(|(rect, _)| rect.contains(pos))
+                {
+                    let tok = tok.clone();
+                    if tok == "@tb:add" {
+                        let scope = if self.current_project_index().is_some() {
+                            ToolbarScope::Project
+                        } else {
+                            ToolbarScope::Global
+                        };
+                        self.open_toolbar_editor(scope, None);
+                    } else if let Some(rest) = tok.strip_prefix("@tb:")
+                        && let Some((scope_s, id)) = rest.split_once(':')
+                        && let Some(scope) = ToolbarScope::parse(scope_s)
+                    {
+                        self.invoke_toolbar_button(scope, id);
+                    }
                     return;
                 }
                 for side in [Side::Left, Side::Right] {
@@ -5127,7 +5711,9 @@ impl App {
                             None
                         };
                         self.selecting_mouse = in_inner;
-                        self.handle_orchestration_click(&token);
+                        if !self.handle_orchestration_click(&token) {
+                            self.handle_project_click(&token);
+                        }
                     } else if !force_select && self.forward_mouse_to_pty(mouse) {
                         self.selection = None;
                         self.selecting_mouse = false;
@@ -5264,6 +5850,47 @@ impl App {
                     *selected = (*selected + 1).min(max_idx);
                 }
             }
+            Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                ..
+            } if !*editing_hex && !*editing_port => {
+                let max_idx = ThemeAccentPreset::ALL.len() + 3;
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::FolderPicker {
+                entries,
+                selected,
+                creating_folder: false,
+                ..
+            } => {
+                let max_idx = entries.len().saturating_sub(1);
+                let step = if entries.len() > 15 { 3 } else { 1 };
+                if up {
+                    *selected = selected.saturating_sub(step);
+                } else {
+                    *selected = (*selected + step).min(max_idx);
+                }
+            }
+            Overlay::ProjectsList { selected, filter } => {
+                let count = self.projects.iter().filter(|p| {
+                    let q = filter.trim().to_ascii_lowercase();
+                    q.is_empty()
+                        || p.name.to_ascii_lowercase().contains(&q)
+                        || p.path.to_ascii_lowercase().contains(&q)
+                }).count();
+                let max_idx = count.saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
             Overlay::NewThread(state) if state.step == NewThreadStep::Agent => {
                 let max_idx = state.agents.len().saturating_sub(1);
                 if up {
@@ -5319,6 +5946,7 @@ impl App {
                 match target {
                     DeleteTarget::Orchestration(orch_id) => self.delete_orchestration(&orch_id),
                     DeleteTarget::LegacyTask(task_id) => self.delete_legacy_task(&task_id),
+                    DeleteTarget::Project(project_id) => self.remove_project(&project_id),
                 }
             }
         } else if token == "@del-orch:cancel" {
@@ -5461,6 +6089,198 @@ impl App {
             && let Some(color) = AgentColor::ALL.get(index).copied()
         {
             self.apply_orch_color(&orch_id, &agent_id, color);
+        } else if let Some(idx) = token
+            .strip_prefix("@settings:accent:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(&preset) = ThemeAccentPreset::ALL.get(idx)
+        {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = idx;
+                *editing_hex = false;
+                *editing_port = false;
+                *error = None;
+            }
+            let _ = self.apply_theme_accent(preset.as_str());
+        } else if token == "@settings:hex" {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                custom_hex,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len();
+                *editing_hex = true;
+                *editing_port = false;
+                if custom_hex.is_empty() {
+                    custom_hex.push('#');
+                }
+                *error = None;
+            }
+        } else if token == "@settings:mcp-toggle" {
+            let next_enabled = !self.cfg.mcp.enabled;
+            let port = self.cfg.mcp.port;
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 1;
+                *editing_hex = false;
+                *editing_port = false;
+                *error = None;
+            }
+            if let Err(err) = self.apply_mcp_server_settings(next_enabled, port)
+                && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
+            {
+                *error = Some(err);
+            }
+        } else if token == "@settings:mcp-port" {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 2;
+                *editing_hex = false;
+                *editing_port = true;
+                *error = None;
+            }
+        } else if token == "@settings:plugins" {
+            self.open_plugins();
+        } else if let Some(idx) = token
+            .strip_prefix("@fp:row:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if let Some(Overlay::FolderPicker {
+                selected,
+                entries,
+                current_dir,
+                show_hidden,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+                && idx < entries.len()
+            {
+                if *selected == idx {
+                    let target = entries[idx].path.clone();
+                    match crate::projects::read_folder_entries_safe(&target, *show_hidden) {
+                        Ok(list) => {
+                            *current_dir = target;
+                            *entries = list;
+                            *selected = 0;
+                            *error = None;
+                        }
+                        Err(err) => *error = Some(err),
+                    }
+                } else {
+                    *selected = idx;
+                }
+            }
+        } else if token == "@fp:go" {
+            if let Some(Overlay::FolderPicker {
+                selected,
+                entries,
+                current_dir,
+                show_hidden,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+                && let Some(entry) = entries.get(*selected).cloned()
+            {
+                match crate::projects::read_folder_entries_safe(&entry.path, *show_hidden) {
+                    Ok(list) => {
+                        *current_dir = entry.path;
+                        *entries = list;
+                        *selected = 0;
+                        *error = None;
+                    }
+                    Err(err) => *error = Some(err),
+                }
+            }
+        } else if token == "@fp:choose" {
+            if let Some(Overlay::FolderPicker { current_dir, .. }) = self.overlay.take() {
+                let pid = self.ensure_project_for_path(&current_dir, true);
+                self.select_project(&pid);
+                self.toast(
+                    format!("Opened project '{}'", folder_title_for_cwd(&current_dir)),
+                    Tone::Success,
+                );
+            }
+        } else if token == "@fp:mkdir" {
+            if let Some(Overlay::FolderPicker {
+                creating_folder,
+                new_folder_name,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *creating_folder = true;
+                new_folder_name.clear();
+                *error = None;
+            }
+        } else if token == "@fp:cancel" || token == "@tbed:cancel" {
+            self.overlay = None;
+        } else if token == "@plist:new" {
+            self.open_folder_picker(None);
+        } else if let Some(idx) = token
+            .strip_prefix("@plist:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let maybe_pid = if let Some(Overlay::ProjectsList { filter, .. }) = &self.overlay {
+                let indices = self.filtered_project_indices(filter);
+                indices.get(idx).map(|&pi| self.projects[pi].id.clone())
+            } else {
+                None
+            };
+            if let Some(pid) = maybe_pid {
+                self.overlay = None;
+                self.select_project(&pid);
+            }
+        } else if token == "@tbed:save"
+            && let Some(Overlay::ToolbarEditor {
+                editing_id,
+                scope,
+                label,
+                icon_input,
+                command,
+                tone,
+                ..
+            }) = self.overlay.take()
+            && let Err(err) = self.save_toolbar_editor(
+                editing_id.clone(),
+                scope,
+                label.clone(),
+                icon_input.clone(),
+                command.clone(),
+                tone,
+            )
+        {
+            self.overlay = Some(Overlay::ToolbarEditor {
+                editing_id,
+                scope,
+                label,
+                icon_input,
+                command,
+                tone,
+                active_field: 1,
+                error: Some(err),
+            });
         }
     }
 
@@ -5722,6 +6542,11 @@ impl App {
                     "task_id": task_id,
                     "confirm_input": confirm_input,
                 }),
+                DeleteTarget::Project(project_id) => json!({
+                    "kind": "confirm_delete_project",
+                    "project_id": project_id,
+                    "confirm_input": confirm_input,
+                }),
             },
             Some(Overlay::ConfirmRemoveAgent {
                 orch_id,
@@ -5737,6 +6562,25 @@ impl App {
                 "kind": "plugins",
                 "selected": selected,
             }),
+            Some(Overlay::Settings { selected, .. }) => json!({
+                "kind": "settings",
+                "selected": selected,
+                "accent": self.cfg.ui.accent,
+            }),
+            Some(Overlay::FolderPicker { current_dir, .. }) => json!({
+                "kind": "folder_picker",
+                "current_dir": current_dir.to_string_lossy(),
+            }),
+            Some(Overlay::ProjectsList { selected, filter }) => json!({
+                "kind": "projects_list",
+                "selected": selected,
+                "filter": filter,
+            }),
+            Some(Overlay::ToolbarEditor { scope, label, .. }) => json!({
+                "kind": "toolbar_editor",
+                "scope": scope.as_str(),
+                "label": label,
+            }),
         }
     }
 
@@ -5747,6 +6591,9 @@ impl App {
             "version": env!("CARGO_PKG_VERSION"),
             "active_tab": self.tabs.get(self.active).map(|t| t.id.clone()),
             "active_orchestration": self.active_orchestration,
+            "active_project": self.active_project,
+            "projects": self.projects,
+            "global_toolbar": self.global_toolbar,
             "focus": match self.focus { Focus::Left => "left", Focus::Center => "center", Focus::Right => "right" },
             "zoom": self.zoom,
             "prefix_pending": self.prefix,
@@ -5821,6 +6668,7 @@ impl App {
         });
         // Global navigation shown at the top of the left panel: user-opened
         // shells first, then Orchestration workspaces & standalone tasks.
+        let (nav_projects, nav_orphan_orchs) = self.build_nav_projects_and_orphans();
         let nav = NavModel {
             shells: self
                 .tabs
@@ -5831,10 +6679,14 @@ impl App {
                     tab_id: tab.id.as_str(),
                     title: tab.title.as_str(),
                     alive: tab.terminal.is_alive(),
-                    active: self.active_orchestration.is_none() && i == self.active,
+                    active: self.active_orchestration.is_none()
+                        && self.active_project.is_none()
+                        && i == self.active,
                 })
                 .collect(),
-            orchestrations: self.build_nav_orchestrations(),
+            projects: nav_projects,
+            total_projects: self.projects.len(),
+            orchestrations: nav_orphan_orchs,
             tasks: self
                 .task_tree_order()
                 .into_iter()
@@ -5900,6 +6752,10 @@ impl App {
         let mut orch_target_storage = String::new();
         let orch_view =
             self.build_active_orchestration_view(&mut orch_cwd_storage, &mut orch_target_storage);
+        let mut proj_path_storage = String::new();
+        let mut proj_branch_storage: Option<String> = None;
+        let proj_view =
+            self.build_active_project_view(&mut proj_path_storage, &mut proj_branch_storage);
         let mut status_text = String::new();
         let mut status_tone = Tone::Muted;
         let center = if let Some(orch) = orch_view {
@@ -5922,6 +6778,27 @@ impl App {
                 handle: None,
                 transcript: None,
                 orchestration: Some(orch),
+                project: None,
+                error: None,
+                focused: self.focus == Focus::Center,
+                status_text: &status_text,
+                status_tone,
+            })
+        } else if let Some(proj) = proj_view {
+            status_text = format!(
+                "{} orch · {} btn",
+                proj.orchestrations.len(),
+                proj.project_toolbar.len()
+            );
+            status_tone = Tone::Accent;
+            let title = proj.name;
+            Some(CenterModel {
+                title,
+                program: "Project",
+                handle: None,
+                transcript: None,
+                orchestration: None,
+                project: Some(proj),
                 error: None,
                 focused: self.focus == Focus::Center,
                 status_text: &status_text,
@@ -6009,6 +6886,7 @@ impl App {
                     handle: tab.terminal.handle.as_ref(),
                     transcript,
                     orchestration: None,
+                    project: None,
                     error: None,
                     focused: self.focus == Focus::Center,
                     status_text: &status_text,
@@ -6068,6 +6946,15 @@ impl App {
                 .find(|o| o.id == *orch_id)
                 .map(|o| o.name.clone())
                 .unwrap_or_default(),
+            Some(Overlay::Rename {
+                target: RenameTarget::Project(project_id),
+                ..
+            }) => self
+                .projects
+                .iter()
+                .find(|p| p.id == *project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
             Some(Overlay::ConfirmDeleteOrchestration {
                 target: DeleteTarget::Orchestration(orch_id),
                 ..
@@ -6085,6 +6972,15 @@ impl App {
                 .iter()
                 .find(|t| t.id == *task_id)
                 .map(|t| t.title.clone())
+                .unwrap_or_default(),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::Project(project_id),
+                ..
+            }) => self
+                .projects
+                .iter()
+                .find(|p| p.id == *project_id)
+                .map(|p| p.name.clone())
                 .unwrap_or_default(),
             Some(Overlay::OrchRolePicker {
                 orch_id, agent_id, ..
@@ -6170,8 +7066,63 @@ impl App {
                 .find(|t| t.id == *task_id)
                 .map(|t| display_path(Path::new(&t.cwd)))
                 .unwrap_or_default(),
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: DeleteTarget::Project(project_id),
+                ..
+            }) => self
+                .projects
+                .iter()
+                .find(|p| p.id == *project_id)
+                .map(|p| display_path(Path::new(&p.path)))
+                .unwrap_or_default(),
             _ => String::new(),
         };
+        let settings_cfg_path_owned = crate::config::Config::path()
+            .map(|p| display_path(&p))
+            .unwrap_or_else(|_| "config.toml".to_string());
+        let fp_dir_owned = match &self.overlay {
+            Some(Overlay::FolderPicker { current_dir, .. }) => display_path(current_dir),
+            _ => String::new(),
+        };
+        let plist_items_owned: Vec<(String, String, String, usize, usize, bool)> = match &self.overlay {
+            Some(Overlay::ProjectsList { filter, .. }) => self
+                .filtered_project_indices(filter)
+                .into_iter()
+                .map(|pi| {
+                    let p = &self.projects[pi];
+                    let orch_count = self
+                        .orchestrations
+                        .iter()
+                        .filter(|o| {
+                            std::fs::canonicalize(&o.cwd)
+                                .unwrap_or_else(|_| PathBuf::from(&o.cwd))
+                                .to_string_lossy()
+                                == p.path
+                        })
+                        .count();
+                    (
+                        p.id.clone(),
+                        p.name.clone(),
+                        display_path(Path::new(&p.path)),
+                        orch_count,
+                        p.toolbar.len(),
+                        p.hidden,
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let plist_items: Vec<ProjectListItem<'_>> = plist_items_owned
+            .iter()
+            .map(|(id, name, path, oc, tc, hidden)| ProjectListItem {
+                id: id.as_str(),
+                name: name.as_str(),
+                path: path.as_str(),
+                orch_count: *oc,
+                toolbar_count: *tc,
+                hidden: *hidden,
+            })
+            .collect();
         let overlay_model = match &self.overlay {
             None => None,
             Some(Overlay::Help) => Some(OverlayModel::Help),
@@ -6183,6 +7134,7 @@ impl App {
                 heading: match target {
                     RenameTarget::Tab(_) => "Rename shell / tab",
                     RenameTarget::Orchestration(_) => "Rename orchestration",
+                    RenameTarget::Project(_) => "Rename project",
                 },
                 current_name: overlay_label_owned.as_str(),
                 value: value.as_str(),
@@ -6279,7 +7231,7 @@ impl App {
                 confirm_input,
                 error,
             }) => {
-                let (agent_count, running_count, is_legacy_task) = match target {
+                let (agent_count, running_count, is_legacy_task, is_project) = match target {
                     DeleteTarget::Orchestration(orch_id) => {
                         let (ac, rc) = self
                             .orchestrations
@@ -6300,9 +7252,10 @@ impl App {
                                 (o.agents.len(), running)
                             })
                             .unwrap_or((0, 0));
-                        (ac, rc, false)
+                        (ac, rc, false, false)
                     }
-                    DeleteTarget::LegacyTask(_) => (0, 0, true),
+                    DeleteTarget::LegacyTask(_) => (0, 0, true, false),
+                    DeleteTarget::Project(_) => (0, 0, false, true),
                 };
                 Some(OverlayModel::ConfirmDeleteOrchestration {
                     orch_name: overlay_label_owned.as_str(),
@@ -6310,6 +7263,7 @@ impl App {
                     agent_count,
                     running_count,
                     is_legacy_task,
+                    is_project,
                     confirm_input: confirm_input.as_str(),
                     error: error.as_deref(),
                 })
@@ -6325,6 +7279,76 @@ impl App {
             Some(Overlay::Plugins { selected }) => Some(OverlayModel::Plugins {
                 selected: *selected,
                 items: plugin_items,
+            }),
+            Some(Overlay::Settings {
+                selected,
+                custom_hex,
+                editing_hex,
+                mcp_port_input,
+                editing_port,
+                error,
+            }) => Some(OverlayModel::Settings {
+                version: env!("CARGO_PKG_VERSION"),
+                config_path: settings_cfg_path_owned.as_str(),
+                accent: self.cfg.ui.accent.as_str(),
+                custom_hex: custom_hex.as_str(),
+                editing_hex: *editing_hex,
+                mcp_enabled: self.cfg.mcp.enabled,
+                mcp_host: self.cfg.mcp.host.as_str(),
+                mcp_port_input: mcp_port_input.as_str(),
+                editing_port: *editing_port,
+                mcp_active_url: self.mcp_url.as_deref(),
+                selected: *selected,
+                plugins_installed,
+                plugins_total,
+                error: error.as_deref(),
+            }),
+            Some(Overlay::FolderPicker {
+                entries,
+                selected,
+                show_hidden,
+                creating_folder,
+                new_folder_name,
+                error,
+                ..
+            }) => Some(OverlayModel::FolderPicker {
+                current_dir: fp_dir_owned.as_str(),
+                entries: entries
+                    .iter()
+                    .map(|e| FolderEntryView {
+                        name: e.name.as_str(),
+                        is_parent: e.is_parent,
+                    })
+                    .collect(),
+                selected: *selected,
+                show_hidden: *show_hidden,
+                creating_folder: *creating_folder,
+                new_folder_name: new_folder_name.as_str(),
+                error: error.as_deref(),
+            }),
+            Some(Overlay::ProjectsList { selected, filter }) => Some(OverlayModel::ProjectsList {
+                items: plist_items,
+                selected: *selected,
+                filter: filter.as_str(),
+            }),
+            Some(Overlay::ToolbarEditor {
+                editing_id,
+                scope,
+                label,
+                icon_input,
+                command,
+                tone,
+                active_field,
+                error,
+            }) => Some(OverlayModel::ToolbarEditor {
+                is_edit: editing_id.is_some(),
+                scope: *scope,
+                label: label.as_str(),
+                icon_input: icon_input.as_str(),
+                command: command.as_str(),
+                tone: *tone,
+                active_field: *active_field,
+                error: error.as_deref(),
             }),
             Some(Overlay::NewThread(state)) => {
                 let step = match state.step {
@@ -6397,6 +7421,18 @@ impl App {
                 Some(Overlay::Plugins { .. }) => {
                     "↑↓ choose adapter · Enter / click Install · r refresh · Esc close"
                 }
+                Some(Overlay::Settings { .. }) => {
+                    "↑↓ choose accent / ACP Plugins · Enter apply · Esc close"
+                }
+                Some(Overlay::FolderPicker { .. }) => {
+                    "↑↓ select · Enter/→ Go · c/Space Choose · n New Folder · . hidden · Esc"
+                }
+                Some(Overlay::ProjectsList { .. }) => {
+                    "Type to filter · ↑↓ select · Enter open project · Esc close"
+                }
+                Some(Overlay::ToolbarEditor { .. }) => {
+                    "Tab switch field · Space toggle Scope/Tone · Enter save · Esc cancel"
+                }
                 Some(Overlay::NewThread(state)) => match state.step {
                     NewThreadStep::Name => "Type a name · Enter next · Esc cancel",
                     NewThreadStep::Agent => "↑↓ choose an agent · Enter next · Esc back",
@@ -6459,11 +7495,13 @@ impl App {
         );
         let toast = self.toasts.last().map(|t| (t.message.as_str(), t.tone));
 
+        let toolbar = self.build_toolbar_view();
         let model = ScreenModel {
             theme: &self.theme,
             brand: "konsol",
             tabs: chips,
             active_tab: self.active,
+            toolbar,
             left,
             right,
             center,

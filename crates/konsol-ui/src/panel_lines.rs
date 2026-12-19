@@ -19,8 +19,10 @@ pub struct BuiltPanel {
     pub action_positions: Vec<(u16, String)>,
     /// Unique clickable ids in visual order.
     pub action_order: Vec<String>,
-    /// (line index, tab id) for rows that show a close "×" button.
+    /// (line index, tab/target id) for rows that show a close/delete "×" button.
     pub close_positions: Vec<(u16, String)>,
+    /// (line index, target id) for rows that show a hide "-" button to the left of "×".
+    pub hide_positions: Vec<(u16, String)>,
 }
 
 impl BuiltPanel {
@@ -30,6 +32,7 @@ impl BuiltPanel {
             action_positions: Vec::new(),
             action_order: Vec::new(),
             close_positions: Vec::new(),
+            hide_positions: Vec::new(),
         }
     }
 
@@ -42,6 +45,10 @@ impl BuiltPanel {
 
     fn record_close(&mut self, line: u16, tab_id: String) {
         self.close_positions.push((line, tab_id));
+    }
+
+    fn record_hide(&mut self, line: u16, target_id: String) {
+        self.hide_positions.push((line, target_id));
     }
 }
 
@@ -107,6 +114,17 @@ pub fn render_panel(
         if *line_idx >= applied && (*line_idx - applied) < inner.height {
             let y = inner.y + (*line_idx - applied);
             hits.action_rects[side].push((Rect::new(inner.x, y, inner.width, 1), id.clone()));
+        }
+    }
+    if inner.width >= 6 {
+        for (line_idx, hide_id) in &built.hide_positions {
+            if *line_idx >= applied && (*line_idx - applied) < inner.height {
+                let y = inner.y + (*line_idx - applied);
+                hits.close_tab_rects.push((
+                    Rect::new(inner.x + inner.width - 4, y, 2, 1),
+                    hide_id.clone(),
+                ));
+            }
         }
     }
     if inner.width >= 4 {
@@ -342,14 +360,16 @@ fn render_nav(
     }
     action_row(out, "+ New shell", "@new-shell", theme.muted);
 
-    // ---- Orchestration ------------------------------------------------
+    // ---- Projects (recent 4) with Orchestrations indented 2 spaces under each ----
     out.lines.push(Line::default());
-    header(out, "Orchestration");
-    if nav.orchestrations.is_empty() && nav.tasks.is_empty() {
+    header(out, "Projects");
+    if nav.projects.is_empty() && nav.orchestrations.is_empty() && nav.tasks.is_empty() {
         out.lines
-            .push(plain_line("  No orchestrations yet.", Style::new().fg(theme.dim)));
+            .push(plain_line("  No projects yet.", Style::new().fg(theme.dim)));
     }
-    for orch in &nav.orchestrations {
+    let render_orch_item = |out: &mut BuiltPanel,
+                            orch: &crate::model::NavOrch<'_>,
+                            base_indent: &str| {
         let pseudo = format!("@orch:{}", orch.orch_id);
         let is_sel = selected == Some(pseudo.as_str());
         let idx = out.lines.len() as u16;
@@ -360,7 +380,7 @@ fn render_nav(
             String::new()
         };
         let row_w = if has_close { content_w } else { width };
-        let prefix = format!("  {marker} ");
+        let prefix = format!("{base_indent}{marker} ");
         let gap = usize::from(has_close);
         let room = row_w
             .saturating_sub(str_width(&prefix) + str_width(&count_suffix) + gap)
@@ -425,6 +445,7 @@ fn render_nav(
         out.lines.push(Line::from(spans));
         out.record(idx, pseudo);
 
+        let member_indent = format!("{base_indent}  ");
         for member in &orch.agents {
             let mpseudo = match member.tab_id {
                 Some(tid) => format!("@tab:{tid}"),
@@ -439,7 +460,7 @@ fn render_nav(
                 Some(st) => (st.glyph(), theme.tone(st.tone())),
                 None => ("○", theme.dim),
             };
-            let prefix = format!("    {glyph} ");
+            let prefix = format!("{member_indent}{glyph} ");
             let label = format!("{} · {}", member.agent, member.role_title);
             let gap = usize::from(row_close);
             let mroom = row_w.saturating_sub(str_width(&prefix) + gap).max(1);
@@ -486,6 +507,85 @@ fn render_nav(
             out.lines.push(Line::from(mspans));
             out.record(midx, mpseudo);
         }
+    };
+
+    for proj in &nav.projects {
+        let pseudo = format!("@project:{}", proj.project_id);
+        let is_sel = selected == Some(pseudo.as_str());
+        let idx = out.lines.len() as u16;
+        let marker = if proj.active { "▸" } else { "▪" };
+        let prefix = format!("  {marker} ");
+        let show_hide = width >= 14;
+        let show_del = has_close;
+        let controls_w = if show_hide {
+            4
+        } else if show_del {
+            2
+        } else {
+            0
+        };
+        let row_w = width.saturating_sub(controls_w);
+        let gap = usize::from(controls_w > 0);
+        let room = row_w.saturating_sub(str_width(&prefix) + gap).max(1);
+        let title = ellipsize(proj.name, room);
+        let used = str_width(&prefix) + str_width(&title);
+        let sel_style = Style::new()
+            .bg(theme.selection_bg)
+            .fg(theme.selection_fg)
+            .add_modifier(Modifier::BOLD);
+        let mut spans = vec![
+            Span::styled(
+                prefix,
+                if is_sel {
+                    sel_style
+                } else if proj.active {
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.muted)
+                },
+            ),
+            Span::styled(
+                title,
+                if is_sel {
+                    sel_style
+                } else if proj.active {
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+                },
+            ),
+        ];
+        if is_sel || controls_w > 0 {
+            let pad = row_w.saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::styled(
+                    " ".repeat(pad),
+                    if is_sel {
+                        Style::new().bg(theme.selection_bg)
+                    } else {
+                        Style::default()
+                    },
+                ));
+            }
+        }
+        if show_hide {
+            spans.push(Span::styled("- ", close_style(is_sel, proj.active)));
+            out.record_hide(idx, format!("@hide-project:{}", proj.project_id));
+        }
+        if show_del {
+            spans.push(Span::styled("× ", close_style(is_sel, proj.active)));
+            out.record_close(idx, format!("@project:{}", proj.project_id));
+        }
+        out.lines.push(Line::from(spans));
+        out.record(idx, pseudo);
+
+        // Orchestrations belonging to this project are indented by 2 spaces under it.
+        for orch in &proj.orchestrations {
+            render_orch_item(out, orch, "    ");
+        }
+    }
+    for orch in &nav.orchestrations {
+        render_orch_item(out, orch, "  ");
     }
     for task in &nav.tasks {
         let pseudo = match task.tab_id {
@@ -571,7 +671,13 @@ fn render_nav(
         out.lines.push(Line::from(spans));
         out.record(idx, pseudo);
     }
-    action_row(out, "+ New", "@new-orchestration", theme.accent);
+    action_row(out, "+ New", "@new-project", theme.accent);
+    let list_label = if nav.total_projects > 4 {
+        format!("≡ List ({})", nav.total_projects)
+    } else {
+        "≡ List".to_string()
+    };
+    action_row(out, &list_label, "@list-projects", theme.muted);
 }
 
 fn render_body(
@@ -1299,6 +1405,8 @@ mod tests {
                     active: false,
                 },
             ],
+            projects: Vec::new(),
+            total_projects: 0,
             orchestrations: Vec::new(),
             tasks: vec![
                 NavTask {
@@ -1332,7 +1440,7 @@ mod tests {
             &widgets,
             26,
             &sample_data(),
-            Some("@new-orchestration"),
+            Some("@new-project"),
             &theme,
         );
         let line_text = |idx: usize| -> String {
@@ -1349,10 +1457,11 @@ mod tests {
             "▍ Shells",
             "▸ shell",
             "+ New shell",
-            "▍ Orchestration",
+            "▍ Projects",
             "Lead thread",
             "Child done",
             "+ New",
+            "≡ List",
         ] {
             assert!(
                 joined.contains(needle),
@@ -1375,7 +1484,8 @@ mod tests {
                 "@new-shell",
                 "@tab:tab-3",
                 "@task:task-2",
-                "@new-orchestration",
+                "@new-project",
+                "@list-projects",
                 "act-1",
             ]
         );

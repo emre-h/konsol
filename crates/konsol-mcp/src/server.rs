@@ -327,6 +327,24 @@ pub struct RunningServer {
     pub url: String,
     pub port: u16,
     pub task: tokio::task::JoinHandle<()>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl RunningServer {
+    /// Gracefully stop the HTTP server and release its listening socket.
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let mut handle = self.task;
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
 }
 
 /// Start the MCP server. If the preferred port is taken, the next 20 ports
@@ -372,12 +390,21 @@ pub async fn serve(
     };
     let url = format!("http://{url_host}:{port}/mcp");
     let app = router(state);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        });
+        if let Err(err) = server.await {
             tracing::error!("MCP server stopped: {err}");
         }
     });
-    Ok(RunningServer { url, port, task })
+    Ok(RunningServer {
+        url,
+        port,
+        task,
+        shutdown: Some(shutdown_tx),
+    })
 }
 
 #[cfg(test)]

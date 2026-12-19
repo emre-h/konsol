@@ -779,6 +779,192 @@ impl AgentAssignment {
     }
 }
 
+/// Scope for a customizable Action Ribbon (toolbar) button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolbarScope {
+    #[default]
+    Global,
+    Project,
+}
+
+impl ToolbarScope {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" | "universal" | "all" => Some(Self::Global),
+            "project" | "dir" | "directory" | "workspace" => Some(Self::Project),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+}
+
+/// One customizable button displayed in the Action Ribbon between the top tab bar
+/// and the main workspace area. Supports single-line glyphs (`icon.len() <= 1`)
+/// and multi-line TUI ASCII/Unicode art icons (`icon.len() >= 2`, rendered as
+/// 3-line mini-TUI tiles).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolbarButton {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icon: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tone: Tone,
+    pub action: ActionSpec,
+}
+
+impl ToolbarButton {
+    pub fn is_multiline(&self) -> bool {
+        self.icon.len() >= 2
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.label.trim().is_empty() {
+            return Err("toolbar button label must not be empty".to_string());
+        }
+        if self.label.chars().count() > 32 {
+            return Err("toolbar button label is too long (max 32 chars)".to_string());
+        }
+        if self.icon.len() > 2 {
+            return Err("toolbar button icon supports at most 2 art lines above the label".to_string());
+        }
+        for line in &self.icon {
+            if line.chars().count() > 20 {
+                return Err("toolbar icon line is too wide (max 20 chars)".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A saved project directory shown under `Projects` in the left sidebar.
+/// Persisted universally under `~/.konsol/projects/<id>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// Canonical filesystem path of the project directory.
+    pub path: String,
+    #[serde(default)]
+    pub last_opened_epoch_secs: i64,
+    /// When true, hidden from the left sidebar's recent 4 list (still accessible via `≡ List`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// Per-project customizable Action Ribbon buttons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolbar: Vec<ToolbarButton>,
+}
+
+/// Named accent presets for Konsol's UI chrome (borders, focus, highlights).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeAccentPreset {
+    Blue,
+    Cyan,
+    Green,
+    Orange,
+    Purple,
+    Rose,
+    Amber,
+    Mono,
+}
+
+impl ThemeAccentPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Blue,
+        Self::Cyan,
+        Self::Green,
+        Self::Orange,
+        Self::Purple,
+        Self::Rose,
+        Self::Amber,
+        Self::Mono,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Cyan => "cyan",
+            Self::Green => "green",
+            Self::Orange => "orange",
+            Self::Purple => "purple",
+            Self::Rose => "rose",
+            Self::Amber => "amber",
+            Self::Mono => "mono",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue (Default)",
+            Self::Cyan => "Cyan",
+            Self::Green => "Green",
+            Self::Orange => "Orange",
+            Self::Purple => "Purple",
+            Self::Rose => "Rose",
+            Self::Amber => "Amber",
+            Self::Mono => "Monochrome",
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Blue => (122, 162, 247),
+            Self::Cyan => (86, 212, 221),
+            Self::Green => (115, 218, 140),
+            Self::Orange => (246, 157, 80),
+            Self::Purple => (186, 148, 255),
+            Self::Rose => (244, 118, 148),
+            Self::Amber => (242, 208, 107),
+            Self::Mono => (196, 206, 222),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "blue" | "default" => Some(Self::Blue),
+            "cyan" | "teal" => Some(Self::Cyan),
+            "green" => Some(Self::Green),
+            "orange" => Some(Self::Orange),
+            "purple" | "violet" => Some(Self::Purple),
+            "rose" | "pink" | "red" => Some(Self::Rose),
+            "amber" | "yellow" => Some(Self::Amber),
+            "mono" | "monochrome" | "gray" | "grey" | "white" => Some(Self::Mono),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a `#RRGGBB` or `RRGGBB` hex color string into `(r, g, b)`.
+pub fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+/// Resolve either a preset name (`"cyan"`) or a `#RRGGBB` hex string into RGB,
+/// falling back to the default Blue accent when invalid.
+pub fn resolve_accent_rgb(spec: &str) -> (u8, u8, u8) {
+    if let Some(preset) = ThemeAccentPreset::parse(spec) {
+        return preset.rgb();
+    }
+    parse_hex_rgb(spec).unwrap_or_else(|| ThemeAccentPreset::Blue.rgb())
+}
+
 /// User-selectable color for an agent inside an Orchestration and its Agent Comms stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

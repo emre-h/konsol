@@ -33,6 +33,7 @@ impl App {
         let raw_cwd = self.active_workspace_dir();
         let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
         let cwd_str = cwd.to_string_lossy().into_owned();
+        self.ensure_project_for_path(&cwd, true);
         let orch = Orchestration {
             id: id.clone(),
             name: name.clone(),
@@ -43,6 +44,7 @@ impl App {
             agents: Vec::new(),
         };
         self.orchestrations.push(orch);
+        self.active_project = None;
         self.active_orchestration = Some(id.clone());
         self.orch_selected_agent.insert(id.clone(), 0);
         self.orch_scroll.insert(id.clone(), 0);
@@ -253,6 +255,7 @@ impl App {
 
     pub fn select_orchestration(&mut self, orch_id: &str) {
         if self.orchestrations.iter().any(|o| o.id == orch_id) {
+            self.active_project = None;
             self.active_orchestration = Some(orch_id.to_string());
             self.focus = Focus::Center;
         }

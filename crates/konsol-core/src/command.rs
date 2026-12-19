@@ -8,7 +8,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    PermissionDecision, SendMode, Side, TabSpec, TaskSpec, TaskStatus, Tone, Widget, WidgetBody,
+    PermissionDecision, SendMode, Side, TabSpec, TaskSpec, TaskStatus, Tone, ToolbarButton,
+    ToolbarScope, Widget, WidgetBody,
 };
 
 /// Error returned by a command execution. This is a *tool* error for MCP
@@ -220,6 +221,22 @@ pub enum AppCommand {
         path: Option<String>,
         task: Option<String>,
         max_chars: usize,
+    },
+
+    // ----- Customizable Action Ribbon (Toolbar) --------------------------
+    ToolbarGet {
+        scope: Option<String>,
+        cwd: Option<String>,
+    },
+    ToolbarUpsertButton {
+        scope: ToolbarScope,
+        cwd: Option<String>,
+        button: ToolbarButton,
+    },
+    ToolbarRemoveButton {
+        scope: ToolbarScope,
+        cwd: Option<String>,
+        id: String,
     },
 }
 

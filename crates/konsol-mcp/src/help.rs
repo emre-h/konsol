@@ -272,6 +272,32 @@ Each tab also gets `KONSOL_MCP_URL` in its environment; `Ctrl+B m` inside
 Konsol shows the ready-made registration commands for Claude Code, OpenCode,
 Codex and the stdio bridge.
 
+## Customizable Action Ribbon (Toolbar)
+
+Between the top tab bar and the terminal/workspace area, Konsol renders a
+customizable **Action Ribbon** (`toolbar_get`, `toolbar_upsert_button`,
+`toolbar_remove_button`). Buttons can be scoped to `project` (for a directory)
+or `global` (universal across all projects). Single-line icons render as a
+compact 1-line strip; 2-line ASCII/Unicode TUI art icons automatically switch
+the ribbon to 3-line mini-TUI tiles:
+
+```json
+// Inspect existing global + project buttons first
+toolbar_get { "scope": "all" }
+
+// Add a multi-line TUI art "Run App" button for the active project
+toolbar_upsert_button {
+  "scope": "project",
+  "button": {
+    "id": "run-app",
+    "label": "Run App",
+    "icon": ["╭─▶─╮", "╰───╯"],
+    "tone": "success",
+    "action": { "kind": "run_command", "title": "Run App", "command": "npm run dev" }
+  }
+}
+```
+
 ## Tips
 
 - Prefer explicit ids for buttons you will invoke later (`"id": "deploy"`).
