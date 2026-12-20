@@ -532,6 +532,7 @@ pub struct ScreenModel<'a> {
     pub focus: Focus,
     pub prefix: bool,
     pub zoom: bool,
+    pub left_collapsed: bool,
     pub hint: &'a str,
     pub right_status: &'a str,
     pub toast: Option<(&'a str, Tone)>,
@@ -554,6 +555,10 @@ pub struct UiHits {
     pub plugins: Option<Rect>,
     /// Clickable buttons inside the customizable Action Ribbon.
     pub toolbar_hits: Vec<(Rect, String)>,
+    /// Top-bar toggle button that collapses/expands the left menu.
+    pub left_toggle: Option<Rect>,
+    /// Vertical divider between the left panel and center (drag to resize).
+    pub left_resize: Option<Rect>,
     pub left_rect: Option<Rect>,
     pub center_rect: Option<Rect>,
     pub center_inner: Option<Rect>,

@@ -127,6 +127,14 @@ pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
 
     if let (Some(lr), Some(panel)) = (left_rect, model.left.as_ref()) {
         hits.left_rect = Some(lr);
+        // 2-column drag handle: right border of the left panel + left border of
+        // the center pane.
+        hits.left_resize = Some(Rect::new(
+            lr.right().saturating_sub(1),
+            main.y,
+            2,
+            main.height,
+        ));
         render_panel(frame.buffer_mut(), lr, panel, &mut hits, theme);
     }
     if let (Some(rr), Some(panel)) = (right_rect, model.right.as_ref()) {
@@ -186,6 +194,32 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
     }
     buf.set_line(x, y, &brand, bw);
     x += bw + 1;
+
+    // Clickable sidebar collapse/expand toggle (◀ when open, ▶ when collapsed).
+    let toggle_label = if model.left_collapsed {
+        " ▶ "
+    } else {
+        " ◀ "
+    };
+    let toggle_w = str_width(toggle_label) as u16;
+    if toggle_w > 0 && x + toggle_w < area.right().saturating_sub(24) {
+        let toggle_rect = Rect::new(x, y, toggle_w, 1);
+        buf.set_style(
+            toggle_rect,
+            Style::new().bg(theme.surface_alt).fg(theme.accent),
+        );
+        buf.set_line(
+            x,
+            y,
+            &Line::from(Span::styled(
+                toggle_label,
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )),
+            toggle_w,
+        );
+        hits.left_toggle = Some(toggle_rect);
+        x += toggle_w + 1;
+    }
 
     // Right-aligned Settings + Plugins buttons + status summary.
     let mut right_edge = area.right().saturating_sub(1);
@@ -4625,6 +4659,10 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "Ctrl+B  [ ]   { }",
             "Shrink / grow left panel · right panel",
         ),
+        (
+            "◀ top bar / drag divider",
+            "Collapse or expand the left menu · drag its right border to resize it",
+        ),
         ("SIDEBARS", ""),
         ("↑↓ or j k · Enter", "Select and open a tab, task or action"),
         (
@@ -4752,6 +4790,7 @@ mod tests {
             focus: Focus::Center,
             prefix: false,
             zoom: true,
+            left_collapsed: false,
             hint: "hint",
             right_status: "mcp",
             toast: None,

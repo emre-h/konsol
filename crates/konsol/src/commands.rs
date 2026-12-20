@@ -9420,4 +9420,95 @@ for line in sys.stdin:
         assert!(h.app.cfg.auto_mode, "clicking again toggles Auto mode ON");
         h.app.shutdown_all().await;
     }
+    #[tokio::test]
+    async fn left_sidebar_collapses_with_top_bar_click_and_resizes_by_drag() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Position;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+
+        let initial_left = h
+            .app
+            .hits
+            .left_rect
+            .expect("left sidebar should be visible initially");
+        let initial_center_w = h.app.hits.center_rect.unwrap().width;
+        let toggle = h
+            .app
+            .hits
+            .left_toggle
+            .expect("top bar should expose a clickable left-menu toggle");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.left_collapsed, "clicking ◀ collapses the left menu");
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app.hits.left_rect.is_none(),
+            "collapsed menu is not rendered"
+        );
+        assert!(
+            h.app.hits.center_rect.unwrap().width > initial_center_w,
+            "center workspace expands when the menu is collapsed"
+        );
+        // Clicking ▶ again restores it.
+        let toggle = h.app.hits.left_toggle.expect("toggle stays visible");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.left_collapsed, "clicking ▶ expands the left menu");
+        h.app.draw(&mut terminal).unwrap();
+        assert_eq!(
+            h.app.hits.left_rect.map(|r| r.width),
+            Some(initial_left.width)
+        );
+
+        // Dragging the divider right widens the left sidebar and doesn't leak
+        // the drag into terminal selection.
+        let left = h.app.hits.left_rect.unwrap();
+        let resize = h
+            .app
+            .hits
+            .left_resize
+            .expect("left sidebar divider should be draggable");
+        let start_col = left.right().saturating_sub(1);
+        assert!(resize.contains(Position::new(start_col, left.y + 2)));
+        let start_width = h.app.left_width;
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: start_col,
+            row: left.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.resizing_left.is_some());
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: start_col + 8,
+            row: left.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(h.app.left_width, start_width + 8);
+        assert!(h.app.selection.is_none());
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: start_col + 8,
+            row: left.y + 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.resizing_left.is_none());
+        h.app.draw(&mut terminal).unwrap();
+        assert_eq!(h.app.hits.left_rect.map(|r| r.width), Some(start_width + 8));
+        h.app.shutdown_all().await;
+    }
 }

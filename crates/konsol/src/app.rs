@@ -457,6 +457,10 @@ pub struct App {
     pub active: usize,
     pub focus: Focus,
     pub zoom: bool,
+    /// Left menu collapsed state (toggled by the top-bar ◀/▶ button).
+    pub left_collapsed: bool,
+    /// Active mouse drag resizing the left menu: (start column, start width).
+    pub resizing_left: Option<(u16, u16)>,
     pub prefix: bool,
     pub overlay: Option<Overlay>,
     pub overlay_scroll: u16,
@@ -541,6 +545,8 @@ impl App {
             active: 0,
             focus: Focus::Center,
             zoom: false,
+            left_collapsed: false,
+            resizing_left: None,
             prefix: false,
             overlay: None,
             overlay_scroll: 0,
@@ -1847,6 +1853,24 @@ impl App {
         };
         let next = (*width as i16 + delta).clamp(16, 46) as u16;
         *width = next;
+    }
+
+    /// Collapse/expand the left menu from the top-bar toggle or a click.
+    pub fn toggle_left_sidebar(&mut self) {
+        if self.zoom {
+            self.zoom = false;
+            self.left_collapsed = false;
+            self.needs_draw = true;
+            return;
+        }
+        self.left_collapsed = !self.left_collapsed;
+        if self.left_collapsed && self.focus == Focus::Left {
+            self.focus = Focus::Center;
+        }
+        self.selection = None;
+        self.selecting_mouse = false;
+        self.resizing_left = None;
+        self.needs_draw = true;
     }
 
     // ------------------------------------------------------------------
@@ -5979,6 +6003,29 @@ impl App {
             }
             return;
         }
+        if let Some((start_col, start_width)) = self.resizing_left {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let delta = mouse.column as i32 - start_col as i32;
+                    let right_w = self.hits.right_rect.map(|r| r.width).unwrap_or(0);
+                    let main_w = self.hits.left_rect.map(|r| r.width).unwrap_or(0)
+                        + self.hits.center_rect.map(|r| r.width).unwrap_or(0)
+                        + right_w;
+                    let max_left = main_w.saturating_sub(26 + right_w).clamp(16, 46);
+                    let next = (start_width as i32 + delta)
+                        .clamp(16, 46)
+                        .min(max_left as i32)
+                        .max(16) as u16;
+                    self.left_width = next;
+                    self.needs_draw = true;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.resizing_left = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) => {
                 // Right-click on top bar tab -> rename tab
@@ -6012,6 +6059,16 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.hits.left_toggle.is_some_and(|rect| rect.contains(pos)) {
+                    self.toggle_left_sidebar();
+                    return;
+                }
+                if self.hits.left_resize.is_some_and(|rect| rect.contains(pos)) {
+                    self.resizing_left = Some((mouse.column, self.left_width));
+                    self.selection = None;
+                    self.selecting_mouse = false;
+                    return;
+                }
                 // Close / delete buttons take priority over row selection / tab clicks.
                 if let Some((_, target)) = self
                     .hits
@@ -7205,16 +7262,20 @@ impl App {
                 })
                 .collect(),
         };
-        let left = active_tab.zip(panel_data).map(|(tab, data)| PanelModel {
-            side: Side::Left,
-            title: &tab.left.title,
-            widgets: &tab.left.widgets,
-            data,
-            scroll: tab.left.scroll,
-            selected: self.panel_selected[0].as_deref(),
-            focused: self.focus == Focus::Left,
-            nav: Some(nav),
-        });
+        let left = if self.left_collapsed {
+            None
+        } else {
+            active_tab.zip(panel_data).map(|(tab, data)| PanelModel {
+                side: Side::Left,
+                title: &tab.left.title,
+                widgets: &tab.left.widgets,
+                data,
+                scroll: tab.left.scroll,
+                selected: self.panel_selected[0].as_deref(),
+                focused: self.focus == Focus::Left,
+                nav: Some(nav),
+            })
+        };
         // Right panel is hidden by default (Activity removed) so terminals get
         // full horizontal width; it only renders when MCP widgets or pending
         // ACP approval widgets are present on the active tab.
@@ -8027,6 +8088,7 @@ impl App {
             focus: self.focus,
             prefix: self.prefix,
             zoom: self.zoom,
+            left_collapsed: self.left_collapsed,
             hint,
             right_status: &right_status,
             toast,
