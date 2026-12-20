@@ -1,8 +1,8 @@
 //! View-model passed from the application to the pure renderer.
 
 use konsol_core::{
-    ActivityEvent, AgentColor, Focus, Side, Task, TaskStatus, Tone, ToolbarScope, TranscriptEntry,
-    Widget,
+    ActivityEvent, AgentColor, Focus, OrchestrationMode, Side, Task, TaskStatus, Tone,
+    ToolbarScope, TranscriptEntry, Widget,
 };
 use konsol_term::TerminalHandle;
 use ratatui::layout::Rect;
@@ -104,6 +104,7 @@ pub struct AcpTranscriptView<'a> {
     pub entries: &'a [TranscriptEntry],
     pub scroll: usize,
     pub input: &'a str,
+    pub input_cursor: usize,
     pub pending_permissions: usize,
     pub session_id: Option<&'a str>,
 }
@@ -174,6 +175,8 @@ pub struct CommsAgentSummary {
     pub tone: Tone,
     pub color: AgentColor,
     pub running: bool,
+    /// Current tracked task status (None when the roster member was never started).
+    pub status: Option<TaskStatus>,
     pub sent: usize,
     pub received: usize,
     pub is_selected_target: bool,
@@ -195,6 +198,21 @@ pub struct CommsMessageView {
     pub is_result: bool,
 }
 
+/// One dynamically delegated task (e.g. a child spawned by the Lead agent via
+/// `delegate_task`) shown in the Orchestration overview.
+pub struct DelegatedTaskView<'a> {
+    pub task_id: &'a str,
+    pub title: &'a str,
+    pub agent: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub status: TaskStatus,
+    /// Nesting depth below the roster member that owns the tree (0 = direct child).
+    pub depth: usize,
+    pub tab_id: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub note: Option<&'a str>,
+}
+
 /// Dedicated per-orchestration workspace UI rendered in the center pane.
 pub struct OrchestrationView<'a> {
     pub id: &'a str,
@@ -202,14 +220,20 @@ pub struct OrchestrationView<'a> {
     pub goal: Option<&'a str>,
     pub cwd: &'a str,
     pub in_git_repo: bool,
+    pub mode: OrchestrationMode,
+    pub has_lead: bool,
     pub active_tab: OrchestrationTab,
     pub stats: OrchestrationStats,
     pub agents: Vec<OrchestrationAgentCard<'a>>,
+    /// Tasks spawned dynamically under room members (Lead's delegated children,
+    /// grandchildren, ...). Empty in plain parallel rooms without delegation.
+    pub delegated: Vec<DelegatedTaskView<'a>>,
     pub comms: Vec<CommsMessageView>,
     pub comms_agents: Vec<CommsAgentSummary>,
     pub comms_filter: CommsFilter,
     pub comms_target_label: &'a str,
     pub comms_input: &'a str,
+    pub comms_cursor: usize,
     pub comms_composing: bool,
     pub scroll: usize,
 }
@@ -291,7 +315,9 @@ pub enum DialogStep {
 pub struct NewThreadModel<'a> {
     pub step: DialogStep,
     pub name: &'a str,
+    pub name_cursor: usize,
     pub prompt: &'a str,
+    pub prompt_cursor: usize,
     /// Currently highlighted agent preset name.
     pub agent: &'a str,
     pub selected_agent: usize,
@@ -359,6 +385,7 @@ pub enum OverlayModel<'a> {
         heading: &'a str,
         current_name: &'a str,
         value: &'a str,
+        cursor: usize,
     },
     McpInfo {
         url: Option<&'a str>,
@@ -368,7 +395,9 @@ pub enum OverlayModel<'a> {
     NewOrchestration {
         step: usize,
         name: &'a str,
+        name_cursor: usize,
         goal: &'a str,
+        goal_cursor: usize,
         error: Option<&'a str>,
     },
     OrchAddAgent {
@@ -383,7 +412,9 @@ pub enum OverlayModel<'a> {
         custom_mode: bool,
         custom_field: usize,
         custom_title: &'a str,
+        custom_title_cursor: usize,
         custom_instructions: &'a str,
+        custom_instructions_cursor: usize,
         error: Option<&'a str>,
     },
     OrchModelPicker {
@@ -391,10 +422,12 @@ pub enum OverlayModel<'a> {
         selected: usize,
         models: Vec<&'a str>,
         filter: &'a str,
+        filter_cursor: usize,
         source: &'a str,
         loading: bool,
         custom_mode: bool,
         custom_value: &'a str,
+        custom_value_cursor: usize,
     },
     OrchEffortPicker {
         agent_label: &'a str,
@@ -407,6 +440,7 @@ pub enum OverlayModel<'a> {
     OrchEditGoal {
         orch_name: &'a str,
         value: &'a str,
+        cursor: usize,
     },
     ConfirmDeleteOrchestration {
         orch_name: &'a str,
@@ -416,6 +450,7 @@ pub enum OverlayModel<'a> {
         is_legacy_task: bool,
         is_project: bool,
         confirm_input: &'a str,
+        confirm_input_cursor: usize,
         error: Option<&'a str>,
     },
     ConfirmRemoveAgent {
@@ -434,10 +469,12 @@ pub enum OverlayModel<'a> {
         config_path: &'a str,
         accent: &'a str,
         custom_hex: &'a str,
+        custom_hex_cursor: usize,
         editing_hex: bool,
         mcp_enabled: bool,
         mcp_host: &'a str,
         mcp_port_input: &'a str,
+        mcp_port_cursor: usize,
         editing_port: bool,
         mcp_active_url: Option<&'a str>,
         selected: usize,
@@ -452,19 +489,24 @@ pub enum OverlayModel<'a> {
         show_hidden: bool,
         creating_folder: bool,
         new_folder_name: &'a str,
+        new_folder_name_cursor: usize,
         error: Option<&'a str>,
     },
     ProjectsList {
         items: Vec<ProjectListItem<'a>>,
         selected: usize,
         filter: &'a str,
+        filter_cursor: usize,
     },
     ToolbarEditor {
         is_edit: bool,
         scope: ToolbarScope,
         label: &'a str,
+        label_cursor: usize,
         icon_input: &'a str,
+        icon_input_cursor: usize,
         command: &'a str,
+        command_cursor: usize,
         tone: Tone,
         active_field: usize,
         error: Option<&'a str>,

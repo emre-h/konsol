@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use konsol_core::{
-    AgentMessage, AppCommand, CallerIdentity, CommandError, CommandResult, OrchestrationBinding,
-    Panel, PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, Task, TaskCompletion, TaskRole,
-    TaskScope, TaskSpec, TaskStatus, Tone, VerificationResult, Widget, WorktreeRecord, WorktreeRef,
-    clamp_text, display_path, expand_tilde, slugify,
+    AgentAssignment, AgentMessage, AppCommand, CallerIdentity, CommandError, CommandResult,
+    OrchestrationBinding, Panel, PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, Task,
+    TaskCompletion, TaskRole, TaskScope, TaskSpec, TaskStatus, Tone, VerificationResult, Widget,
+    WorktreeRecord, WorktreeRef, clamp_text, display_path, expand_tilde, slugify,
 };
 use konsol_term::encode;
 use regex::Regex;
@@ -220,6 +220,14 @@ impl App {
             AppCommand::TaskOrchestrate { tasks, activate } => {
                 self.cmd_task_orchestrate(tasks, activate).await
             }
+            AppCommand::OrchestrationStartAgent { orch_id, agent } => {
+                Box::pin(self.cmd_orchestration_start_agent(
+                    orch_id,
+                    agent,
+                    verified_task.as_deref(),
+                ))
+                .await
+            }
             AppCommand::TaskList => Ok(json!({ "tasks": self.tasks, "count": self.tasks.len() })),
             AppCommand::TaskGet { task } => self.cmd_task_get(&task),
             AppCommand::TaskSend {
@@ -252,9 +260,7 @@ impl App {
                 risks,
                 followups,
             ),
-            AppCommand::TaskVerify { task, command } => {
-                self.cmd_task_verify(&task, command).await
-            }
+            AppCommand::TaskVerify { task, command } => self.cmd_task_verify(&task, command).await,
             AppCommand::HookEvent {
                 task,
                 tab,
@@ -745,10 +751,18 @@ impl App {
             None => String::new(),
         };
         let role_line = match role {
-            Some(TaskRole::Explorer) => "\n- Role: explorer (read-only research; do not edit project files)",
-            Some(TaskRole::Implementer) => "\n- Role: implementer (edit files within your worktree/scope and verify changes)",
-            Some(TaskRole::Reviewer) => "\n- Role: reviewer (inspect diffs/tests and report findings without mutating unrelated files)",
-            Some(TaskRole::Integrator) => "\n- Role: integrator (review branches, run full verification, merge cleanly)",
+            Some(TaskRole::Explorer) => {
+                "\n- Role: explorer (read-only research; do not edit project files)"
+            }
+            Some(TaskRole::Implementer) => {
+                "\n- Role: implementer (edit files within your worktree/scope and verify changes)"
+            }
+            Some(TaskRole::Reviewer) => {
+                "\n- Role: reviewer (inspect diffs/tests and report findings without mutating unrelated files)"
+            }
+            Some(TaskRole::Integrator) => {
+                "\n- Role: integrator (review branches, run full verification, merge cleanly)"
+            }
             None => "",
         };
         let scope_line = match scope {
@@ -766,7 +780,9 @@ impl App {
         };
         let verify_line = match verify_cmd {
             Some(cmd) if !cmd.trim().is_empty() => {
-                format!("\n- Verification gate: `{cmd}` (Konsol runs this automatically on completion)")
+                format!(
+                    "\n- Verification gate: `{cmd}` (Konsol runs this automatically on completion)"
+                )
             }
             _ => String::new(),
         };
@@ -977,7 +993,10 @@ impl App {
             self.tasks.push(task.clone());
             self.log_activity(
                 "task",
-                format!("Queued task '{title}' (waiting on {})", unmet_deps.join(", ")),
+                format!(
+                    "Queued task '{title}' (waiting on {})",
+                    unmet_deps.join(", ")
+                ),
                 Tone::Info,
                 None,
                 Some(task_id.clone()),
@@ -1155,7 +1174,8 @@ impl App {
                             true,
                         )
                         .await;
-                        let _ = worktree::delete_branch(Path::new(&record.repo), &record.branch).await;
+                        let _ =
+                            worktree::delete_branch(Path::new(&record.repo), &record.branch).await;
                         self.worktrees.retain(|w| w.id != record.id);
                     }
                     return Err(err);
@@ -1272,9 +1292,7 @@ impl App {
                 let terminal_id_c = terminal_id.clone();
                 let delay = Duration::from_millis(startup_delay);
                 let pty_handle = self.tabs[tab_idx].terminal.handle.clone();
-                let ready_re = ready_pattern
-                    .as_deref()
-                    .and_then(|p| Regex::new(p).ok());
+                let ready_re = ready_pattern.as_deref().and_then(|p| Regex::new(p).ok());
                 tokio::spawn(async move {
                     if let Some(handle) = pty_handle {
                         let initial_wait = if ready_re.is_some() {
@@ -1369,7 +1387,9 @@ impl App {
         }
         self.persist_state(
             Some("task_started"),
-            Some(json!({"task_id": task_id, "title": title, "runtime": effective_runtime.as_str()})),
+            Some(
+                json!({"task_id": task_id, "title": title, "runtime": effective_runtime.as_str()}),
+            ),
         );
 
         let final_task = self
@@ -2054,15 +2074,10 @@ impl App {
                 "permissionrequest" | "permission_request" | "notification" => {
                     if !self.tasks[idx].status.is_terminal() {
                         self.tasks[idx].status = TaskStatus::Waiting;
-                        let note = message
-                            .clone()
-                            .unwrap_or_else(|| format!("hook: {event}"));
+                        let note = message.clone().unwrap_or_else(|| format!("hook: {event}"));
                         self.tasks[idx].note = Some(clamp_text(&note, 160));
                         self.tasks[idx].updated_at = clock_now();
-                        self.toast(
-                            format!("{title}: {}", clamp_text(&note, 48)),
-                            Tone::Warning,
-                        );
+                        self.toast(format!("{title}: {}", clamp_text(&note, 48)), Tone::Warning);
                     }
                     self.log_activity(
                         "hook",
@@ -2207,7 +2222,10 @@ impl App {
         if let Some(comp) = &completion {
             text.push_str(&format!("summary: {}\n", comp.summary));
             if !comp.files_changed.is_empty() {
-                text.push_str(&format!("files_changed: {}\n", comp.files_changed.join(", ")));
+                text.push_str(&format!(
+                    "files_changed: {}\n",
+                    comp.files_changed.join(", ")
+                ));
             }
             if let Some(v) = &comp.verification {
                 text.push_str(&format!("agent_verification: {v}\n"));
@@ -2323,7 +2341,279 @@ impl App {
     // Agent messages
     // ------------------------------------------------------------------
 
-    fn cmd_message_send(
+    async fn cmd_orchestration_start_agent(
+        &mut self,
+        orch_id: Option<String>,
+        agent: Option<String>,
+        caller_task: Option<&str>,
+    ) -> CommandResult {
+        let mut room_id = orch_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(caller) = caller_task {
+            // Locate the caller's room from the roster binding, falling back to
+            // the task's orchestration binding (legacy/parallel tasks).
+            let membership = self.orchestrations.iter().find_map(|o| {
+                o.agents
+                    .iter()
+                    .find(|a| a.task_id.as_deref() == Some(caller))
+                    .map(|a| (o.id.clone(), a.assignment.clone()))
+            });
+            let binding_room = self
+                .tasks
+                .iter()
+                .find(|t| t.id == caller)
+                .and_then(|t| t.orchestration_id.as_deref())
+                .and_then(OrchestrationBinding::parse)
+                .map(|b| b.orch_id);
+            let (caller_room, caller_is_lead) = match membership {
+                Some((id, role)) => {
+                    let is_lead = match role {
+                        AgentAssignment::Lead => true,
+                        AgentAssignment::Custom { title, .. } => {
+                            let low = title.to_ascii_lowercase();
+                            low.contains("lead") || low.contains("manager")
+                        }
+                        _ => false,
+                    };
+                    (Some(id), is_lead)
+                }
+                None => (binding_room, false),
+            };
+            let Some(caller_room) = caller_room else {
+                return Err(CommandError::new(
+                    "caller is not part of an orchestration room; only a room's Lead / Manager can start roster agents",
+                ));
+            };
+            if !caller_is_lead {
+                return Err(CommandError::new(
+                    "unauthorized: only the Lead / Manager agent of a room can start its roster agents",
+                ));
+            }
+            if let Some(req) = &room_id
+                && req != &caller_room
+            {
+                return Err(CommandError::new(format!(
+                    "unauthorized: caller belongs to room '{caller_room}', not '{req}'"
+                )));
+            }
+            room_id = Some(caller_room);
+        }
+        let Some(room_id) = room_id.or_else(|| self.active_orchestration.clone()) else {
+            return Err(CommandError::new(
+                "orch_id is required (no active orchestration room to infer it from)",
+            ));
+        };
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == room_id) else {
+            return Err(CommandError::new(format!(
+                "orchestration '{room_id}' not found"
+            )));
+        };
+        let room_name = orch.name.clone();
+        let caller_member_id = caller_task.and_then(|c| {
+            orch.agents
+                .iter()
+                .find(|a| a.task_id.as_deref() == Some(c))
+                .map(|a| a.id.clone())
+        });
+        // Snapshot roster candidates excluding the caller itself:
+        // (agent_id, agent preset, role title, task_id, tab_id, running).
+        type RosterCandidate = (String, String, String, Option<String>, Option<String>, bool);
+        let candidates: Vec<RosterCandidate> = orch
+            .agents
+            .iter()
+            .filter(|a| Some(&a.id) != caller_member_id.as_ref())
+            .map(|a| {
+                let live_tab = a
+                    .tab_id
+                    .as_deref()
+                    .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                    .is_some_and(|t| t.terminal.is_alive());
+                let status = a
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .map(|t| t.status);
+                let running = live_tab && status.is_none_or(|st| !st.is_terminal());
+                (
+                    a.id.clone(),
+                    a.agent.clone(),
+                    a.assignment.title().to_string(),
+                    a.task_id.clone(),
+                    a.tab_id.clone(),
+                    running,
+                )
+            })
+            .collect();
+        let requested = agent
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let targets = if let Some(q) = requested {
+            if q == "*" {
+                candidates.clone()
+            } else {
+                let exact: Vec<_> = candidates
+                    .iter()
+                    .filter(|c| c.0.eq_ignore_ascii_case(&q) || c.3.as_deref() == Some(q.as_str()))
+                    .cloned()
+                    .collect();
+                let matched = if !exact.is_empty() {
+                    exact
+                } else {
+                    let low = q.to_ascii_lowercase();
+                    candidates
+                        .iter()
+                        .filter(|c| {
+                            c.1.eq_ignore_ascii_case(&q)
+                                || c.2.to_ascii_lowercase() == low
+                                || c.2.to_ascii_lowercase().starts_with(&low)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                if matched.is_empty() {
+                    let roster = candidates
+                        .iter()
+                        .map(|c| format!("{} ({} · {})", c.0, c.1, c.2))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(CommandError::new(format!(
+                        "no other roster agent matches '{q}' in room '{room_name}' (roster: {roster})"
+                    )));
+                }
+                if matched.len() > 1 {
+                    let labels = matched
+                        .iter()
+                        .map(|c| format!("{} ({} · {})", c.0, c.1, c.2))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(CommandError::new(format!(
+                        "agent '{q}' is ambiguous in room '{room_name}': {labels}; pass an agent id"
+                    )));
+                }
+                matched
+            }
+        } else {
+            candidates.clone()
+        };
+        if targets.is_empty() {
+            return Err(CommandError::new(format!(
+                "room '{room_name}' has no other roster agents to start"
+            )));
+        }
+        let mut already_running: Vec<Value> = Vec::new();
+        let mut to_start: Vec<(String, String, String)> = Vec::new();
+        for (aid, agent_name, role, task_id, tab_id, running) in &targets {
+            if *running {
+                let status = task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .map(|t| t.status.label())
+                    .unwrap_or("running");
+                already_running.push(json!({
+                    "agent_id": aid,
+                    "agent": agent_name,
+                    "role": role,
+                    "task_id": task_id,
+                    "tab_id": tab_id,
+                    "status": status,
+                }));
+                continue;
+            }
+            // A stopped member may still have an alive tab (e.g. cancelled or
+            // finished conversation). Close it so the member relaunches fresh.
+            if let Some(tid) = tab_id.as_deref()
+                && let Some(ti) = self.tabs.iter().position(|t| t.id == tid)
+            {
+                let _ = self.close_tab(ti);
+                if let Some(member) = self
+                    .orchestrations
+                    .iter_mut()
+                    .find(|o| o.id == room_id)
+                    .and_then(|o| o.agents.iter_mut().find(|a| a.id == *aid))
+                {
+                    member.tab_id = None;
+                }
+            }
+            to_start.push((aid.clone(), agent_name.clone(), role.clone()));
+        }
+        let mut errors: Vec<String> = Vec::new();
+        if !to_start.is_empty() {
+            let before = self.pending_commands.len();
+            for (aid, _, _) in &to_start {
+                self.start_or_open_orch_agent(&room_id, aid, false);
+            }
+            let pending = if self.pending_commands.len() > before {
+                self.pending_commands.split_off(before)
+            } else {
+                Vec::new()
+            };
+            for cmd in pending {
+                if let Err(err) = self.execute_command(cmd).await {
+                    errors.push(err.to_string());
+                }
+            }
+        }
+        let mut started: Vec<Value> = Vec::new();
+        for (aid, _, _) in &to_start {
+            let Some(member) = self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == room_id)
+                .and_then(|o| o.agents.iter().find(|a| a.id == *aid))
+            else {
+                continue;
+            };
+            let status = member
+                .task_id
+                .as_deref()
+                .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                .map(|t| t.status.label())
+                .unwrap_or("starting");
+            started.push(json!({
+                "agent_id": member.id,
+                "agent": member.agent,
+                "role": member.assignment.title(),
+                "task_id": member.task_id,
+                "tab_id": member.tab_id,
+                "status": status,
+            }));
+        }
+        let note = if to_start.is_empty() {
+            "All requested agents are already running".to_string()
+        } else if started.is_empty() {
+            "No agents could be started".to_string()
+        } else {
+            format!(
+                "Started {} agent(s) in room '{}'; they are live in the room overview and Agent Comms",
+                started.len(),
+                room_name
+            )
+        };
+        self.toast(
+            if to_start.is_empty() {
+                format!("All requested agents in '{room_name}' are already running")
+            } else {
+                format!("Started {} roster agent(s) in '{room_name}'", started.len())
+            },
+            if to_start.is_empty() {
+                Tone::Info
+            } else {
+                Tone::Success
+            },
+        );
+        self.persist_state(None, None);
+        Ok(json!({
+            "orch_id": room_id,
+            "room": room_name,
+            "started": started,
+            "already_running": already_running,
+            "errors": errors,
+            "note": note,
+        }))
+    }
+
+    pub(crate) fn cmd_message_send(
         &mut self,
         from: Option<String>,
         to: String,
@@ -2350,7 +2640,9 @@ impl App {
         // Smart teammate resolution: if `from` belongs to an orchestration and
         // `to` names a teammate by agent CLI ("claude", "opencode") or role title
         // ("Research", "Implementation", "Lead"), resolve it to that teammate's task_id.
-        if to != "*" && to != "orchestrator" && self.resolve_task(&to).is_err()
+        if to != "*"
+            && to != "orchestrator"
+            && self.resolve_task(&to).is_err()
             && !self.orchestrations.iter().any(|o| o.id == to)
         {
             let sender_orch = self
@@ -2368,8 +2660,8 @@ impl App {
                 if let Some(tid) = orch.agents.iter().find_map(|m| {
                     let matches_agent = m.agent.eq_ignore_ascii_case(&to);
                     let role_low = m.assignment.title().to_ascii_lowercase();
-                    let matches_role = role_low == low
-                        || (low.len() >= 3 && role_low.starts_with(&low));
+                    let matches_role =
+                        role_low == low || (low.len() >= 3 && role_low.starts_with(&low));
                     if (matches_agent || matches_role)
                         && m.task_id.as_deref() != Some(from.as_str())
                     {
@@ -2393,21 +2685,27 @@ impl App {
                 ));
             }
             if is_orch_broadcast {
-                if let Some(orch) = self.orchestrations.iter().find(|o| o.id == to) {
-                    for m in &orch.agents {
-                        if m.task_id.as_deref() == Some(from.as_str()) {
-                            continue;
-                        }
-                        if let Some(tab_id) = m.tab_id.as_deref()
-                            && let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id)
-                            && self.tabs[tab_idx].terminal.is_alive()
-                        {
-                            let task_idx = m
-                                .task_id
-                                .as_deref()
-                                .and_then(|tid| self.tasks.iter().position(|t| t.id == tid));
-                            deliver_targets.push((tab_idx, task_idx));
-                        }
+                // Broadcast reaches the whole room closure: roster members AND
+                // dynamically delegated tasks (Lead's delegate_task children,
+                // grandchildren, ...), as long as their tab/agent is alive.
+                for (tid, _depth) in self.room_task_closure(&to) {
+                    if tid == from {
+                        continue;
+                    }
+                    let Some(task_idx) = self.tasks.iter().position(|t| t.id == tid) else {
+                        continue;
+                    };
+                    if self.tasks[task_idx].status == TaskStatus::Cancelled {
+                        continue;
+                    }
+                    let Some(tab_id) = self.tasks[task_idx].tab_id.as_deref() else {
+                        continue;
+                    };
+                    let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    if self.tabs[tab_idx].terminal.is_alive() {
+                        deliver_targets.push((tab_idx, Some(task_idx)));
                     }
                 }
             } else {
@@ -2417,15 +2715,15 @@ impl App {
                         let tab_id = tab_id.ok_or_else(|| {
                             CommandError::new(format!("recipient '{to}' has no open tab"))
                         })?;
-                        let tab_idx = self
-                            .tabs
-                            .iter()
-                            .position(|t| t.id == tab_id)
-                            .ok_or_else(|| {
-                                CommandError::new(format!(
-                                    "tab of recipient '{to}' is no longer open"
-                                ))
-                            })?;
+                        let tab_idx =
+                            self.tabs
+                                .iter()
+                                .position(|t| t.id == tab_id)
+                                .ok_or_else(|| {
+                                    CommandError::new(format!(
+                                        "tab of recipient '{to}' is no longer open"
+                                    ))
+                                })?;
                         deliver_targets.push((tab_idx, Some(task_idx)));
                     }
                     Err(_) => {
@@ -2453,6 +2751,7 @@ impl App {
         let mut delivered_count = 0usize;
         let delivered_text = format!("[konsol message from {from}] {message}");
         for (tab_idx, task_idx) in deliver_targets {
+            let mut wrote = false;
             if is_orch_broadcast {
                 // For team broadcasts, queue into busy tasks so we don't garble mid-output,
                 // or deliver immediately when idle.
@@ -2461,12 +2760,26 @@ impl App {
                 {
                     self.tasks[ti].queue.push(delivered_text.clone());
                     delivered_count += 1;
+                    wrote = true;
                 } else if self.write_terminal(tab_idx, &delivered_text, true).is_ok() {
                     delivered_count += 1;
+                    wrote = true;
                 }
             } else {
                 self.write_terminal(tab_idx, &delivered_text, true)?;
                 delivered_count += 1;
+                wrote = true;
+            }
+            // A message delivered to a finished-but-alive agent starts a new turn
+            // for it: reopen the task so completion/deps/wake work again.
+            if wrote
+                && let Some(ti) = task_idx
+                && let Some(task) = self.tasks.get_mut(ti)
+                && task.status != TaskStatus::Cancelled
+            {
+                task.status = TaskStatus::Working;
+                task.parent_notified = false;
+                task.updated_at = clock_now();
             }
         }
         let delivered = delivered_count > 0;
@@ -2511,8 +2824,8 @@ impl App {
             .map(|b| b.orch_id);
         let mut out: Vec<AgentMessage> = Vec::new();
         for message in self.messages.iter_mut() {
-            let is_orch_channel = caller_orch_id.as_deref() == Some(message.to.as_str())
-                && message.from != task;
+            let is_orch_channel =
+                caller_orch_id.as_deref() == Some(message.to.as_str()) && message.from != task;
             let is_broadcast = message.to == "*" || is_orch_channel;
             let addressed = message.to == task || is_broadcast;
             if !addressed {
@@ -3791,8 +4104,9 @@ mod tests {
         assert_eq!(h.app.tabs[1].title, expected_folder);
         assert_eq!(h.app.active, 1, "new shell tab becomes active");
 
-        // Wait briefly for the shell to finish startup, then send `exit` and retry once if still open under heavy CI load.
-        let mut resent = false;
+        // Wait for the shell to finish startup, then send `exit`; retry
+        // periodically if the shell was still initializing under heavy CI load.
+        let mut last_resend: Option<Instant> = None;
         let start = Instant::now();
         h.app
             .execute_command(AppCommand::TerminalSend {
@@ -3802,11 +4116,14 @@ mod tests {
             })
             .await
             .unwrap();
-        while start.elapsed() < Duration::from_secs(8) && h.app.tabs.len() > 1 {
+        while start.elapsed() < Duration::from_secs(15) && h.app.tabs.len() > 1 {
             h.pump();
             h.app.on_tick();
-            if !resent && start.elapsed() > Duration::from_millis(1200) && h.app.tabs.len() > 1 {
-                resent = true;
+            if h.app.tabs.len() > 1
+                && start.elapsed() > Duration::from_millis(600)
+                && last_resend.is_none_or(|t: Instant| t.elapsed() > Duration::from_millis(1500))
+            {
+                last_resend = Some(Instant::now());
                 let _ = h
                     .app
                     .execute_command(AppCommand::TerminalSend {
@@ -3816,7 +4133,7 @@ mod tests {
                     })
                     .await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         assert_eq!(h.app.tabs.len(), 1, "exited shell tab auto-closed");
 
@@ -3898,10 +4215,8 @@ mod tests {
         );
         assert!(!h.app.should_quit, "not quitting before confirmation");
         // Switch to Cancel and press Enter -> stays open.
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
         assert!(matches!(
             h.app.overlay,
             Some(Overlay::ConfirmQuit { selected: 1 })
@@ -3969,12 +4284,13 @@ mod tests {
             .find(|(_, tok)| tok == "@quit:cancel")
             .map(|(r, _)| *r)
             .expect("Cancel button rect");
-        h.app.handle_event(Event::Mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: cancel_rect.x + 1,
-            row: cancel_rect.y,
-            modifiers: KeyModifiers::NONE,
-        }));
+        h.app
+            .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: cancel_rect.x + 1,
+                row: cancel_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
         assert!(h.app.overlay.is_none());
         assert!(!h.app.should_quit);
 
@@ -3989,12 +4305,13 @@ mod tests {
             .find(|(_, tok)| tok == "@quit:ok")
             .map(|(r, _)| *r)
             .expect("OK button rect");
-        h.app.handle_event(Event::Mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: ok_rect.x + 1,
-            row: ok_rect.y,
-            modifiers: KeyModifiers::NONE,
-        }));
+        h.app
+            .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: ok_rect.x + 1,
+                row: ok_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
         assert!(h.app.should_quit);
 
         // Shutdown terminates all tabs and kills child process groups.
@@ -4045,14 +4362,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        for needle in [
-            "Shells",
-            "Projects",
-            "+ New shell",
-            "+ New",
-            "≡ List",
-            "×",
-        ] {
+        for needle in ["Shells", "Projects", "+ New shell", "+ New", "≡ List", "×"] {
             assert!(
                 rendered.contains(needle),
                 "rendered screen contains {needle:?}"
@@ -4401,13 +4711,20 @@ for line in sys.stdin:
                 })
                 .await
                 .unwrap();
-            if read["text"].as_str().unwrap_or("").contains("outcome=selected") {
+            if read["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("outcome=selected")
+            {
                 saw_outcome = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert!(saw_outcome, "ACP agent received approved outcome and streamed reply");
+        assert!(
+            saw_outcome,
+            "ACP agent received approved outcome and streamed reply"
+        );
         assert_eq!(
             h.app.tasks[h.app.resolve_task(&task_id).unwrap()]
                 .acp_session_id
@@ -4594,7 +4911,10 @@ for line in sys.stdin:
         assert!(h.app.overlay.is_none());
         assert_eq!(h.app.orchestrations.len(), 1);
         let orch_id = h.app.orchestrations[0].id.clone();
-        assert_eq!(h.app.active_orchestration.as_deref(), Some(orch_id.as_str()));
+        assert_eq!(
+            h.app.active_orchestration.as_deref(),
+            Some(orch_id.as_str())
+        );
 
         // Draw redesigned Orchestration UI screen and check header, links, tabs, toolbar, table.
         h.app.draw(&mut terminal).unwrap();
@@ -4754,10 +5074,8 @@ for line in sys.stdin:
                 KeyModifiers::NONE,
             )));
         }
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Tab,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
         for ch in "Design and code the ring buffer for spacecraft packets".chars() {
             h.app.handle_event(Event::Key(KeyEvent::new(
                 KeyCode::Char(ch),
@@ -4807,7 +5125,10 @@ for line in sys.stdin:
             row: model_chip_2.y,
             modifiers: KeyModifiers::NONE,
         }));
-        assert!(matches!(h.app.overlay, Some(Overlay::OrchModelPicker { .. })));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::OrchModelPicker { .. })
+        ));
         h.app.draw(&mut narrow_term).unwrap();
         let model_row_1 = h
             .app
@@ -4884,10 +5205,8 @@ for line in sys.stdin:
             h.app.overlay,
             Some(Overlay::OrchModelPicker { .. })
         ));
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         h.app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Right,
             KeyModifiers::NONE,
@@ -4901,14 +5220,10 @@ for line in sys.stdin:
             h.app.overlay,
             Some(Overlay::OrchEffortPicker { .. })
         ));
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        )));
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
         assert_eq!(h.app.orch_selected_agent.get(&orch_id), Some(&1));
         assert_eq!(h.app.orch_selected_field.get(&orch_id), Some(&2));
 
@@ -4944,12 +5259,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             codex_args,
-            vec![
-                "-m",
-                "gpt-5.4",
-                "-c",
-                "model_reasoning_effort=\"xhigh\""
-            ]
+            vec!["-m", "gpt-5.4", "-c", "model_reasoning_effort=\"xhigh\""]
         );
 
         let mut oc_args = Vec::new();
@@ -5005,10 +5315,9 @@ for line in sys.stdin:
         // Session 1: started inside `konsol-spacecraft`, creates "Spacecraft" orchestration.
         let mut h1 = harness_with(fast_cfg(), spacecraft_dir.clone());
         h1.app.attach_store(store.clone());
-        let orch_id = h1.app.create_orchestration(
-            "Spacecraft".into(),
-            Some("Build telemetry core".into()),
-        );
+        let orch_id = h1
+            .app
+            .create_orchestration("Spacecraft".into(), Some("Build telemetry core".into()));
         let aid = h1
             .app
             .add_agent_to_orchestration(&orch_id, "shell")
@@ -5078,10 +5387,7 @@ for line in sys.stdin:
             detect_interactive_gate("Select login method to authenticate"),
             Some("CLI setup / login confirmation")
         );
-        assert_eq!(
-            detect_interactive_gate("Claude Code v2.1\n> "),
-            None
-        );
+        assert_eq!(detect_interactive_gate("Claude Code v2.1\n> "), None);
 
         // E2E check: spawn a mock agent that shows a Claude-style folder trust prompt,
         // waits for user confirmation, clears screen, then prints any prompt it receives.
@@ -5156,7 +5462,10 @@ time.sleep(2)
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        assert!(paused, "Konsol must pause prompt delivery while trust screen is visible");
+        assert!(
+            paused,
+            "Konsol must pause prompt delivery while trust screen is visible"
+        );
 
         // User approves the trust prompt in the tab -> Konsol then delivers the queued prompt!
         h.app
@@ -5331,17 +5640,21 @@ time.sleep(2)
         );
 
         // Live model discovery signal + live filter inside OrchModelPicker.
-        let a3 = h.app.add_agent_to_orchestration(&orch_id, "opencode").unwrap();
+        let a3 = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "opencode")
+            .unwrap();
         h.app.open_orch_model_picker(&orch_id, &a3);
-        h.app.handle_signal(crate::app::AppSignal::ModelsDiscovered {
-            agent: "opencode".into(),
-            models: vec![
-                "openai/gpt-5.4".into(),
-                "anthropic/claude-sonnet-5".into(),
-                "google/gemini-4-neon".into(),
-            ],
-            source: "opencode models (live)".into(),
-        });
+        h.app
+            .handle_signal(crate::app::AppSignal::ModelsDiscovered {
+                agent: "opencode".into(),
+                models: vec![
+                    "openai/gpt-5.4".into(),
+                    "anthropic/claude-sonnet-5".into(),
+                    "google/gemini-4-neon".into(),
+                ],
+                source: "opencode models (live)".into(),
+            });
         for ch in "sonnet".chars() {
             h.app.handle_event(Event::Key(KeyEvent::new(
                 KeyCode::Char(ch),
@@ -5429,17 +5742,15 @@ time.sleep(2)
         assert!(dialog_text.contains("Type delete to confirm:"));
 
         // Pressing Enter without typing "delete" must NOT delete the orchestration.
-        h.app.handle_event(Event::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
         assert_eq!(h.app.orchestrations.len(), 1);
         assert!(matches!(
             h.app.overlay,
-            Some(Overlay::ConfirmDeleteOrchestration {
-                error: Some(_),
-                ..
-            })
+            Some(Overlay::ConfirmDeleteOrchestration { error: Some(_), .. })
         ));
 
         // Re-render (with error line shown) and click Cancel -> orchestration stays intact.
@@ -5485,10 +5796,11 @@ time.sleep(2)
         // Type "delete" and click Delete -> removes orchestration from Konsol & ~/.konsol/orchestrations/
         // while keeping the user's project folder and files completely untouched.
         for ch in "delete".chars() {
-            h.app.handle_event(Event::Key(crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Char(ch),
-                KeyModifiers::NONE,
-            )));
+            h.app
+                .handle_event(Event::Key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )));
         }
         h.app.draw(&mut terminal).unwrap();
         let confirm_rect = h
@@ -5578,10 +5890,7 @@ time.sleep(2)
 
         // 2. Right-click shell row in left sidebar -> rename it -> locks custom_title = true.
         h.app.draw(&mut terminal).unwrap();
-        let shell_row = h
-            .app
-            .hits
-            .action_rects[0]
+        let shell_row = h.app.hits.action_rects[0]
             .iter()
             .find(|(_, id)| id == &format!("@tab:{tab_id}"))
             .map(|(r, _)| *r)
@@ -5627,10 +5936,7 @@ time.sleep(2)
         // 3. Create an orchestration and right-click it in left sidebar -> rename it.
         let orch_id = h.app.create_orchestration("OldName".into(), None);
         h.app.draw(&mut terminal).unwrap();
-        let orch_row = h
-            .app
-            .hits
-            .action_rects[0]
+        let orch_row = h.app.hits.action_rects[0]
             .iter()
             .find(|(_, id)| id == &format!("@orch:{orch_id}"))
             .map(|(r, _)| *r)
@@ -5817,14 +6123,15 @@ time.sleep(2)
             "cancelled task must reject TaskComplete"
         );
         // Simulate a delayed VerificationFinished arriving after cancellation.
-        h.app.handle_signal(crate::app::AppSignal::VerificationFinished {
-            task_id: tid2.clone(),
-            command: "true".into(),
-            passed: true,
-            exit_code: Some(0),
-            output: "ok".into(),
-            attempts: 1,
-        });
+        h.app
+            .handle_signal(crate::app::AppSignal::VerificationFinished {
+                task_id: tid2.clone(),
+                command: "true".into(),
+                passed: true,
+                exit_code: Some(0),
+                output: "ok".into(),
+                attempts: 1,
+            });
         assert_eq!(
             h.app.tasks[h.app.resolve_task(&tid2).unwrap()].status,
             TaskStatus::Cancelled,
@@ -5875,7 +6182,12 @@ time.sleep(2)
             .unwrap()
             .to_string();
 
-        let tok_a = h.app.task_tokens.get(&a).cloned().expect("token issued for TaskA");
+        let tok_a = h
+            .app
+            .task_tokens
+            .get(&a)
+            .cloned()
+            .expect("token issued for TaskA");
 
         // Wrong token is rejected.
         let bad_caller = konsol_core::CallerIdentity {
@@ -5957,7 +6269,10 @@ time.sleep(2)
             .await
             .unwrap();
         let last_msg = h.app.messages.last().unwrap();
-        assert_eq!(last_msg.from, a, "spoofed `from` must be overwritten with verified caller");
+        assert_eq!(
+            last_msg.from, a,
+            "spoofed `from` must be overwritten with verified caller"
+        );
         h.app.shutdown_all().await;
     }
 
@@ -6005,7 +6320,10 @@ time.sleep(2)
             "unexpected error: {}",
             err.0
         );
-        assert!(h.app.worktrees.is_empty(), "worktree record must be rolled back");
+        assert!(
+            h.app.worktrees.is_empty(),
+            "worktree record must be rolled back"
+        );
 
         let wt_list = String::from_utf8_lossy(
             &std::process::Command::new("git")
@@ -6092,10 +6410,8 @@ time.sleep(2)
             Some(Overlay::ConfirmRemoveAgent { selected: 1, .. })
         ));
         // Esc cancels safely.
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(h.app.overlay.is_none());
         assert_eq!(h.app.orchestrations[0].agents.len(), 2);
 
@@ -6256,7 +6572,10 @@ time.sleep(2)
             row: plugins_rect.y,
             modifiers: KeyModifiers::NONE,
         }));
-        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { selected: 0 })));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::Plugins { selected: 0 })
+        ));
         assert_eq!(h.app.plugins.len(), 4);
         // Mouse wheel scrolls inside dialogs (Plugins & Model Picker).
         h.app.handle_event(Event::Mouse(MouseEvent {
@@ -6265,19 +6584,23 @@ time.sleep(2)
             row: 12,
             modifiers: KeyModifiers::NONE,
         }));
-        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { selected: 1 })));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::Plugins { selected: 1 })
+        ));
         h.app.handle_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollUp,
             column: 40,
             row: 12,
             modifiers: KeyModifiers::NONE,
         }));
-        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { selected: 0 })));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::Plugins { selected: 0 })
+        ));
         h.app.draw(&mut terminal).unwrap();
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        )));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(h.app.overlay.is_none());
 
         // 2. Drag-to-select on Orchestration screen extracts rendered text and copies.
@@ -6328,10 +6651,7 @@ time.sleep(2)
             modifiers: KeyModifiers::NONE,
         }));
         assert!(
-            h.app
-                .toasts
-                .iter()
-                .any(|t| t.message.contains("Copied")),
+            h.app.toasts.iter().any(|t| t.message.contains("Copied")),
             "mouse release auto-copies selection to clipboard"
         );
 
@@ -6405,7 +6725,10 @@ time.sleep(2)
         // Brand-aligned default colors per agent.
         assert_eq!(AgentColor::default_for_agent("claude"), AgentColor::Orange);
         assert_eq!(AgentColor::default_for_agent("agy"), AgentColor::Purple);
-        assert_eq!(AgentColor::default_for_agent("antigravity"), AgentColor::Purple);
+        assert_eq!(
+            AgentColor::default_for_agent("antigravity"),
+            AgentColor::Purple
+        );
         assert_eq!(AgentColor::default_for_agent("codex"), AgentColor::Cyan);
         assert_eq!(AgentColor::default_for_agent("opencode"), AgentColor::Green);
 
@@ -6478,9 +6801,7 @@ time.sleep(2)
         let buf = terminal.backend().buffer();
         let mut found_colored_body = false;
         for y in 0..buf.area.height {
-            let row_str: String = (0..buf.area.width)
-                .map(|x| buf[(x, y)].symbol())
-                .collect();
+            let row_str: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
             if let Some(col_byte) = row_str.find("ORANGE_BODY_TEXT") {
                 let col_idx = row_str[..col_byte].chars().count() as u16;
                 if buf[(col_idx, y)].fg == expected_rgb {
@@ -6608,10 +6929,7 @@ time.sleep(2)
             Some(8901),
             None,
         );
-        assert_eq!(
-            h.app.mcp_url.as_deref(),
-            Some("http://127.0.0.1:8901/mcp")
-        );
+        assert_eq!(h.app.mcp_url.as_deref(), Some("http://127.0.0.1:8901/mcp"));
 
         // Toggle MCP server off in Settings -> queues stop request.
         h.app.draw(&mut terminal).unwrap();
@@ -6745,7 +7063,10 @@ time.sleep(2)
             .find(|(_, tok)| tok == "@tb:project:run-app")
             .map(|(r, _)| *r)
             .expect("multi-line TUI toolbar button should be clickable");
-        assert_eq!(tile_rect.height, 3, "multi-line TUI button renders 3 rows tall");
+        assert_eq!(
+            tile_rect.height, 3,
+            "multi-line TUI button renders 3 rows tall"
+        );
         h.app.handle_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: tile_rect.x + 1,
@@ -6814,7 +7135,11 @@ time.sleep(2)
             .create_orchestration("SpaceOps".into(), Some("Orbit".into()));
         h.app.draw(&mut terminal).unwrap();
         let (nav_projs, _) = h.app.build_nav_projects_and_orphans();
-        assert_eq!(nav_projs.len(), 4, "sidebar shows only the 4 most recent projects");
+        assert_eq!(
+            nav_projs.len(),
+            4,
+            "sidebar shows only the 4 most recent projects"
+        );
         assert_eq!(nav_projs[0].name, "proj-5");
         assert!(
             nav_projs[0]
@@ -6886,12 +7211,13 @@ time.sleep(2)
             .find(|(_, tok)| tok == &hide_tok)
             .map(|(r, _)| *r)
             .expect("project row should have clickable '-' hide button");
-        h.app.handle_event(Event::Mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: hide_rect.x,
-            row: hide_rect.y,
-            modifiers: KeyModifiers::NONE,
-        }));
+        h.app
+            .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: hide_rect.x,
+                row: hide_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
         let (nav_after_hide, _) = h.app.build_nav_projects_and_orphans();
         assert!(
             nav_after_hide.iter().all(|p| p.project_id != fresh_id),
@@ -6924,12 +7250,13 @@ time.sleep(2)
             .find(|(_, tok)| tok == &del_tok)
             .map(|(r, _)| *r)
             .expect("project row should have clickable '×' delete button");
-        h.app.handle_event(Event::Mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: del_rect.x,
-            row: del_rect.y,
-            modifiers: KeyModifiers::NONE,
-        }));
+        h.app
+            .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: del_rect.x,
+                row: del_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
         assert!(matches!(
             h.app.overlay,
             Some(Overlay::ConfirmDeleteOrchestration {
@@ -6955,6 +7282,736 @@ time.sleep(2)
             marker_file.is_file(),
             "deleting a project from Konsol NEVER deletes files on disk"
         );
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn lead_driven_mode_start_all_opens_lead_chat_and_t3_prompt() {
+        use konsol_core::{AgentAssignment, OrchestrationMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Space".into(), Some("Ship search API".into()));
+        assert_eq!(h.app.orchestrations[0].mode, OrchestrationMode::Parallel);
+
+        // Clickable work-style chip toggles Parallel <-> Lead-driven.
+        h.app.active_orchestration = Some(orch_id.clone());
+        assert!(h.app.handle_orchestration_click("@orch:mode"));
+        assert_eq!(h.app.orchestrations[0].mode, OrchestrationMode::LeadDriven);
+        assert!(h.app.handle_orchestration_click("@orch:mode"));
+        assert_eq!(h.app.orchestrations[0].mode, OrchestrationMode::Parallel);
+        h.app.cycle_orch_mode(&orch_id);
+        assert_eq!(h.app.orchestrations[0].mode, OrchestrationMode::LeadDriven);
+
+        // In Lead-driven mode the first added agent becomes the Lead; the next is a specialist.
+        let _lead_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let spec_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        assert!(matches!(
+            h.app.orchestrations[0].agents[0].assignment,
+            AgentAssignment::Lead
+        ));
+        assert!(matches!(
+            h.app.orchestrations[0].agents[1].assignment,
+            AgentAssignment::Implementation
+        ));
+
+        // Start All in Lead-driven mode launches ONLY the Lead and leaves the room
+        // to show the Lead's live chat tab.
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        assert_eq!(h.app.tasks.len(), 1, "only the Lead task should start");
+        let lead_task = h.app.tasks[0].clone();
+        assert_eq!(lead_task.parent_id.as_deref(), Some(orch_id.as_str()));
+        let prompt = lead_task.prompt.clone().unwrap_or_default();
+        assert!(prompt.contains("Lead-driven (T3-style"), "prompt: {prompt}");
+        assert!(prompt.contains("delegate_task"));
+        assert!(prompt.contains("Ship search API"));
+        assert!(prompt.contains("Orchestration Team Roster"));
+        assert!(prompt.contains("worktree_merge"));
+        assert!(
+            h.app.active_orchestration.is_none(),
+            "the room screen steps aside so the Lead chat tab is visible"
+        );
+        assert_eq!(
+            h.app.tabs.get(h.app.active).map(|t| t.id.clone()),
+            lead_task.tab_id.clone()
+        );
+        assert_eq!(
+            h.app.orchestrations[0].agents[0].task_id.as_deref(),
+            Some(lead_task.id.as_str())
+        );
+        assert!(
+            h.app.orchestrations[0].agents[1].task_id.is_none(),
+            "specialists are not auto-started in Lead-driven mode"
+        );
+        let _ = spec_id;
+
+        // Pressing Start Lead again jumps back to the running Lead tab, no duplicate task.
+        h.app.active_orchestration = Some(orch_id.clone());
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        assert_eq!(h.app.tasks.len(), 1, "no duplicate Lead task");
+        assert!(h.app.active_orchestration.is_none());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn lead_driven_mode_requires_a_lead_agent() {
+        use konsol_core::AgentAssignment;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h.app.create_orchestration("NoLead".into(), None);
+        // Add as Parallel (Implementation), then switch to Lead-driven.
+        let _ = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        assert!(matches!(
+            h.app.orchestrations[0].agents[0].assignment,
+            AgentAssignment::Implementation
+        ));
+        h.app
+            .set_orch_mode(&orch_id, konsol_core::OrchestrationMode::LeadDriven);
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        assert!(h.app.tasks.is_empty(), "no Lead -> nothing is started");
+        let _ = AgentAssignment::Review;
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn lead_driven_delegated_children_show_in_room_overview_and_comms() {
+        use konsol_core::{EffortLevel, OrchestrationMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Room".into(), Some("Build API".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        let _lead = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let lead_task_id = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+
+        let mk_spec = |title: &str, parent: &str| TaskSpec {
+            title: title.to_string(),
+            prompt: None,
+            agent: None,
+            command: Some("sleep 20".into()),
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            worktree: false,
+            base: None,
+            activate: Some(false),
+            parent: Some(parent.to_string()),
+            role: None,
+            scope: None,
+            depends_on: Vec::new(),
+            verify_cmd: None,
+            max_verify_retries: None,
+            permission_policy: None,
+            runtime: None,
+            model: None,
+            effort: EffortLevel::Default,
+            orchestration_id: None,
+            resume_session_id: None,
+        };
+        let child = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: mk_spec("Child API", &lead_task_id),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+        let child_tab = child["tab_id"].as_str().unwrap().to_string();
+        let grand = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: mk_spec("Grand test", &child_id),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(grand["task"]["parent_id"], child_id);
+
+        // Child reports into the room broadcast channel.
+        h.app
+            .execute_command(AppCommand::MessageSend {
+                from: Some(child_id.clone()),
+                to: orch_id.clone(),
+                message: "API done".into(),
+                deliver: false,
+            })
+            .await
+            .unwrap();
+
+        h.app.active_orchestration = Some(orch_id.clone());
+        let mut cwd_storage = String::new();
+        let mut target_storage = String::new();
+        {
+            let view = h
+                .app
+                .build_active_orchestration_view(&mut cwd_storage, &mut target_storage)
+                .expect("room view");
+            assert_eq!(view.mode, OrchestrationMode::LeadDriven);
+            assert!(view.has_lead);
+            assert_eq!(view.delegated.len(), 2, "child + grandchild are listed");
+            assert_eq!(view.delegated[0].title, "Child API");
+            assert_eq!(view.delegated[0].depth, 0);
+            assert_eq!(view.delegated[0].task_id, child_id);
+            assert_eq!(view.delegated[1].title, "Grand test");
+            assert_eq!(view.delegated[1].depth, 1);
+            assert!(
+                view.comms.iter().any(|m| m.text == "API done"),
+                "delegated child traffic is routed into the room's Agent Comms"
+            );
+            assert!(
+                view.stats.running >= 2,
+                "delegated tasks count toward room stats: {:?}",
+                view.stats.running
+            );
+            let child_chip = view
+                .comms_agents
+                .iter()
+                .find(|a| a.label.contains("Child API"))
+                .expect("delegated child appears in the Comms target/status strip");
+            assert!(
+                child_chip.status.is_some(),
+                "Comms status strip carries the delegated task's live status"
+            );
+        }
+
+        // Clicking a delegated row opens its live tab and leaves the room screen.
+        h.app.active_orchestration = Some(orch_id.clone());
+        assert!(
+            h.app
+                .handle_orchestration_click(&format!("@orch:task:{child_id}"))
+        );
+        assert!(h.app.active_orchestration.is_none());
+        assert_eq!(
+            h.app.tabs.get(h.app.active).map(|t| t.id.clone()),
+            Some(child_tab)
+        );
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn lead_driven_broadcast_reaches_delegated_children_and_direct_target_works() {
+        use konsol_core::{EffortLevel, OrchestrationMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Room".into(), Some("Goal".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        let _lead = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let lead_task_id = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+
+        // A delegated child spawned by the Lead (not a roster member). `cat`
+        // keeps the PTY alive and echoes whatever is delivered to it.
+        let child = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Child Cat".into(),
+                    prompt: None,
+                    agent: None,
+                    command: Some("cat".into()),
+                    cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                    worktree: false,
+                    base: None,
+                    activate: Some(false),
+                    parent: Some(lead_task_id.clone()),
+                    role: None,
+                    scope: None,
+                    depends_on: Vec::new(),
+                    verify_cmd: None,
+                    max_verify_retries: None,
+                    permission_policy: None,
+                    runtime: None,
+                    model: None,
+                    effort: EffortLevel::Default,
+                    orchestration_id: None,
+                    resume_session_id: None,
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+        let child_tab = child["tab_id"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+
+        // Let the PTY settle so the child's terminal counts as idle before we
+        // broadcast (freshly spawned shells report busy for ~1.2s).
+        let idle_start = Instant::now();
+        while idle_start.elapsed() < Duration::from_secs(4)
+            && h.app
+                .tabs
+                .iter()
+                .any(|t| t.id == child_tab && t.terminal.is_busy())
+        {
+            h.pump();
+            h.app.on_tick();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // Simulate the child having finished its work (Done) while its tab/process
+        // is still alive at the prompt.
+        let ci = h.app.resolve_task(&child_id).unwrap();
+        h.app.tasks[ci].status = TaskStatus::Done;
+        h.app.tasks[ci].note = Some("finished".into());
+
+        // User broadcasts from the Agent Comms composer (target 0 = all agents).
+        h.app.active_orchestration = Some(orch_id.clone());
+        h.app.orch_comms_target.insert(orch_id.clone(), 0);
+        h.app
+            .orch_comms_input
+            .insert(orch_id.clone(), "hello-broadcast-team".into());
+        h.app.send_orch_comms_message(&orch_id);
+
+        let mut got = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            h.pump();
+            if let Some(ti) = h.app.tabs.iter().position(|t| t.id == child_tab) {
+                let text = h.app.terminal_read_value(ti, false, 100).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                if text.contains("hello-broadcast-team") {
+                    got = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            got,
+            "broadcast must reach a delegated child even after it finished"
+        );
+        let ci = h.app.resolve_task(&child_id).unwrap();
+        assert_eq!(
+            h.app.tasks[ci].status,
+            TaskStatus::Working,
+            "delivering to a finished agent reopens its task"
+        );
+
+        // Composer targets include dynamic delegated tasks after the roster.
+        h.app.orch_comms_target.insert(orch_id.clone(), 2);
+        {
+            let mut cwd_s = String::new();
+            let mut tgt_s = String::new();
+            let view = h
+                .app
+                .build_active_orchestration_view(&mut cwd_s, &mut tgt_s)
+                .unwrap();
+            assert!(
+                view.comms_target_label.contains("Child Cat"),
+                "target label should resolve to the delegated child: {}",
+                view.comms_target_label
+            );
+            assert!(
+                view.comms_agents
+                    .iter()
+                    .any(|a| a.target_index == 2 && a.label.contains("Child Cat")),
+                "delegated child should appear in the Comms target strip"
+            );
+        }
+
+        // Finish the child again, then message it directly via the dynamic target.
+        h.app.tasks[ci].status = TaskStatus::Done;
+        h.app
+            .orch_comms_input
+            .insert(orch_id.clone(), "direct-child-ping".into());
+        h.app.send_orch_comms_message(&orch_id);
+        let mut got_direct = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            h.pump();
+            if let Some(ti) = h.app.tabs.iter().position(|t| t.id == child_tab) {
+                let text = h.app.terminal_read_value(ti, false, 100).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                if text.contains("direct-child-ping") {
+                    got_direct = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            got_direct,
+            "direct composer message reaches the delegated child"
+        );
+        let ci = h.app.resolve_task(&child_id).unwrap();
+        assert_eq!(h.app.tasks[ci].status, TaskStatus::Working);
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn cursor_editing_works_in_goal_rename_dialogs_filters_and_comms() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use konsol_ui::model::OrchestrationTab;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Room".into(), Some("old goal".into()));
+        h.app.active_orchestration = Some(orch_id.clone());
+        let key = |h: &mut Harness, code: KeyCode| {
+            h.app
+                .handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+
+        // Goal editor: arrows/Home/End/Delete move the insertion cursor instead
+        // of only appending/popping at the end.
+        key(&mut h, KeyCode::Char('g'));
+        match &h.app.overlay {
+            Some(Overlay::OrchEditGoal { value, cursor, .. }) => {
+                assert_eq!(value, "old goal");
+                assert_eq!(*cursor, 8, "editor opens with cursor at the end");
+            }
+            other => panic!("expected goal overlay, got {other:?}"),
+        }
+        key(&mut h, KeyCode::Home);
+        key(&mut h, KeyCode::Char('>'));
+        key(&mut h, KeyCode::End);
+        key(&mut h, KeyCode::Backspace);
+        key(&mut h, KeyCode::Left);
+        key(&mut h, KeyCode::Delete);
+        key(&mut h, KeyCode::Char('!'));
+        key(&mut h, KeyCode::Enter);
+        assert_eq!(
+            h.app.orchestrations[0].goal.as_deref(),
+            Some(">old go!"),
+            "arrow keys + Home/End/Delete edited the goal in place"
+        );
+
+        // Reopen and paste at the cursor (Home) rather than appending at the end.
+        key(&mut h, KeyCode::Char('g'));
+        key(&mut h, KeyCode::Home);
+        h.app.handle_event(Event::Paste("NEW ".to_string()));
+        match &h.app.overlay {
+            Some(Overlay::OrchEditGoal { value, cursor, .. }) => {
+                assert_eq!(value, "NEW >old go!");
+                assert_eq!(*cursor, 4);
+            }
+            other => panic!("expected goal overlay, got {other:?}"),
+        }
+        key(&mut h, KeyCode::Esc);
+
+        // Rename dialog (same bug class: cursor-aware editing).
+        let tab_id = h.app.tabs[0].id.clone();
+        let old_title = h.app.tabs[0].title.clone();
+        h.app.open_rename_tab(&tab_id);
+        key(&mut h, KeyCode::Home);
+        key(&mut h, KeyCode::Char('x'));
+        key(&mut h, KeyCode::Enter);
+        assert_eq!(h.app.tabs[0].title, format!("x{old_title}"));
+
+        // New orchestration dialog: name + goal fields.
+        h.app.open_new_orchestration_dialog();
+        for c in "MyRoom".chars() {
+            key(&mut h, KeyCode::Char(c));
+        }
+        key(&mut h, KeyCode::Enter);
+        for c in "abcdef".chars() {
+            key(&mut h, KeyCode::Char(c));
+        }
+        key(&mut h, KeyCode::Home);
+        key(&mut h, KeyCode::Right);
+        key(&mut h, KeyCode::Char('X'));
+        match &h.app.overlay {
+            Some(Overlay::NewOrchestration { goal, .. }) => {
+                assert_eq!(goal, "aXbcdef");
+            }
+            other => panic!("expected new orchestration overlay, got {other:?}"),
+        }
+        key(&mut h, KeyCode::Esc);
+        key(&mut h, KeyCode::Esc);
+
+        // Projects list filter.
+        let _ = h.app.ensure_project_for_path(tmp.path(), true);
+        h.app.open_projects_list();
+        for c in "abc".chars() {
+            key(&mut h, KeyCode::Char(c));
+        }
+        key(&mut h, KeyCode::Home);
+        key(&mut h, KeyCode::Right);
+        key(&mut h, KeyCode::Char('Z'));
+        match &h.app.overlay {
+            Some(Overlay::ProjectsList { filter, .. }) => assert_eq!(filter, "aZbc"),
+            other => panic!("expected projects list overlay, got {other:?}"),
+        }
+        key(&mut h, KeyCode::Backspace);
+        key(&mut h, KeyCode::Delete);
+        match &h.app.overlay {
+            Some(Overlay::ProjectsList { filter, .. }) => assert_eq!(filter, "ac"),
+            other => panic!("expected projects list overlay, got {other:?}"),
+        }
+        key(&mut h, KeyCode::Esc);
+        key(&mut h, KeyCode::Esc);
+
+        // Agent Comms composer: cursor-aware typing + paste.
+        h.app.active_orchestration = Some(orch_id.clone());
+        h.app
+            .orch_tab
+            .insert(orch_id.clone(), OrchestrationTab::Comms);
+        key(&mut h, KeyCode::Char('i'));
+        for c in "hello".chars() {
+            key(&mut h, KeyCode::Char(c));
+        }
+        key(&mut h, KeyCode::Home);
+        key(&mut h, KeyCode::Right);
+        key(&mut h, KeyCode::Char('X'));
+        h.app.handle_event(Event::Paste("PP".to_string()));
+        assert_eq!(
+            h.app.orch_comms_input.get(&orch_id).map(String::as_str),
+            Some("hXPPello")
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn lead_manager_can_start_stopped_roster_agents() {
+        use konsol_core::{CallerIdentity, OrchestrationMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Crew".into(), Some("Ship it".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        let _lead_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let spec_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let lead_task_id = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+        let lead_prompt = h
+            .app
+            .tasks
+            .iter()
+            .find(|t| t.id == lead_task_id)
+            .unwrap()
+            .prompt
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            lead_prompt.contains("orchestration_start_agent"),
+            "Lead prompt should tell the Lead how to start stopped specialists"
+        );
+        let lead_tok = h
+            .app
+            .task_tokens
+            .get(&lead_task_id)
+            .cloned()
+            .expect("lead token");
+        let lead_caller = CallerIdentity {
+            task_id: Some(lead_task_id.clone()),
+            tab_id: None,
+            token: Some(lead_tok),
+        };
+
+        // Lead starts every stopped specialist in its room (omitting `agent`).
+        let started = h
+            .app
+            .execute_command_as(
+                lead_caller.clone(),
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: None,
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            started["started"].as_array().unwrap().len(),
+            1,
+            "stopped specialist started: {started}"
+        );
+        assert_eq!(started["started"][0]["agent_id"], spec_id);
+        let spec_task_id = started["started"][0]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!spec_task_id.is_empty());
+        assert_eq!(h.app.tasks.len(), 2);
+        let spec_prompt = h
+            .app
+            .tasks
+            .iter()
+            .find(|t| t.id == spec_task_id)
+            .unwrap()
+            .prompt
+            .clone()
+            .unwrap_or_default();
+        assert!(spec_prompt.contains("Orchestration Team Roster"));
+        assert!(spec_prompt.contains(&lead_task_id));
+
+        // Running agents are left untouched; no duplicate task is created.
+        let again = h
+            .app
+            .execute_command_as(
+                lead_caller.clone(),
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: Some(orch_id.clone()),
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(again["started"].as_array().unwrap().is_empty());
+        assert_eq!(again["already_running"].as_array().unwrap().len(), 1);
+        assert_eq!(h.app.tasks.len(), 2);
+
+        // A non-Lead specialist cannot start other roster agents.
+        let spec_tok = h
+            .app
+            .task_tokens
+            .get(&spec_task_id)
+            .cloned()
+            .expect("specialist token");
+        let spec_caller = CallerIdentity {
+            task_id: Some(spec_task_id.clone()),
+            tab_id: None,
+            token: Some(spec_tok),
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                spec_caller,
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: None,
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only the Lead / Manager"),
+            "unexpected error: {err}"
+        );
+
+        // Stopped/cancelled specialist (even with an alive tab) can be relaunched.
+        h.app
+            .execute_command(AppCommand::TaskCancel {
+                task: spec_task_id.clone(),
+                close_tab: false,
+                cascade: false,
+            })
+            .await
+            .unwrap();
+        let ci = h.app.resolve_task(&spec_task_id).unwrap();
+        assert_eq!(h.app.tasks[ci].status, TaskStatus::Cancelled);
+        let relaunched = h
+            .app
+            .execute_command_as(
+                lead_caller.clone(),
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: None,
+                    agent: Some("Implementation".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            relaunched["started"].as_array().unwrap().len(),
+            1,
+            "stopped specialist relaunched: {relaunched}"
+        );
+        let new_spec_task_id = relaunched["started"][0]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(new_spec_task_id, spec_task_id);
+        assert_eq!(h.app.orchestrations[0].agents[1].id, spec_id);
+        assert_eq!(
+            h.app.orchestrations[0].agents[1].task_id.as_deref(),
+            Some(new_spec_task_id.as_str())
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn action_ribbon_open_tab_button_click_opens_tab_without_crashing() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+        for (id, label, glyph, agent) in [
+            ("tb-shell", "New Shell", ">_", "shell"),
+            ("tb-opencode", "OpenCode", "◈", "opencode"),
+        ] {
+            h.app
+                .execute_command(AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Global,
+                    cwd: None,
+                    button: ToolbarButton {
+                        id: id.into(),
+                        label: label.into(),
+                        icon: vec![glyph.into()],
+                        description: Some(format!("Start {agent}")),
+                        tone: Tone::Accent,
+                        action: ActionSpec::OpenTab {
+                            title: Some(label.into()),
+                            agent: Some(agent.into()),
+                            command: None,
+                            cwd: None,
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        h.app.draw(&mut terminal).unwrap();
+        let rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:global:tb-shell")
+            .map(|(r, _)| *r)
+            .expect("New Shell toolbar button clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.drain_pending().await;
+        assert_eq!(h.app.tabs.len(), 2, "clicking OpenTab button opens a tab");
+        assert_eq!(h.app.tabs[h.app.active].title, "New Shell");
+        // Redraw and make sure rendering still succeeds after switching tabs.
+        h.app.draw(&mut terminal).unwrap();
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn overlay_renders_safely_on_narrow_and_resized_terminals() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let _ = h
+            .app
+            .create_orchestration("Narrow".into(), Some("goal".into()));
+        h.app.open_settings();
+        // Previously width < 30 underflowed `area.width - w` in the modal
+        // layout and corrupted/crashed the frame (e.g. while switching windows).
+        for (w, ht) in [(24u16, 6u16), (28, 8), (33, 10), (80, 24)] {
+            let mut term = Terminal::new(TestBackend::new(w, ht)).unwrap();
+            h.app.draw(&mut term).unwrap();
+        }
         h.app.shutdown_all().await;
     }
 }

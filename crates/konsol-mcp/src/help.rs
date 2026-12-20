@@ -146,6 +146,13 @@ Typical automation loop:
 
 ## Orchestration (Hybrid ACP + PTY, DAG & Verification)
 
+- **Lead / Manager can start stopped roster agents:** `orchestration_start_agent
+  { "agent"?: "oa-9" | "opencode" | "Research", "orch_id"?: "orch-1" }` lets the
+  room's Lead / Manager relaunch one or all stopped/not-started roster members in
+  its own room. Omit `agent` (or pass `"*"`) to start every stopped specialist
+  except the caller; running agents are left untouched. Caller identity comes
+  from the per-task MCP URL, so the Lead does not need to pass its task id.
+
 - **Dual-plane model:** Konsol drives ACP-capable agents (`opencode acp`,
   `claude-agent-acp`, `codex-acp`) via **ACP** (JSON-RPC over stdio with
   automatic `mcpServers` injection, exact turn completion and permission routing)

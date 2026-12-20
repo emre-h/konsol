@@ -27,10 +27,7 @@ pub struct FolderEntry {
 /// Safely list only direct subdirectories of `dir` without recursing into
 /// protected macOS TCC folders (`~/Desktop`, `~/Documents`, `~/Downloads`)
 /// until the user explicitly chooses to enter them.
-pub fn read_folder_entries_safe(
-    dir: &Path,
-    show_hidden: bool,
-) -> Result<Vec<FolderEntry>, String> {
+pub fn read_folder_entries_safe(dir: &Path, show_hidden: bool) -> Result<Vec<FolderEntry>, String> {
     let mut entries = Vec::new();
     if let Some(parent) = dir.parent()
         && parent != dir
@@ -111,11 +108,16 @@ impl App {
         } else {
             self.cfg.ui.accent.clone()
         };
+        let custom_hex_cursor = custom_hex.chars().count();
+        let mcp_port_input = self.cfg.mcp.port.to_string();
+        let mcp_port_cursor = mcp_port_input.chars().count();
         self.overlay = Some(Overlay::Settings {
             selected,
             custom_hex,
+            custom_hex_cursor,
             editing_hex: false,
-            mcp_port_input: self.cfg.mcp.port.to_string(),
+            mcp_port_input,
+            mcp_port_cursor,
             editing_port: false,
             error: None,
         });
@@ -161,7 +163,10 @@ impl App {
             self.pending_mcp_restart = Some((enabled, self.cfg.mcp.host.clone(), port));
             if enabled {
                 self.toast(
-                    format!("Restarting MCP & Hooks server on {}:{}...", self.cfg.mcp.host, port),
+                    format!(
+                        "Restarting MCP & Hooks server on {}:{}...",
+                        self.cfg.mcp.host, port
+                    ),
                     Tone::Info,
                 );
             } else {
@@ -299,14 +304,19 @@ impl App {
         self.active_orchestration = None;
         self.active_project = Some(project_id.to_string());
         self.focus = Focus::Center;
-        self.project_scroll.entry(project_id.to_string()).or_insert(0);
+        self.project_scroll
+            .entry(project_id.to_string())
+            .or_insert(0);
     }
 
     pub fn open_rename_project(&mut self, project_id: &str) {
         if let Some(proj) = self.projects.iter().find(|p| p.id == project_id) {
+            let value = proj.name.clone();
+            let cursor = value.chars().count();
             self.overlay = Some(Overlay::Rename {
                 target: RenameTarget::Project(proj.id.clone()),
-                value: proj.name.clone(),
+                value,
+                cursor,
             });
         }
     }
@@ -369,6 +379,7 @@ impl App {
         self.overlay = Some(Overlay::ConfirmDeleteOrchestration {
             target: DeleteTarget::Project(project_id.to_string()),
             confirm_input: String::new(),
+            confirm_input_cursor: 0,
             error: None,
         });
     }
@@ -411,6 +422,7 @@ impl App {
             show_hidden: false,
             creating_folder: false,
             new_folder_name: String::new(),
+            new_folder_name_cursor: 0,
             error,
         });
     }
@@ -420,6 +432,7 @@ impl App {
         self.overlay = Some(Overlay::ProjectsList {
             selected: 0,
             filter: String::new(),
+            filter_cursor: 0,
         });
     }
 
@@ -750,9 +763,13 @@ impl App {
     pub fn open_toolbar_editor(&mut self, scope: ToolbarScope, edit_id: Option<&str>) {
         let existing = edit_id.and_then(|id| match scope {
             ToolbarScope::Global => self.global_toolbar.iter().find(|b| b.id == id).cloned(),
-            ToolbarScope::Project => self
-                .current_project_index()
-                .and_then(|pi| self.projects[pi].toolbar.iter().find(|b| b.id == id).cloned()),
+            ToolbarScope::Project => self.current_project_index().and_then(|pi| {
+                self.projects[pi]
+                    .toolbar
+                    .iter()
+                    .find(|b| b.id == id)
+                    .cloned()
+            }),
         });
         let (editing_id, label, icon_input, command, tone) = if let Some(b) = existing {
             let cmd = match &b.action {
@@ -761,22 +778,28 @@ impl App {
                 ActionSpec::OpenTab { command, .. } => command.clone().unwrap_or_default(),
                 _ => String::new(),
             };
-            (
-                Some(b.id),
-                b.label,
-                b.icon.join("|"),
-                cmd,
-                b.tone,
-            )
+            (Some(b.id), b.label, b.icon.join("|"), cmd, b.tone)
         } else {
-            (None, String::new(), "▶".to_string(), String::new(), Tone::Accent)
+            (
+                None,
+                String::new(),
+                "▶".to_string(),
+                String::new(),
+                Tone::Accent,
+            )
         };
+        let label_cursor = label.chars().count();
+        let icon_input_cursor = icon_input.chars().count();
+        let command_cursor = command.chars().count();
         self.overlay = Some(Overlay::ToolbarEditor {
             editing_id,
             scope,
             label,
+            label_cursor,
             icon_input,
+            icon_input_cursor,
             command,
+            command_cursor,
             tone,
             active_field: 1, // start on Label
             error: None,
@@ -831,9 +854,13 @@ impl App {
     pub fn invoke_toolbar_button(&mut self, scope: ToolbarScope, id: &str) {
         let btn = match scope {
             ToolbarScope::Global => self.global_toolbar.iter().find(|b| b.id == id).cloned(),
-            ToolbarScope::Project => self
-                .current_project_index()
-                .and_then(|pi| self.projects[pi].toolbar.iter().find(|b| b.id == id).cloned()),
+            ToolbarScope::Project => self.current_project_index().and_then(|pi| {
+                self.projects[pi]
+                    .toolbar
+                    .iter()
+                    .find(|b| b.id == id)
+                    .cloned()
+            }),
         };
         let Some(btn) = btn else {
             self.toast(format!("Action button '{id}' not found"), Tone::Warning);
@@ -877,9 +904,8 @@ impl App {
             .map(|s| canonical_path_string(Path::new(s)))
             .unwrap_or_else(|| canonical_path_string(&self.active_workspace_dir()));
         let proj = self.projects.iter().find(|p| p.path == target_dir);
-        let proj_buttons: Vec<&ToolbarButton> = proj
-            .map(|p| p.toolbar.iter().collect())
-            .unwrap_or_default();
+        let proj_buttons: Vec<&ToolbarButton> =
+            proj.map(|p| p.toolbar.iter().collect()).unwrap_or_default();
         let include_global = !matches!(scope, Some("project"));
         let include_project = !matches!(scope, Some("global"));
         let multiline = (include_global && self.global_toolbar.iter().any(|b| b.is_multiline()))
@@ -915,9 +941,7 @@ impl App {
         cwd: Option<&str>,
         mut button: ToolbarButton,
     ) -> Result<Value, konsol_core::CommandError> {
-        button
-            .validate()
-            .map_err(konsol_core::CommandError::new)?;
+        button.validate().map_err(konsol_core::CommandError::new)?;
         button
             .action
             .validate()
@@ -956,7 +980,11 @@ impl App {
             }
         }
         self.toast(
-            format!("Action button '{}' saved ({})", button.label, scope.as_str()),
+            format!(
+                "Action button '{}' saved ({})",
+                button.label,
+                scope.as_str()
+            ),
             Tone::Success,
         );
         self.needs_draw = true;

@@ -367,147 +367,149 @@ fn render_nav(
         out.lines
             .push(plain_line("  No projects yet.", Style::new().fg(theme.dim)));
     }
-    let render_orch_item = |out: &mut BuiltPanel,
-                            orch: &crate::model::NavOrch<'_>,
-                            base_indent: &str| {
-        let pseudo = format!("@orch:{}", orch.orch_id);
-        let is_sel = selected == Some(pseudo.as_str());
-        let idx = out.lines.len() as u16;
-        let marker = if orch.active { "▸" } else { "●" };
-        let count_suffix = if orch.total_agents > 0 {
-            format!(" {}/{}", orch.running_count, orch.total_agents)
-        } else {
-            String::new()
-        };
-        let row_w = if has_close { content_w } else { width };
-        let prefix = format!("{base_indent}{marker} ");
-        let gap = usize::from(has_close);
-        let room = row_w
-            .saturating_sub(str_width(&prefix) + str_width(&count_suffix) + gap)
-            .max(1);
-        let title = ellipsize(orch.name, room);
-        let used = str_width(&prefix) + str_width(&title) + str_width(&count_suffix);
-        let sel_style = Style::new()
-            .bg(theme.selection_bg)
-            .fg(theme.selection_fg)
-            .add_modifier(Modifier::BOLD);
-        let mut spans = vec![
-            Span::styled(
-                prefix,
-                if is_sel {
-                    sel_style
-                } else if orch.active {
-                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(theme.purple).add_modifier(Modifier::BOLD)
-                },
-            ),
-            Span::styled(
-                title,
-                if is_sel {
-                    sel_style
-                } else if orch.active {
-                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
-                },
-            ),
-        ];
-        if !count_suffix.is_empty() {
-            spans.push(Span::styled(
-                count_suffix,
-                if is_sel {
-                    sel_style
-                } else if orch.running_count > 0 {
-                    Style::new().fg(theme.success)
-                } else {
-                    Style::new().fg(theme.dim)
-                },
-            ));
-        }
-        if is_sel || has_close {
-            let pad = row_w.saturating_sub(used);
-            if pad > 0 {
-                spans.push(Span::styled(
-                    " ".repeat(pad),
-                    if is_sel {
-                        Style::new().bg(theme.selection_bg)
-                    } else {
-                        Style::default()
-                    },
-                ));
-            }
-        }
-        if has_close {
-            spans.push(Span::styled("× ", close_style(is_sel, orch.active)));
-            out.record_close(idx, format!("@orch:{}", orch.orch_id));
-        }
-        out.lines.push(Line::from(spans));
-        out.record(idx, pseudo);
-
-        let member_indent = format!("{base_indent}  ");
-        for member in &orch.agents {
-            let mpseudo = match member.tab_id {
-                Some(tid) => format!("@tab:{tid}"),
-                None => format!("@orch-agent:{}:{}", orch.orch_id, member.agent_id),
+    let render_orch_item =
+        |out: &mut BuiltPanel, orch: &crate::model::NavOrch<'_>, base_indent: &str| {
+            let pseudo = format!("@orch:{}", orch.orch_id);
+            let is_sel = selected == Some(pseudo.as_str());
+            let idx = out.lines.len() as u16;
+            let marker = if orch.active { "▸" } else { "●" };
+            let count_suffix = if orch.total_agents > 0 {
+                format!(" {}/{}", orch.running_count, orch.total_agents)
+            } else {
+                String::new()
             };
-            let m_sel = selected == Some(mpseudo.as_str());
-            let midx = out.lines.len() as u16;
-            let has_tab = member.tab_id.is_some();
-            let row_close = has_close && has_tab;
-            let row_w = if row_close { content_w } else { width };
-            let (glyph, tone_color) = match member.status {
-                Some(st) => (st.glyph(), theme.tone(st.tone())),
-                None => ("○", theme.dim),
-            };
-            let prefix = format!("{member_indent}{glyph} ");
-            let label = format!("{} · {}", member.agent, member.role_title);
-            let gap = usize::from(row_close);
-            let mroom = row_w.saturating_sub(str_width(&prefix) + gap).max(1);
-            let shown = ellipsize(&label, mroom);
-            let mused = str_width(&prefix) + str_width(&shown);
-            let mut mspans = vec![
+            let row_w = if has_close { content_w } else { width };
+            let prefix = format!("{base_indent}{marker} ");
+            let gap = usize::from(has_close);
+            let room = row_w
+                .saturating_sub(str_width(&prefix) + str_width(&count_suffix) + gap)
+                .max(1);
+            let title = ellipsize(orch.name, room);
+            let used = str_width(&prefix) + str_width(&title) + str_width(&count_suffix);
+            let sel_style = Style::new()
+                .bg(theme.selection_bg)
+                .fg(theme.selection_fg)
+                .add_modifier(Modifier::BOLD);
+            let mut spans = vec![
                 Span::styled(
                     prefix,
-                    if m_sel {
+                    if is_sel {
                         sel_style
+                    } else if orch.active {
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::new().fg(tone_color).add_modifier(Modifier::BOLD)
+                        Style::new().fg(theme.purple).add_modifier(Modifier::BOLD)
                     },
                 ),
                 Span::styled(
-                    shown,
-                    if m_sel {
+                    title,
+                    if is_sel {
                         sel_style
-                    } else if member.active {
+                    } else if orch.active {
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
                     } else {
-                        Style::new().fg(theme.muted)
+                        Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
                     },
                 ),
             ];
-            if m_sel {
-                let pad = row_w.saturating_sub(mused);
+            if !count_suffix.is_empty() {
+                spans.push(Span::styled(
+                    count_suffix,
+                    if is_sel {
+                        sel_style
+                    } else if orch.running_count > 0 {
+                        Style::new().fg(theme.success)
+                    } else {
+                        Style::new().fg(theme.dim)
+                    },
+                ));
+            }
+            if is_sel || has_close {
+                let pad = row_w.saturating_sub(used);
                 if pad > 0 {
-                    mspans.push(Span::styled(" ".repeat(pad), Style::new().bg(theme.selection_bg)));
+                    spans.push(Span::styled(
+                        " ".repeat(pad),
+                        if is_sel {
+                            Style::new().bg(theme.selection_bg)
+                        } else {
+                            Style::default()
+                        },
+                    ));
                 }
             }
-            if row_close {
-                if !m_sel {
+            if has_close {
+                spans.push(Span::styled("× ", close_style(is_sel, orch.active)));
+                out.record_close(idx, format!("@orch:{}", orch.orch_id));
+            }
+            out.lines.push(Line::from(spans));
+            out.record(idx, pseudo);
+
+            let member_indent = format!("{base_indent}  ");
+            for member in &orch.agents {
+                let mpseudo = match member.tab_id {
+                    Some(tid) => format!("@tab:{tid}"),
+                    None => format!("@orch-agent:{}:{}", orch.orch_id, member.agent_id),
+                };
+                let m_sel = selected == Some(mpseudo.as_str());
+                let midx = out.lines.len() as u16;
+                let has_tab = member.tab_id.is_some();
+                let row_close = has_close && has_tab;
+                let row_w = if row_close { content_w } else { width };
+                let (glyph, tone_color) = match member.status {
+                    Some(st) => (st.glyph(), theme.tone(st.tone())),
+                    None => ("○", theme.dim),
+                };
+                let prefix = format!("{member_indent}{glyph} ");
+                let label = format!("{} · {}", member.agent, member.role_title);
+                let gap = usize::from(row_close);
+                let mroom = row_w.saturating_sub(str_width(&prefix) + gap).max(1);
+                let shown = ellipsize(&label, mroom);
+                let mused = str_width(&prefix) + str_width(&shown);
+                let mut mspans = vec![
+                    Span::styled(
+                        prefix,
+                        if m_sel {
+                            sel_style
+                        } else {
+                            Style::new().fg(tone_color).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(
+                        shown,
+                        if m_sel {
+                            sel_style
+                        } else if member.active {
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.muted)
+                        },
+                    ),
+                ];
+                if m_sel {
                     let pad = row_w.saturating_sub(mused);
                     if pad > 0 {
-                        mspans.push(Span::raw(" ".repeat(pad)));
+                        mspans.push(Span::styled(
+                            " ".repeat(pad),
+                            Style::new().bg(theme.selection_bg),
+                        ));
                     }
                 }
-                mspans.push(Span::styled("× ", close_style(m_sel, member.active)));
-                if let Some(tid) = member.tab_id {
-                    out.record_close(midx, tid.to_string());
+                if row_close {
+                    if !m_sel {
+                        let pad = row_w.saturating_sub(mused);
+                        if pad > 0 {
+                            mspans.push(Span::raw(" ".repeat(pad)));
+                        }
+                    }
+                    mspans.push(Span::styled("× ", close_style(m_sel, member.active)));
+                    if let Some(tid) = member.tab_id {
+                        out.record_close(midx, tid.to_string());
+                    }
                 }
+                out.lines.push(Line::from(mspans));
+                out.record(midx, mpseudo);
             }
-            out.lines.push(Line::from(mspans));
-            out.record(midx, mpseudo);
-        }
-    };
+        };
 
     for proj in &nav.projects {
         let pseudo = format!("@project:{}", proj.project_id);

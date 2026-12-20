@@ -164,6 +164,13 @@ pub enum AppCommand {
         task: String,
         command: Option<String>,
     },
+    /// Start (or restart) one or all stopped roster agents in an orchestration
+    /// room. Only callable by the room's Lead / Manager agent (or an unscoped
+    /// user/orchestrator call). `orch_id` defaults to the caller's room.
+    OrchestrationStartAgent {
+        orch_id: Option<String>,
+        agent: Option<String>,
+    },
     /// Provider hook event posted to `/hooks/event` (Claude Code, Codex, custom).
     HookEvent {
         task: Option<String>,

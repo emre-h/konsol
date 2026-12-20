@@ -333,6 +333,14 @@ struct PermissionRespondArgs {
 }
 
 #[derive(Deserialize)]
+struct OrchestrationStartAgentArgs {
+    #[serde(default)]
+    orch_id: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct TaskOrchestrateArgs {
     tasks: Vec<TaskSpec>,
     #[serde(default)]
@@ -656,6 +664,18 @@ pub async fn call_tool(
                 AppCommand::TaskOrchestrate {
                     tasks: a.tasks,
                     activate: a.activate,
+                },
+            )
+            .await
+        }
+        "orchestration_start_agent" => {
+            let a: OrchestrationStartAgentArgs = parse(args)?;
+            run_as(
+                bus,
+                caller,
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: a.orch_id,
+                    agent: a.agent,
                 },
             )
             .await

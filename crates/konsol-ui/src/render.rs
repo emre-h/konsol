@@ -62,14 +62,19 @@ pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
 
     render_top_bar(frame.buffer_mut(), model, top, &mut hits);
     if toolbar_h > 0 {
-        render_toolbar(frame.buffer_mut(), &model.toolbar, toolbar_rect, &mut hits, theme);
+        render_toolbar(
+            frame.buffer_mut(),
+            &model.toolbar,
+            toolbar_rect,
+            &mut hits,
+            theme,
+        );
     }
     render_footer(frame.buffer_mut(), model, bottom);
 
     let has_left = !model.zoom && model.left.is_some() && main.width >= 48;
-    let has_right = !model.zoom
-        && model.right.is_some()
-        && main.width >= if has_left { 72 } else { 48 };
+    let has_right =
+        !model.zoom && model.right.is_some() && main.width >= if has_left { 72 } else { 48 };
 
     let (left_rect, center_rect, right_rect) = match (has_left, has_right) {
         (true, true) => {
@@ -173,10 +178,7 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
         buf.set_line(
             settings_x,
             y,
-            &Line::from(Span::styled(
-                settings_label,
-                Style::new().fg(theme.text),
-            )),
+            &Line::from(Span::styled(settings_label, Style::new().fg(theme.text))),
             settings_w,
         );
         hits.settings = Some(s_rect);
@@ -184,7 +186,10 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
     }
 
     let plugins_label = if model.plugins_total > 0 {
-        format!(" Plugins {}/{} ", model.plugins_installed, model.plugins_total)
+        format!(
+            " Plugins {}/{} ",
+            model.plugins_installed, model.plugins_total
+        )
     } else {
         " Plugins ".to_string()
     };
@@ -448,7 +453,11 @@ fn render_center(
         let mut s = String::with_capacity(inner.width as usize);
         for col in 0..inner.width {
             let x = inner.x + col;
-            s.push_str(buf[(x, y)].symbol());
+            if let Some(cell) = buf.cell((x, y)) {
+                s.push_str(cell.symbol());
+            } else {
+                s.push(' ');
+            }
         }
         hits.center_lines.push(s);
     }
@@ -461,11 +470,7 @@ fn render_center(
             .fg(theme.selection_fg)
             .add_modifier(Modifier::BOLD);
         for y in sr.max(inner.y)..=er.min(inner.bottom().saturating_sub(1)) {
-            let x_start = if y == sr {
-                sc.max(inner.x)
-            } else {
-                inner.x
-            };
+            let x_start = if y == sr { sc.max(inner.x) } else { inner.x };
             let x_end = if y == er {
                 ec.min(inner.right().saturating_sub(1))
             } else {
@@ -504,7 +509,10 @@ fn render_toolbar(
     if add_x > area.x + 8 {
         let add_y = area.y + area.height / 2;
         let add_rect = Rect::new(add_x, add_y, add_w, 1);
-        buf.set_style(add_rect, Style::new().bg(theme.surface_alt).fg(theme.accent));
+        buf.set_style(
+            add_rect,
+            Style::new().bg(theme.surface_alt).fg(theme.accent),
+        );
         buf.set_line(
             add_x,
             add_y,
@@ -520,7 +528,9 @@ fn render_toolbar(
     let mut x = area.x + 1;
     if toolbar.buttons.is_empty() {
         let ctx = match toolbar.project_name {
-            Some(p) => format!("Actions · {p}  (agents can add buttons via MCP or click + Add Action)"),
+            Some(p) => {
+                format!("Actions · {p}  (agents can add buttons via MCP or click + Add Action)")
+            }
             None => "Actions  (agents can add buttons via MCP or click + Add Action)".to_string(),
         };
         let avail = limit_x.saturating_sub(x) as usize;
@@ -773,7 +783,12 @@ fn render_project_screen(
             };
             let goal_part = o
                 .goal
-                .map(|g| format!("  ·  {}", ellipsize(g, content_w.saturating_sub(36).max(12))))
+                .map(|g| {
+                    format!(
+                        "  ·  {}",
+                        ellipsize(g, content_w.saturating_sub(36).max(12))
+                    )
+                })
                 .unwrap_or_default();
             rows.push((
                 vec![
@@ -917,8 +932,16 @@ fn render_project_screen(
             ));
         }
     };
-    render_tb_list("Project buttons (this folder only)", ToolbarScope::Project, &proj.project_toolbar);
-    render_tb_list("Global buttons (every workspace)", ToolbarScope::Global, &proj.global_toolbar);
+    render_tb_list(
+        "Project buttons (this folder only)",
+        ToolbarScope::Project,
+        &proj.project_toolbar,
+    );
+    render_tb_list(
+        "Global buttons (every workspace)",
+        ToolbarScope::Global,
+        &proj.global_toolbar,
+    );
 
     let legend_h = usize::from(area.height >= 10);
     let view_h = (area.height as usize).saturating_sub(legend_h);
@@ -980,7 +1003,10 @@ fn render_acp_transcript(
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(sid) = view.session_id {
         lines.push(Line::from(vec![
-            Span::styled("  ACP ", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "  ACP ",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!("session {sid}"), Style::new().fg(theme.dim)),
         ]));
         lines.push(Line::default());
@@ -1022,19 +1048,43 @@ fn render_acp_transcript(
 
     if input_h == 2 {
         let sep_y = area.y + body_h;
-        let sep = plain_line("─".repeat(area.width as usize), Style::new().fg(theme.border));
-        frame
-            .buffer_mut()
-            .set_line(area.x, sep_y, &sep, area.width);
+        let sep = plain_line(
+            "─".repeat(area.width as usize),
+            Style::new().fg(theme.border),
+        );
+        frame.buffer_mut().set_line(area.x, sep_y, &sep, area.width);
 
         let prompt_y = sep_y + 1;
         let prefix = " › ";
         let avail = area.width.saturating_sub(4) as usize;
         let input_chars: Vec<char> = view.input.chars().collect();
-        let shown: String = if input_chars.len() > avail && avail > 0 {
-            input_chars[input_chars.len() - avail..].iter().collect()
+        let cursor = view.input_cursor.min(input_chars.len());
+        let (shown, cursor_col) = if avail > 0 && input_chars.len() > avail {
+            let win = avail.saturating_sub(2).max(1);
+            let start = cursor.saturating_sub(win / 2).min(input_chars.len() - win);
+            let end = (start + win).min(input_chars.len());
+            let mut text = String::new();
+            let mut col = 0usize;
+            if start > 0 {
+                text.push('…');
+                col += 1;
+            }
+            for (i, ch) in input_chars.iter().enumerate().take(end).skip(start) {
+                if i == cursor {
+                    col = str_width(&text);
+                }
+                text.push(*ch);
+            }
+            if cursor >= end {
+                col = str_width(&text);
+            }
+            if end < input_chars.len() {
+                text.push('…');
+            }
+            (text, col)
         } else {
-            view.input.to_string()
+            let before: String = input_chars.iter().take(cursor).collect();
+            (view.input.to_string(), str_width(&before))
         };
         let prompt_line = if view.input.is_empty() {
             Line::from(vec![
@@ -1060,7 +1110,7 @@ fn render_acp_transcript(
             .buffer_mut()
             .set_line(area.x, prompt_y, &prompt_line, area.width);
         if focused {
-            let cx = (area.x + 3 + str_width(&shown) as u16).min(area.right().saturating_sub(1));
+            let cx = (area.x + 3 + cursor_col as u16).min(area.right().saturating_sub(1));
             frame.set_cursor_position(Position::new(cx, prompt_y));
         }
     }
@@ -1431,7 +1481,21 @@ fn render_orchestration_screen(
 
     // --- Row 6: Action Bar (Primary CTA + Batch controls left, secondary counters right) ---
     let has_running = st.running + st.waiting > 0;
+    let lead_mode = orch.mode == konsol_core::OrchestrationMode::LeadDriven;
     let action_left = vec![
+        HitSpan {
+            text: format!(" Style: {} ", orch.mode.label()),
+            style: Style::new()
+                .bg(theme.surface_alt)
+                .fg(if lead_mode { theme.info } else { theme.muted })
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@orch:mode".into()),
+        },
+        HitSpan {
+            text: "   ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
         HitSpan {
             text: " + Add Agent ".into(),
             style: Style::new()
@@ -1446,7 +1510,12 @@ fn render_orchestration_screen(
             hit_id: None,
         },
         HitSpan {
-            text: " Start All ".into(),
+            text: if lead_mode {
+                " Start Lead "
+            } else {
+                " Start All "
+            }
+            .into(),
             style: Style::new()
                 .bg(theme.surface_alt)
                 .fg(theme.success)
@@ -1654,11 +1723,13 @@ fn render_orchestration_screen(
             let wt_style = if is_field(3) {
                 focus_style
             } else {
-                Style::new().bg(cell_bg).fg(if card.worktree && orch.in_git_repo {
-                    theme.success
-                } else {
-                    theme.muted
-                })
+                Style::new()
+                    .bg(cell_bg)
+                    .fg(if card.worktree && orch.in_git_repo {
+                        theme.success
+                    } else {
+                        theme.muted
+                    })
             };
 
             // 4: Runtime / Mode
@@ -1853,6 +1924,63 @@ fn render_orchestration_screen(
         }
     }
 
+    // --- Lead-driven delegated tasks (children spawned dynamically via delegate_task) ---
+    if !orch.delegated.is_empty() || lead_mode {
+        rows.push(empty_row());
+        if orch.delegated.is_empty() {
+            rows.push(plain_row(
+                "  Delegated tasks: none yet — Start Lead opens the Lead chat; children spawned with delegate_task appear here live.".into(),
+                Style::new().fg(theme.dim),
+            ));
+        } else {
+            rows.push(plain_row(
+                format!("  Delegated by Lead ({})", orch.delegated.len()),
+                Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+            ));
+            for d in &orch.delegated {
+                let color = theme.tone(d.status.tone());
+                let indent = "  ".repeat(d.depth + 1);
+                let hit = format!("@orch:task:{}", d.task_id);
+                let title_room = 34usize;
+                let mut meta_parts: Vec<String> = Vec::new();
+                if let Some(agent) = d.agent {
+                    meta_parts.push(agent.to_string());
+                }
+                if let Some(role) = d.role {
+                    meta_parts.push(role.to_string());
+                }
+                meta_parts.push(d.status.label().to_string());
+                if let Some(branch) = d.branch {
+                    meta_parts.push(format!("branch {branch}"));
+                }
+                if let Some(note) = d.note {
+                    meta_parts.push(note.to_string());
+                }
+                let meta_room = content_w
+                    .saturating_sub(str_width(&indent) + title_room + 4)
+                    .max(8);
+                let spans = vec![
+                    HitSpan {
+                        text: format!("{indent}{} ", d.status.glyph()),
+                        style: Style::new().fg(color).add_modifier(Modifier::BOLD),
+                        hit_id: Some(hit.clone()),
+                    },
+                    HitSpan {
+                        text: format!("{}  ", ellipsize(d.title, title_room)),
+                        style: Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        hit_id: Some(hit.clone()),
+                    },
+                    HitSpan {
+                        text: ellipsize(&meta_parts.join(" · "), meta_room),
+                        style: Style::new().fg(theme.muted),
+                        hit_id: Some(hit.clone()),
+                    },
+                ];
+                rows.push((spans, Some(hit)));
+            }
+        }
+    }
+
     // Reserve 1 docked bottom row for the subtle shortcut legend.
     let legend_h = usize::from(area.height >= 10);
     let view_h = (area.height as usize).saturating_sub(legend_h);
@@ -1895,7 +2023,7 @@ fn render_orchestration_screen(
     if legend_h == 1 {
         let ly = area.bottom().saturating_sub(1);
         let legend = ellipsize(
-            "↑↓ agent · ←→/Tab field · Enter edit/open · p color · a add · s/S start/stop · n rename · C comms",
+            "↑↓ agent · ←→/Tab field · Enter edit/open · p color · a add · s/S start/stop · t style · n rename · C comms",
             content_w,
         );
         buf.set_line(
@@ -2003,6 +2131,44 @@ fn render_orchestration_comms_tab(
         },
     ];
     rows.push(split_row(team_left, filter_right, content_w));
+    // Live per-agent status strip: the latest tracked task state for each
+    // roster member / delegated child, right inside Agent Comms.
+    if !orch.comms_agents.is_empty() {
+        let mut status_row: Vec<HitSpan> = vec![HitSpan {
+            text: "  Status: ".into(),
+            style: Style::new().fg(theme.dim),
+            hit_id: None,
+        }];
+        for (si, ag) in orch.comms_agents.iter().enumerate() {
+            if si > 0 {
+                status_row.push(HitSpan {
+                    text: "  ·  ".into(),
+                    style: Style::new().fg(theme.border),
+                    hit_id: None,
+                });
+            }
+            let short_name = ag.label.split(" · ").next().unwrap_or(&ag.label);
+            let (glyph, status_text, status_color) = match ag.status {
+                Some(st) => (
+                    st.glyph().to_string(),
+                    st.label().to_string(),
+                    theme.tone(st.tone()),
+                ),
+                None => ("○".to_string(), "not started".to_string(), theme.dim),
+            };
+            status_row.push(HitSpan {
+                text: format!("{glyph} {short_name} "),
+                style: Style::new().fg(agent_color_rgb(ag.color).unwrap_or(theme.bright)),
+                hit_id: Some(format!("@orch:comms:target:{}", ag.target_index)),
+            });
+            status_row.push(HitSpan {
+                text: status_text,
+                style: Style::new().fg(status_color),
+                hit_id: Some(format!("@orch:comms:target:{}", ag.target_index)),
+            });
+        }
+        rows.push((status_row, None));
+    }
     rows.push((
         vec![HitSpan {
             text: "─".repeat(content_w),
@@ -2160,12 +2326,7 @@ fn render_orchestration_comms_tab(
     let max_scroll = rows.len().saturating_sub(feed_h);
     let start_row = max_scroll.saturating_sub(orch.scroll.min(max_scroll));
     let right = area.right().saturating_sub(1);
-    for (vi, (spans, fallback_hit)) in rows
-        .into_iter()
-        .skip(start_row)
-        .take(feed_h)
-        .enumerate()
-    {
+    for (vi, (spans, fallback_hit)) in rows.into_iter().skip(start_row).take(feed_h).enumerate() {
         let y = area.y + vi as u16;
         let mut x = pad_x;
         for hs in spans {
@@ -2258,21 +2419,20 @@ fn render_orchestration_comms_tab(
             1,
         );
         let prompt_line = if orch.comms_composing {
-            let max_chars = input_max_w.saturating_sub(4) as usize;
-            let shown = if orch.comms_input.chars().count() > max_chars && max_chars > 4 {
-                let skip = orch.comms_input.chars().count() - max_chars;
-                orch.comms_input.chars().skip(skip).collect::<String>()
-            } else {
-                orch.comms_input.to_string()
-            };
-            Line::from(vec![
-                Span::styled(
-                    " > ",
-                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(shown, Style::new().fg(theme.bright)),
-                Span::styled("█", Style::new().fg(theme.accent)),
-            ])
+            let max_chars = input_max_w.saturating_sub(3) as usize;
+            let mut spans = vec![Span::styled(
+                " > ",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )];
+            spans.extend(input_spans(
+                orch.comms_input,
+                orch.comms_cursor,
+                max_chars,
+                Style::new().fg(theme.bright),
+                input_cursor_style(theme),
+                Style::new().fg(theme.dim),
+            ));
+            Line::from(spans)
         } else {
             Line::from(vec![
                 Span::styled(" > ", Style::new().fg(theme.muted)),
@@ -2370,6 +2530,7 @@ fn render_overlay(
             heading,
             current_name,
             value,
+            cursor,
         } => {
             let lines = vec![
                 Line::from(vec![
@@ -2381,7 +2542,7 @@ fn render_overlay(
                     Span::styled(" to:", Style::new().fg(theme.muted)),
                 ]),
                 Line::default(),
-                layout_input_line(value, theme),
+                layout_input_line(value, *cursor, theme),
                 Line::default(),
                 plain_line("Enter save · Esc cancel", Style::new().fg(theme.dim)),
             ];
@@ -2465,14 +2626,19 @@ fn render_overlay(
         OverlayModel::NewOrchestration {
             step,
             name,
+            name_cursor,
             goal,
+            goal_cursor,
             error,
         } => {
             let mut lines = if *step == 0 {
                 vec![
-                    plain_line("Orchestration name (e.g. Spacecraft)", Style::new().fg(theme.muted)),
+                    plain_line(
+                        "Orchestration name (e.g. Spacecraft)",
+                        Style::new().fg(theme.muted),
+                    ),
                     Line::default(),
-                    dialog_input_line(name, theme),
+                    dialog_input_line(name, *name_cursor, theme),
                 ]
             } else {
                 vec![
@@ -2484,9 +2650,12 @@ fn render_overlay(
                         ),
                     ]),
                     Line::default(),
-                    plain_line("Goal / mission summary (optional)", Style::new().fg(theme.muted)),
+                    plain_line(
+                        "Goal / mission summary (optional)",
+                        Style::new().fg(theme.muted),
+                    ),
                     Line::default(),
-                    dialog_input_line(goal, theme),
+                    dialog_input_line(goal, *goal_cursor, theme),
                 ]
             };
             if let Some(err) = error {
@@ -2556,7 +2725,9 @@ fn render_overlay(
             custom_mode,
             custom_field,
             custom_title,
+            custom_title_cursor,
             custom_instructions,
+            custom_instructions_cursor,
             error,
         } => {
             if *custom_mode {
@@ -2582,7 +2753,7 @@ fn render_overlay(
                         }),
                     ),
                     if *custom_field == 0 {
-                        dialog_input_line(custom_title, theme)
+                        dialog_input_line(custom_title, *custom_title_cursor, theme)
                     } else {
                         plain_line(format!("  {custom_title}"), Style::new().fg(theme.text))
                     },
@@ -2600,7 +2771,7 @@ fn render_overlay(
                         }),
                     ),
                     if *custom_field == 1 {
-                        dialog_input_line(custom_instructions, theme)
+                        dialog_input_line(custom_instructions, *custom_instructions_cursor, theme)
                     } else {
                         plain_line(
                             format!("  {}", ellipsize(custom_instructions, 66)),
@@ -2666,7 +2837,9 @@ fn render_overlay(
                 ]));
                 lines.push(Line::default());
                 lines.push(plain_line(
-                    format!("Task & Role for {agent_label} · ↑↓ choose · Enter select · Esc cancel"),
+                    format!(
+                        "Task & Role for {agent_label} · ↑↓ choose · Enter select · Esc cancel"
+                    ),
                     Style::new().fg(theme.dim),
                 ));
                 ("Choose Task & Role", 82, lines)
@@ -2677,10 +2850,12 @@ fn render_overlay(
             selected,
             models,
             filter,
+            filter_cursor,
             source,
             loading,
             custom_mode,
             custom_value,
+            custom_value_cursor,
         } => {
             if *custom_mode {
                 let lines = vec![
@@ -2692,7 +2867,7 @@ fn render_overlay(
                         ),
                     ]),
                     Line::default(),
-                    dialog_input_line(custom_value, theme),
+                    dialog_input_line(custom_value, *custom_value_cursor, theme),
                     Line::default(),
                     plain_line("Enter save · Esc back", Style::new().fg(theme.dim)),
                 ];
@@ -2714,26 +2889,33 @@ fn render_overlay(
                     format!("{source} ({})", models.len())
                 };
                 let mut lines = vec![
-                    Line::from(vec![
-                        Span::styled("Filter: ", Style::new().fg(theme.muted)),
-                        Span::styled(
-                            if filter.is_empty() {
-                                "(type to search)".to_string()
-                            } else {
-                                format!("{filter}█")
-                            },
-                            if filter.is_empty() {
-                                Style::new().fg(theme.dim)
-                            } else {
-                                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
-                            },
-                        ),
-                        Span::styled("   ", Style::default()),
-                        Span::styled(
+                    {
+                        let mut spans =
+                            vec![Span::styled("Filter: ", Style::new().fg(theme.muted))];
+                        if filter.is_empty() {
+                            spans
+                                .push(Span::styled("(type to search)", Style::new().fg(theme.dim)));
+                        } else {
+                            spans.extend(input_spans(
+                                filter,
+                                *filter_cursor,
+                                42,
+                                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                                input_cursor_style(theme),
+                                Style::new().fg(theme.dim),
+                            ));
+                        }
+                        spans.push(Span::styled("   ", Style::default()));
+                        spans.push(Span::styled(
                             status_badge,
-                            Style::new().fg(if *loading { theme.warning } else { theme.success }),
-                        ),
-                    ]),
+                            Style::new().fg(if *loading {
+                                theme.warning
+                            } else {
+                                theme.success
+                            }),
+                        ));
+                        Line::from(spans)
+                    },
                     plain_line("─".repeat(70), Style::new().fg(theme.border)),
                 ];
                 for idx in win_start..win_end {
@@ -2789,8 +2971,14 @@ fn render_overlay(
                 ("default", "Use the agent CLI's default reasoning effort"),
                 ("low", "Fastest responses, minimal reasoning overhead"),
                 ("medium", "Balanced speed and reasoning depth"),
-                ("high", "Deep reasoning for complex implementation & debugging"),
-                ("max", "Maximum reasoning budget for hardest architecture tasks"),
+                (
+                    "high",
+                    "Deep reasoning for complex implementation & debugging",
+                ),
+                (
+                    "max",
+                    "Maximum reasoning budget for hardest architecture tasks",
+                ),
             ];
             let mut lines = Vec::new();
             for (i, (label, desc)) in options.iter().enumerate() {
@@ -2827,7 +3015,11 @@ fn render_overlay(
                 let is_sel = i == *selected;
                 let marker = if is_sel { "▸ " } else { "  " };
                 let fg = agent_color_rgb(c).unwrap_or(theme.muted);
-                let swatch = if c == AgentColor::Auto { "──" } else { "██" };
+                let swatch = if c == AgentColor::Auto {
+                    "──"
+                } else {
+                    "██"
+                };
                 let preview = if c == AgentColor::Auto {
                     "Use default color for this agent"
                 } else {
@@ -2864,7 +3056,11 @@ fn render_overlay(
             ));
             ("Choose Agent Color", 68, lines)
         }
-        OverlayModel::OrchEditGoal { orch_name, value } => {
+        OverlayModel::OrchEditGoal {
+            orch_name,
+            value,
+            cursor,
+        } => {
             let lines = vec![
                 Line::from(vec![
                     Span::styled("Goal for ", Style::new().fg(theme.muted)),
@@ -2875,7 +3071,7 @@ fn render_overlay(
                     Span::styled(":", Style::new().fg(theme.muted)),
                 ]),
                 Line::default(),
-                dialog_input_line(value, theme),
+                dialog_input_line(value, *cursor, theme),
                 Line::default(),
                 plain_line("Enter save · Esc cancel", Style::new().fg(theme.dim)),
             ];
@@ -2889,6 +3085,7 @@ fn render_overlay(
             is_legacy_task,
             is_project,
             confirm_input,
+            confirm_input_cursor,
             error,
         } => {
             let can_delete = confirm_input.trim().eq_ignore_ascii_case("delete");
@@ -2960,7 +3157,7 @@ fn render_overlay(
                     ),
                     Span::styled(" to confirm:", Style::new().fg(theme.muted)),
                 ]),
-                dialog_input_line(confirm_input, theme),
+                dialog_input_line(confirm_input, *confirm_input_cursor, theme),
             ];
             if let Some(err) = error {
                 lines.push(plain_line(
@@ -3012,7 +3209,10 @@ fn render_overlay(
             ]);
             let lines = vec![
                 Line::from(vec![
-                    Span::styled("Stop and remove running agent ", Style::new().fg(theme.bright)),
+                    Span::styled(
+                        "Stop and remove running agent ",
+                        Style::new().fg(theme.bright),
+                    ),
                     Span::styled(
                         format!("{agent_label} ({role_title})"),
                         Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
@@ -3021,7 +3221,9 @@ fn render_overlay(
                 ]),
                 Line::default(),
                 plain_line(
-                    format!("Orchestration: {orch_name} — the running process and tab will be closed."),
+                    format!(
+                        "Orchestration: {orch_name} — the running process and tab will be closed."
+                    ),
                     Style::new().fg(theme.muted),
                 ),
                 Line::default(),
@@ -3116,10 +3318,12 @@ fn render_overlay(
             config_path,
             accent,
             custom_hex,
+            custom_hex_cursor,
             editing_hex,
             mcp_enabled,
             mcp_host,
             mcp_port_input,
+            mcp_port_cursor,
             editing_port,
             mcp_active_url,
             selected,
@@ -3129,8 +3333,14 @@ fn render_overlay(
         } => {
             let mut lines = vec![
                 Line::from(vec![
-                    Span::styled("Konsol ", Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("v{version}"), Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "Konsol ",
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("v{version}"),
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled("   ·   config: ", Style::new().fg(theme.dim)),
                     Span::styled(ellipsize(config_path, 46), Style::new().fg(theme.muted)),
                 ]),
@@ -3178,14 +3388,7 @@ fn render_overlay(
             let hex_idx = ThemeAccentPreset::ALL.len();
             let hex_sel = (*selected == hex_idx && !*editing_port) || *editing_hex;
             let hex_marker = if hex_sel { "▸ " } else { "  " };
-            let hex_display = if *editing_hex {
-                format!("{custom_hex}█")
-            } else if custom_hex.is_empty() {
-                "#RRGGBB (press Enter to enter custom hex)".to_string()
-            } else {
-                custom_hex.to_string()
-            };
-            lines.push(Line::from(vec![
+            let mut hex_spans = vec![
                 Span::styled(hex_marker, Style::new().fg(theme.accent)),
                 Span::styled(
                     "Custom Hex: ",
@@ -3198,18 +3401,28 @@ fn render_overlay(
                         Style::new().fg(theme.muted)
                     },
                 ),
-                Span::styled(
-                    hex_display,
-                    if *editing_hex {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.bright)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.info)
-                    },
-                ),
-            ]));
+            ];
+            if *editing_hex {
+                hex_spans.extend(input_spans(
+                    custom_hex,
+                    *custom_hex_cursor,
+                    16,
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.bright)
+                        .add_modifier(Modifier::BOLD),
+                    input_cursor_style(theme),
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                let hex_display = if custom_hex.is_empty() {
+                    "#RRGGBB (press Enter to enter custom hex)".to_string()
+                } else {
+                    custom_hex.to_string()
+                };
+                hex_spans.push(Span::styled(hex_display, Style::new().fg(theme.info)));
+            }
+            lines.push(Line::from(hex_spans));
             lines.push(Line::default());
             let (srv_dot, srv_status, srv_color) = match mcp_active_url {
                 Some(url) => ("● ", url.to_string(), theme.success),
@@ -3256,12 +3469,7 @@ fn render_overlay(
             ]));
             let mcp_port_idx = hex_idx + 2;
             let mcp_port_sel = (*selected == mcp_port_idx && !*editing_hex) || *editing_port;
-            let port_display = if *editing_port {
-                format!("{mcp_port_input}█")
-            } else {
-                format!("{mcp_port_input}  ({mcp_host} · Enter to edit & restart)")
-            };
-            lines.push(Line::from(vec![
+            let mut port_spans = vec![
                 Span::styled(
                     if mcp_port_sel { "▸ " } else { "  " },
                     Style::new().fg(theme.accent),
@@ -3277,18 +3485,26 @@ fn render_overlay(
                         Style::new().fg(theme.muted)
                     },
                 ),
-                Span::styled(
-                    port_display,
-                    if *editing_port {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.bright)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.info)
-                    },
-                ),
-            ]));
+            ];
+            if *editing_port {
+                port_spans.extend(input_spans(
+                    mcp_port_input,
+                    *mcp_port_cursor,
+                    16,
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.bright)
+                        .add_modifier(Modifier::BOLD),
+                    input_cursor_style(theme),
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                port_spans.push(Span::styled(
+                    format!("{mcp_port_input}  ({mcp_host} · Enter to edit & restart)"),
+                    Style::new().fg(theme.info),
+                ));
+            }
+            lines.push(Line::from(port_spans));
             lines.push(Line::default());
             let plug_idx = hex_idx + 3;
             let plug_sel = *selected == plug_idx && !editing_any;
@@ -3313,7 +3529,10 @@ fn render_overlay(
                 ),
             ]));
             if let Some(err) = error {
-                lines.push(plain_line(format!("✗ {err}"), Style::new().fg(theme.danger)));
+                lines.push(plain_line(
+                    format!("✗ {err}"),
+                    Style::new().fg(theme.danger),
+                ));
             }
             lines.push(Line::default());
             lines.push(plain_line(
@@ -3329,11 +3548,16 @@ fn render_overlay(
             show_hidden,
             creating_folder,
             new_folder_name,
+            new_folder_name_cursor,
             error,
         } => {
             let max_visible = 12usize;
             let total = entries.len();
-            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let sel = if total == 0 {
+                0
+            } else {
+                (*selected).min(total - 1)
+            };
             let win_start = if sel >= max_visible {
                 sel + 1 - max_visible
             } else {
@@ -3355,9 +3579,16 @@ fn render_overlay(
                     "New folder name (created inside current folder):",
                     Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                 ));
-                lines.push(dialog_input_line(new_folder_name, theme));
+                lines.push(dialog_input_line(
+                    new_folder_name,
+                    *new_folder_name_cursor,
+                    theme,
+                ));
                 if let Some(err) = error {
-                    lines.push(plain_line(format!("✗ {err}"), Style::new().fg(theme.danger)));
+                    lines.push(plain_line(
+                        format!("✗ {err}"),
+                        Style::new().fg(theme.danger),
+                    ));
                 }
                 lines.push(Line::default());
                 lines.push(plain_line(
@@ -3449,32 +3680,42 @@ fn render_overlay(
             items,
             selected,
             filter,
+            filter_cursor,
         } => {
             let max_visible = 12usize;
             let total = items.len();
-            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let sel = if total == 0 {
+                0
+            } else {
+                (*selected).min(total - 1)
+            };
             let win_start = if sel >= max_visible {
                 sel + 1 - max_visible
             } else {
                 0
             };
             let win_end = (win_start + max_visible).min(total);
+            let filter_line = {
+                let mut spans = vec![Span::styled("Filter: ", Style::new().fg(theme.muted))];
+                if filter.is_empty() {
+                    spans.push(Span::styled(
+                        "(type to search projects)",
+                        Style::new().fg(theme.dim),
+                    ));
+                } else {
+                    spans.extend(input_spans(
+                        filter,
+                        *filter_cursor,
+                        56,
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        input_cursor_style(theme),
+                        Style::new().fg(theme.dim),
+                    ));
+                }
+                Line::from(spans)
+            };
             let mut lines = vec![
-                Line::from(vec![
-                    Span::styled("Filter: ", Style::new().fg(theme.muted)),
-                    Span::styled(
-                        if filter.is_empty() {
-                            "(type to search projects)".to_string()
-                        } else {
-                            format!("{filter}█")
-                        },
-                        if filter.is_empty() {
-                            Style::new().fg(theme.dim)
-                        } else {
-                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
-                        },
-                    ),
-                ]),
+                filter_line,
                 plain_line("─".repeat(74), Style::new().fg(theme.border)),
             ];
             if items.is_empty() {
@@ -3530,8 +3771,11 @@ fn render_overlay(
             is_edit,
             scope,
             label,
+            label_cursor,
             icon_input,
+            icon_input_cursor,
             command,
+            command_cursor,
             tone,
             active_field,
             error,
@@ -3561,7 +3805,7 @@ fn render_overlay(
                 Line::default(),
                 plain_line("Label:", field_lbl(1)),
                 if *active_field == 1 {
-                    dialog_input_line(label, theme)
+                    dialog_input_line(label, *label_cursor, theme)
                 } else {
                     plain_line(format!("  {label}"), Style::new().fg(theme.text))
                 },
@@ -3571,14 +3815,17 @@ fn render_overlay(
                     field_lbl(2),
                 ),
                 if *active_field == 2 {
-                    dialog_input_line(icon_input, theme)
+                    dialog_input_line(icon_input, *icon_input_cursor, theme)
                 } else {
                     plain_line(format!("  {icon_input}"), Style::new().fg(theme.text))
                 },
                 Line::default(),
-                plain_line("Command to run (executes in project workspace):", field_lbl(3)),
+                plain_line(
+                    "Command to run (executes in project workspace):",
+                    field_lbl(3),
+                ),
                 if *active_field == 3 {
-                    dialog_input_line(command, theme)
+                    dialog_input_line(command, *command_cursor, theme)
                 } else {
                     plain_line(format!("  {command}"), Style::new().fg(theme.info))
                 },
@@ -3595,7 +3842,10 @@ fn render_overlay(
                 ]),
             ];
             if let Some(err) = error {
-                lines.push(plain_line(format!("✗ {err}"), Style::new().fg(theme.danger)));
+                lines.push(plain_line(
+                    format!("✗ {err}"),
+                    Style::new().fg(theme.danger),
+                ));
             }
             lines.push(Line::default());
             lines.push(Line::from(vec![
@@ -3681,13 +3931,21 @@ fn render_overlay(
         }
     };
 
-    let w = width_pref.min(area.width.saturating_sub(4)).max(30);
+    // Keep the modal inside the terminal area even on narrow windows; an
+    // undersized terminal used to underflow `area.width - w` here and corrupt
+    // the whole frame when resizing/switching windows with an overlay open.
+    let w = width_pref
+        .min(area.width.saturating_sub(4))
+        .max(30)
+        .min(area.width.max(1));
+    let max_h = area.height.saturating_sub(2);
     let h = (body.len() as u16 + 3)
-        .min(area.height.saturating_sub(2))
-        .max(5);
+        .min(max_h)
+        .max(5)
+        .min(area.height.max(1));
     let rect = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
         w,
         h,
     );
@@ -3868,7 +4126,12 @@ fn render_overlay(
                 let row = (2 + i * 2) as u16;
                 if row < padded.height {
                     overlay_hits.push((
-                        Rect::new(padded.x, padded.y + row, padded.width, 2.min(padded.height - row)),
+                        Rect::new(
+                            padded.x,
+                            padded.y + row,
+                            padded.width,
+                            2.min(padded.height - row),
+                        ),
                         format!("@plugin:install:{i}"),
                     ));
                 }
@@ -3941,7 +4204,11 @@ fn render_overlay(
         } => {
             let max_visible = 12usize;
             let total = entries.len();
-            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let sel = if total == 0 {
+                0
+            } else {
+                (*selected).min(total - 1)
+            };
             let win_start = if sel >= max_visible {
                 sel + 1 - max_visible
             } else {
@@ -3958,9 +4225,7 @@ fn render_overlay(
                     ));
                 }
             }
-            let err_rows = error
-                .map(|e| 1 + wrap_plain(e, 72).len())
-                .unwrap_or(0);
+            let err_rows = error.map(|e| 1 + wrap_plain(e, 72).len()).unwrap_or(0);
             let btn_row = (2 + shown_rows + err_rows + 1) as u16;
             if btn_row < padded.height {
                 let x0 = padded.x;
@@ -3984,7 +4249,11 @@ fn render_overlay(
         } => {
             let max_visible = 12usize;
             let total = items.len();
-            let sel = if total == 0 { 0 } else { (*selected).min(total - 1) };
+            let sel = if total == 0 {
+                0
+            } else {
+                (*selected).min(total - 1)
+            };
             let win_start = if sel >= max_visible {
                 sel + 1 - max_visible
             } else {
@@ -4028,21 +4297,91 @@ fn render_overlay(
     overlay_hits
 }
 
-fn dialog_input_line(value: &str, theme: &Theme) -> Line<'static> {
-    let shown: String = if value.chars().count() > 62 {
-        let skip = value.chars().count() - 60;
-        format!("…{}", value.chars().skip(skip).collect::<String>())
+/// Spans rendering a single-line text value with an inline block cursor at
+/// `cursor` (character index). The visible window scrolls horizontally to keep
+/// the cursor in view; `max_chars` bounds the display width.
+fn input_spans(
+    value: &str,
+    cursor: usize,
+    max_chars: usize,
+    text_style: Style,
+    cursor_style: Style,
+    ellipsis_style: Style,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = value.chars().collect();
+    let len = chars.len();
+    let cursor = cursor.min(len);
+    let max_chars = max_chars.max(2);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let cursor_at_end = cursor == len;
+    if len + usize::from(cursor_at_end) <= max_chars {
+        for (i, ch) in chars.iter().enumerate() {
+            if i == cursor {
+                spans.push(Span::styled(ch.to_string(), cursor_style));
+            } else {
+                spans.push(Span::styled(ch.to_string(), text_style));
+            }
+        }
+        if cursor_at_end {
+            spans.push(Span::styled(" ", cursor_style));
+        }
+        return spans;
+    }
+    // Reserve one cell on each side for ellipsis markers.
+    let win = max_chars.saturating_sub(2).max(1);
+    let start;
+    let end;
+    if cursor_at_end {
+        end = len;
+        start = len.saturating_sub(win);
     } else {
-        value.to_string()
-    };
-    Line::from(vec![
-        Span::styled(
-            "▸ ",
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(shown, Style::new().bg(theme.selection_bg).fg(theme.bright)),
-        Span::styled("█", Style::new().fg(theme.accent)),
-    ])
+        let mut st = cursor.saturating_sub(win / 2);
+        if st + win > len {
+            st = len.saturating_sub(win);
+        }
+        start = st;
+        end = (start + win).min(len);
+    }
+    if start > 0 {
+        spans.push(Span::styled("…", ellipsis_style));
+    }
+    for (i, ch) in chars.iter().enumerate().take(end).skip(start) {
+        if i == cursor {
+            spans.push(Span::styled(ch.to_string(), cursor_style));
+        } else {
+            spans.push(Span::styled(ch.to_string(), text_style));
+        }
+    }
+    if cursor_at_end {
+        spans.push(Span::styled(" ", cursor_style));
+    }
+    if end < len {
+        spans.push(Span::styled("…", ellipsis_style));
+    }
+    spans
+}
+
+fn input_cursor_style(theme: &Theme) -> Style {
+    Style::new()
+        .bg(theme.accent)
+        .fg(theme.terminal_bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn dialog_input_line(value: &str, cursor: usize, theme: &Theme) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "▸ ",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )];
+    spans.extend(input_spans(
+        value,
+        cursor,
+        60,
+        Style::new().bg(theme.selection_bg).fg(theme.bright),
+        input_cursor_style(theme),
+        Style::new().fg(theme.dim),
+    ));
+    Line::from(spans)
 }
 
 fn new_thread_overlay(
@@ -4054,7 +4393,7 @@ fn new_thread_overlay(
             let mut lines = vec![
                 plain_line("Thread name", Style::new().fg(theme.muted)),
                 Line::default(),
-                dialog_input_line(model.name, theme),
+                dialog_input_line(model.name, model.name_cursor, theme),
             ];
             if let Some(err) = model.error {
                 lines.push(Line::default());
@@ -4119,7 +4458,7 @@ fn new_thread_overlay(
                     Style::new().fg(theme.muted),
                 ),
                 Line::default(),
-                dialog_input_line(model.prompt, theme),
+                dialog_input_line(model.prompt, model.prompt_cursor, theme),
                 Line::default(),
             ];
             if model.worktree_enabled {
@@ -4168,18 +4507,20 @@ fn new_thread_overlay(
     }
 }
 
-fn layout_input_line(value: &str, theme: &Theme) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            "▸ ",
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            value.to_string(),
-            Style::new().bg(theme.selection_bg).fg(theme.bright),
-        ),
-        Span::styled("█", Style::new().fg(theme.accent)),
-    ])
+fn layout_input_line(value: &str, cursor: usize, theme: &Theme) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "▸ ",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )];
+    spans.extend(input_spans(
+        value,
+        cursor,
+        60,
+        Style::new().bg(theme.selection_bg).fg(theme.bright),
+        input_cursor_style(theme),
+        Style::new().fg(theme.dim),
+    ));
+    Line::from(spans)
 }
 
 fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
@@ -4227,7 +4568,10 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "Ctrl+B  y  /  P",
             "Copy visible pane text to clipboard / open Plugins (ACP installer)",
         ),
-        ("Ctrl+Esc / Ctrl+Q", "Open Quit confirmation dialog from anywhere"),
+        (
+            "Ctrl+Esc / Ctrl+Q",
+            "Open Quit confirmation dialog from anywhere",
+        ),
         ("Ctrl+B  m / ? / q", "MCP info / help / quit dialog"),
     ];
     let mut lines = Vec::new();
@@ -4318,6 +4662,7 @@ mod tests {
                     entries: &entries,
                     scroll: 0,
                     input: "add tests",
+                    input_cursor: 9,
                     pending_permissions: 1,
                     session_id: Some("sess-42"),
                 }),
@@ -4344,9 +4689,11 @@ mod tests {
         };
         let backend = TestBackend::new(90, 24);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| {
-            draw(f, &model);
-        }).unwrap();
+        terminal
+            .draw(|f| {
+                draw(f, &model);
+            })
+            .unwrap();
         let buf = terminal.backend().buffer();
         let mut screen = String::new();
         for y in 0..buf.area.height {
@@ -4356,9 +4703,18 @@ mod tests {
             screen.push('\n');
         }
         assert!(screen.contains("sess-42"), "missing session id:\n{screen}");
-        assert!(screen.contains("permission request"), "missing perm banner:\n{screen}");
-        assert!(screen.contains("Implement search"), "missing prompt:\n{screen}");
-        assert!(screen.contains("Edit src/search.rs"), "missing tool:\n{screen}");
+        assert!(
+            screen.contains("permission request"),
+            "missing perm banner:\n{screen}"
+        );
+        assert!(
+            screen.contains("Implement search"),
+            "missing prompt:\n{screen}"
+        );
+        assert!(
+            screen.contains("Edit src/search.rs"),
+            "missing tool:\n{screen}"
+        );
         assert!(screen.contains("add tests"), "missing input box:\n{screen}");
     }
 }

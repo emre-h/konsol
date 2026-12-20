@@ -95,9 +95,9 @@ pub(crate) fn parse_opencode_models_output(raw: &str) -> Vec<String> {
             && first.contains('/')
             && !first.starts_with("http")
             && !first.starts_with('/')
-            && first
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | ':' | '@'))
+            && first.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | ':' | '@')
+            })
         {
             push_unique(&mut out, &mut seen, first);
         }
@@ -250,9 +250,7 @@ pub async fn discover_models(agent_name: &str, resolved_cmd: &str) -> Discovered
             } else {
                 resolved_cmd
             };
-            if let Some(stdout) =
-                run_cli_capture(cmd, &["models"], Duration::from_secs(6)).await
-            {
+            if let Some(stdout) = run_cli_capture(cmd, &["models"], Duration::from_secs(6)).await {
                 let parsed = parse_opencode_models_output(&stdout);
                 if !parsed.is_empty() {
                     return DiscoveredModels {
@@ -478,12 +476,15 @@ pub fn upsert_antigravity_mcp_config(path: &Path, mcp_url: &str) -> std::io::Res
     if already_same {
         return Ok(());
     }
-    servers.as_object_mut().expect("mcpServers is object").insert(
-        "konsol".to_string(),
-        serde_json::json!({
-            "url": mcp_url,
-        }),
-    );
+    servers
+        .as_object_mut()
+        .expect("mcpServers is object")
+        .insert(
+            "konsol".to_string(),
+            serde_json::json!({
+                "url": mcp_url,
+            }),
+        );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -537,7 +538,8 @@ mod tests {
             parse_antigravity_models_output(json_out),
             vec!["gemini-4-neon", "gemini-3-pro"]
         );
-        let plain = "MODEL           DESCRIPTION\n---\n- gemini-4-neon  Latest\n* gemini-3-flash Fast\n";
+        let plain =
+            "MODEL           DESCRIPTION\n---\n- gemini-4-neon  Latest\n* gemini-3-flash Fast\n";
         assert_eq!(
             parse_antigravity_models_output(plain),
             vec!["gemini-4-neon", "gemini-3-flash"]
@@ -568,6 +570,9 @@ mod tests {
         upsert_antigravity_mcp_config(&path, "http://127.0.0.1:7777/mcp").unwrap();
         let val: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(val["mcpServers"]["other"]["command"], "echo");
-        assert_eq!(val["mcpServers"]["konsol"]["url"], "http://127.0.0.1:7777/mcp");
+        assert_eq!(
+            val["mcpServers"]["konsol"]["url"],
+            "http://127.0.0.1:7777/mcp"
+        );
     }
 }

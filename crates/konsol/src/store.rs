@@ -122,10 +122,8 @@ impl StateStore {
         let path = self.orchestration_file(&orch.id);
         let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(orch)?;
-        fs::write(&tmp, bytes)
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("failed to commit {}", path.display()))?;
+        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
         Ok(())
     }
 
@@ -222,9 +220,9 @@ impl StateStore {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for entry in fs::read_dir(&self.projects_dir).with_context(|| {
-            format!("cannot read projects dir {}", self.projects_dir.display())
-        })? {
+        for entry in fs::read_dir(&self.projects_dir)
+            .with_context(|| format!("cannot read projects dir {}", self.projects_dir.display()))?
+        {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -287,8 +285,7 @@ impl StateStore {
         }
         let tmp = self.snapshot_path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(state)?;
-        fs::write(&tmp, bytes)
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
         fs::rename(&tmp, &self.snapshot_path)
             .with_context(|| format!("failed to commit {}", self.snapshot_path.display()))?;
         Ok(())
@@ -395,11 +392,7 @@ impl StateStore {
                 }
             }
             for a in &orch.agents {
-                if let Some(n) = a
-                    .id
-                    .strip_prefix("oa-")
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
+                if let Some(n) = a.id.strip_prefix("oa-").and_then(|s| s.parse::<u64>().ok()) {
                     let entry = state.counters.entry("oa".to_string()).or_insert(0);
                     if n > *entry {
                         *entry = n;
@@ -545,6 +538,7 @@ mod tests {
             cwd: "/tmp/spacecraft".into(),
             created_at: "10:00:00".into(),
             created_epoch_secs: 1_700_000_000,
+            mode: konsol_core::OrchestrationMode::Parallel,
             agents: vec![OrchestrationAgent {
                 id: "oa-5".into(),
                 agent: "opencode".into(),

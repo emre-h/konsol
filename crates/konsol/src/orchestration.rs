@@ -2,28 +2,32 @@
 //! statistics, Task & Role (preset + custom), Model & Effort selection, and
 //! launching/stopping member agents.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
     AgentAssignment, AgentColor, AgentMessage, AppCommand, EffortLevel, Focus, Orchestration,
-    OrchestrationAgent, OrchestrationBinding, RuntimeKind, TaskSpec, TaskStatus, Tone,
-    display_path,
+    OrchestrationAgent, OrchestrationBinding, OrchestrationMode, RuntimeKind, TaskSpec, TaskStatus,
+    Tone, display_path,
 };
 use konsol_ui::model::{
-    CommsAgentSummary, CommsFilter, CommsMessageView, NavOrch, NavOrchAgent,
+    CommsAgentSummary, CommsFilter, CommsMessageView, DelegatedTaskView, NavOrch, NavOrchAgent,
     OrchestrationAgentCard, OrchestrationStats, OrchestrationTab, OrchestrationView,
 };
 use serde_json::json;
 
 use crate::app::{App, AppSignal, DeleteTarget, Overlay, RenameTarget, clock_now};
+use crate::text_input;
 
 impl App {
     pub fn open_new_orchestration_dialog(&mut self) {
         self.overlay = Some(Overlay::NewOrchestration {
             step: 0,
             name: String::new(),
+            name_cursor: 0,
             goal: String::new(),
+            goal_cursor: 0,
             error: None,
         });
     }
@@ -42,6 +46,7 @@ impl App {
             created_at: clock_now(),
             created_epoch_secs: chrono::Utc::now().timestamp(),
             agents: Vec::new(),
+            mode: OrchestrationMode::default(),
         };
         self.orchestrations.push(orch);
         self.active_project = None;
@@ -99,9 +104,12 @@ impl App {
 
     pub fn open_rename_orchestration(&mut self, orch_id: &str) {
         if let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) {
+            let value = orch.name.clone();
+            let cursor = value.chars().count();
             self.overlay = Some(Overlay::Rename {
                 target: RenameTarget::Orchestration(orch.id.clone()),
-                value: orch.name.clone(),
+                value,
+                cursor,
             });
         }
     }
@@ -142,11 +150,201 @@ impl App {
         Ok(())
     }
 
+    /// Switch the room's work style (Parallel <-> Lead-driven / T3-style).
+    pub fn set_orch_mode(&mut self, orch_id: &str, mode: OrchestrationMode) {
+        let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+            return;
+        };
+        if orch.mode == mode {
+            return;
+        }
+        orch.mode = mode;
+        let name = orch.name.clone();
+        let has_lead = orch
+            .agents
+            .iter()
+            .any(|a| matches!(a.assignment, AgentAssignment::Lead));
+        self.orch_scroll.insert(orch_id.to_string(), 0);
+        self.log_activity(
+            "orchestration",
+            format!("Work style for '{name}' set to {}", mode.label()),
+            Tone::Info,
+            None,
+            None,
+        );
+        if mode == OrchestrationMode::LeadDriven {
+            if has_lead {
+                self.toast(
+                    format!(
+                        "Work style: {} — Start launches the Lead agent",
+                        mode.label()
+                    ),
+                    Tone::Info,
+                );
+            } else {
+                self.toast(
+                    "Lead-driven: add an agent (first agent becomes Lead) or set an agent's role to Lead / Manager",
+                    Tone::Warning,
+                );
+            }
+        } else {
+            self.toast(format!("Work style: {}", mode.label()), Tone::Info);
+        }
+        self.persist_state_now(
+            Some("orchestration_mode_updated"),
+            Some(json!({"orch_id": orch_id, "mode": mode.as_str()})),
+        );
+    }
+
+    pub fn cycle_orch_mode(&mut self, orch_id: &str) {
+        let Some(current) = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| o.mode)
+        else {
+            return;
+        };
+        self.set_orch_mode(orch_id, current.next());
+    }
+
+    /// Open a dynamically delegated task's tab (clicked from the Orchestration
+    /// overview or Comms view) and leave the room screen for its live chat.
+    pub fn open_orch_task_tab(&mut self, task_id: &str) {
+        let Some(task) = self.tasks.iter().find(|t| t.id == task_id).cloned() else {
+            self.toast("That delegated task no longer exists", Tone::Warning);
+            return;
+        };
+        let Some(tab_id) = task.tab_id else {
+            self.toast(
+                format!(
+                    "Task '{}' has no open tab (it may have finished and closed)",
+                    task.title
+                ),
+                Tone::Warning,
+            );
+            return;
+        };
+        let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            self.toast(
+                format!("Tab for '{}' is no longer open", task.title),
+                Tone::Warning,
+            );
+            return;
+        };
+        self.select_tab(ti);
+        self.focus = Focus::Center;
+    }
+
+    /// All task ids in a room's closure: roster members' current tasks, tasks
+    /// historically bound to the room, and every descendant (delegate_task
+    /// children, grandchildren, ...). Returns (task_id, depth below room root).
+    pub fn room_task_closure(&self, orch_id: &str) -> Vec<(String, usize)> {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, usize)> = Vec::new();
+        let mut queue: std::collections::VecDeque<(String, usize)> =
+            std::collections::VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for member in &orch.agents {
+            if let Some(tid) = member.task_id.as_deref()
+                && self.tasks.iter().any(|t| t.id == tid)
+                && seen.insert(tid.to_string())
+            {
+                queue.push_back((tid.to_string(), 0));
+            }
+        }
+        for t in &self.tasks {
+            if let Some(binding) = t
+                .orchestration_id
+                .as_deref()
+                .and_then(OrchestrationBinding::parse)
+                && binding.orch_id == orch.id
+                && seen.insert(t.id.clone())
+            {
+                queue.push_back((t.id.clone(), 0));
+            }
+        }
+        while let Some((tid, depth)) = queue.pop_front() {
+            out.push((tid.clone(), depth));
+            for child in &self.tasks {
+                if child.parent_id.as_deref() == Some(tid.as_str()) && seen.insert(child.id.clone())
+                {
+                    queue.push_back((child.id.clone(), depth + 1));
+                }
+            }
+        }
+        out
+    }
+
+    /// Tasks in the room closure that are not current roster members (i.e.
+    /// dynamically delegated children / grandchildren / historical tasks).
+    fn dynamic_room_tasks(&self, orch_id: &str) -> Vec<(String, usize)> {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return Vec::new();
+        };
+        let roster: HashSet<&str> = orch
+            .agents
+            .iter()
+            .filter_map(|m| m.task_id.as_deref())
+            .collect();
+        self.room_task_closure(orch_id)
+            .into_iter()
+            .filter(|(tid, _)| !roster.contains(tid.as_str()))
+            .collect()
+    }
+
+    fn comms_target_count(&self, orch_id: &str) -> usize {
+        let roster = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| o.agents.len())
+            .unwrap_or(0);
+        1 + roster + self.dynamic_room_tasks(orch_id).len()
+    }
+
+    fn comms_target_label(&self, orch_id: &str, target_idx: usize) -> String {
+        if target_idx == 0 {
+            return "* All agents (broadcast)".to_string();
+        }
+        let roster = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| o.agents.len())
+            .unwrap_or(0);
+        if target_idx <= roster {
+            return self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == orch_id)
+                .and_then(|o| o.agents.get(target_idx - 1))
+                .map(|m| format!("{} · {}", m.agent, m.assignment.title()))
+                .unwrap_or_else(|| "* All agents (broadcast)".to_string());
+        }
+        let dynamic = self.dynamic_room_tasks(orch_id);
+        match dynamic.get(target_idx - roster - 1) {
+            Some((tid, _)) => self
+                .tasks
+                .iter()
+                .find(|t| &t.id == tid)
+                .map(|t| {
+                    let agent = t.agent.clone().unwrap_or_else(|| "task".to_string());
+                    format!("{agent} · {}", t.title)
+                })
+                .unwrap_or_else(|| "* All agents (broadcast)".to_string()),
+            None => "* All agents (broadcast)".to_string(),
+        }
+    }
+
     pub fn request_delete_orchestration(&mut self, orch_id: &str) {
         if self.orchestrations.iter().any(|o| o.id == orch_id) {
             self.overlay = Some(Overlay::ConfirmDeleteOrchestration {
                 target: DeleteTarget::Orchestration(orch_id.to_string()),
                 confirm_input: String::new(),
+                confirm_input_cursor: 0,
                 error: None,
             });
         }
@@ -157,6 +355,7 @@ impl App {
             self.overlay = Some(Overlay::ConfirmDeleteOrchestration {
                 target: DeleteTarget::LegacyTask(task_id.to_string()),
                 confirm_input: String::new(),
+                confirm_input_cursor: 0,
                 error: None,
             });
         }
@@ -182,7 +381,10 @@ impl App {
             None,
         );
         self.toast(
-            format!("Removed '{}' from Konsol (project folder untouched)", removed.title),
+            format!(
+                "Removed '{}' from Konsol (project folder untouched)",
+                removed.title
+            ),
             Tone::Info,
         );
         self.persist_state_now(
@@ -214,6 +416,7 @@ impl App {
         self.orch_tab.remove(orch_id);
         self.orch_comms_target.remove(orch_id);
         self.orch_comms_input.remove(orch_id);
+        self.orch_comms_cursor.remove(orch_id);
         self.orch_comms_composing.remove(orch_id);
         self.orch_comms_filter.remove(orch_id);
         self.orch_scroll.remove(orch_id);
@@ -274,17 +477,41 @@ impl App {
         });
     }
 
-    pub fn add_agent_to_orchestration(&mut self, orch_id: &str, agent_name: &str) -> Option<String> {
+    pub fn add_agent_to_orchestration(
+        &mut self,
+        orch_id: &str,
+        agent_name: &str,
+    ) -> Option<String> {
         let idx = self.orchestrations.iter().position(|o| o.id == orch_id)?;
         let existing_count = self.orchestrations[idx].agents.len();
         let in_git = self.in_git_repo(Path::new(&self.orchestrations[idx].cwd));
         // Cycle sensible default roles as the user adds agents (Implementation -> Research -> Review -> Test -> Planning).
-        let default_assignment = match existing_count % 5 {
-            0 => AgentAssignment::Implementation,
-            1 => AgentAssignment::Research,
-            2 => AgentAssignment::Review,
-            3 => AgentAssignment::Test,
-            _ => AgentAssignment::Planning,
+        // In Lead-driven rooms the first agent added becomes the Lead; the rest are optional specialists.
+        let mode = self.orchestrations[idx].mode;
+        let has_lead = self.orchestrations[idx]
+            .agents
+            .iter()
+            .any(|a| matches!(a.assignment, AgentAssignment::Lead));
+        let default_assignment = if mode == OrchestrationMode::LeadDriven {
+            if !has_lead {
+                AgentAssignment::Lead
+            } else {
+                match existing_count.saturating_sub(1) % 5 {
+                    0 => AgentAssignment::Implementation,
+                    1 => AgentAssignment::Research,
+                    2 => AgentAssignment::Review,
+                    3 => AgentAssignment::Test,
+                    _ => AgentAssignment::Planning,
+                }
+            }
+        } else {
+            match existing_count % 5 {
+                0 => AgentAssignment::Implementation,
+                1 => AgentAssignment::Research,
+                2 => AgentAssignment::Review,
+                3 => AgentAssignment::Test,
+                _ => AgentAssignment::Planning,
+            }
         };
         let worktree = in_git && default_assignment.default_worktree();
         let agent_id = self.next_id("oa");
@@ -303,7 +530,8 @@ impl App {
         };
         self.orchestrations[idx].agents.push(member);
         let new_sel = self.orchestrations[idx].agents.len().saturating_sub(1);
-        self.orch_selected_agent.insert(orch_id.to_string(), new_sel);
+        self.orch_selected_agent
+            .insert(orch_id.to_string(), new_sel);
         let orch_name = self.orchestrations[idx].name.clone();
         self.log_activity(
             "orchestration",
@@ -338,6 +566,8 @@ impl App {
                 instructions,
             } => (6, title.clone(), instructions.clone()),
         };
+        let custom_title_cursor = custom_title.chars().count();
+        let custom_instructions_cursor = custom_instructions.chars().count();
         self.overlay = Some(Overlay::OrchRolePicker {
             orch_id: orch_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -345,7 +575,9 @@ impl App {
             custom_mode: false,
             custom_field: 0,
             custom_title,
+            custom_title_cursor,
             custom_instructions,
+            custom_instructions_cursor,
             error: None,
         });
     }
@@ -442,7 +674,11 @@ impl App {
 
     /// Assemble the current model list for an agent (`default` + live discovered
     /// or config/fallback models + current custom value if set).
-    pub fn models_for_agent(&self, agent_name: &str, current: Option<&str>) -> (Vec<String>, String) {
+    pub fn models_for_agent(
+        &self,
+        agent_name: &str,
+        current: Option<&str>,
+    ) -> (Vec<String>, String) {
         let mut models = vec!["default".to_string()];
         let source = if let Some((live, src)) = self.discovered_models.get(agent_name) {
             for m in live {
@@ -499,6 +735,7 @@ impl App {
             .unwrap_or(0);
         let custom_value = cur_model.unwrap_or_default();
         let loading = self.discovering_models.contains(&agent_name);
+        let custom_value_cursor = custom_value.chars().count();
         self.overlay = Some(Overlay::OrchModelPicker {
             orch_id: orch_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -506,10 +743,12 @@ impl App {
             selected,
             models,
             filter: String::new(),
+            filter_cursor: 0,
             source,
             loading,
             custom_mode: false,
             custom_value,
+            custom_value_cursor,
         });
     }
 
@@ -696,7 +935,11 @@ impl App {
             return;
         }
         member.worktree = !member.worktree;
-        let state = if member.worktree { "isolated" } else { "shared" };
+        let state = if member.worktree {
+            "isolated"
+        } else {
+            "shared"
+        };
         let name = member.agent.clone();
         self.toast(format!("{name} → Worktree: {state}"), Tone::Info);
         self.persist_state_now(None, None);
@@ -721,9 +964,11 @@ impl App {
             && let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id)
         {
             if self.tabs[ti].terminal.is_alive() {
-                self.active_orchestration = None;
-                self.select_tab(ti);
-                self.focus = Focus::Center;
+                if activate {
+                    self.active_orchestration = None;
+                    self.select_tab(ti);
+                    self.focus = Focus::Center;
+                }
                 return;
             }
             let _ = self.close_tab(ti);
@@ -753,14 +998,8 @@ impl App {
             None
         };
 
-        let mut prompt = format!(
-            "Orchestration: \"{orch_name}\" (id: {orch_id})\nTask & Role: {}\n\n{}",
-            member.assignment.title(),
-            member.assignment.instructions()
-        );
-        if let Some(goal) = orch_goal.filter(|g| !g.trim().is_empty()) {
-            prompt.push_str(&format!("\n\nOrchestration Goal:\n{goal}"));
-        }
+        let mode = self.orchestrations[oidx].mode;
+        let is_lead = matches!(member.assignment, AgentAssignment::Lead);
         // Always share the live Team Roster with EVERY orchestration agent so
         // teammates know who else is working alongside them and can communicate
         // directly over Konsol MCP (`message_send` / `message_inbox`).
@@ -787,21 +1026,63 @@ impl App {
                 )
             })
             .collect();
-        if !teammates.is_empty() {
-            prompt.push_str(&format!(
-                "\n\nOrchestration Team Roster:\n{}",
-                teammates.join("\n")
-            ));
-            if matches!(member.assignment, AgentAssignment::Lead) {
-                prompt.push_str(&format!(
-                    "\n\nTeam Coordination (Lead): Use Konsol MCP tools `task_list`, `task_send`, `delegate_task`, `task_wait`, `message_send` (to a teammate's task_id/name or `{orch_id}` for team broadcast with `deliver: true`), `message_inbox`, `git_diff`, and `worktree_merge`."
+        let goal_text = orch_goal
+            .clone()
+            .filter(|g| !g.trim().is_empty())
+            .unwrap_or_else(|| {
+                "(No goal was set yet — ask the user what outcome they want before delegating.)"
+                    .to_string()
+            });
+        let prompt = if mode == OrchestrationMode::LeadDriven && is_lead {
+            // T3-style lead-driven prompt: the Lead plans, delegates dynamically
+            // with delegate_task, collects results, reviews/tests and integrates.
+            let presets = self.orchestration_agents().join(", ");
+            let mut p = format!(
+                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: Lead-driven (T3-style autonomous delegation)\nTask & Role: Lead / Manager\n\n{}\n\nOrchestration Goal:\n{goal_text}\n\nWorkspace: {orch_cwd}\n\nYou are the Lead agent of this room. You own the goal and coordinate everything through Konsol MCP tools. Split the work, delegate to child agents with `delegate_task`, collect their results, review/test, and integrate.\n\nLead-driven workflow (T3-style):\n1. Plan: break the goal into independent workstreams. Delegate implementation to child agents instead of writing all code yourself.\n2. Delegate: call `delegate_task` with `title`, `prompt`, `agent` (one of: {presets}), and optionally `worktree: true` (isolated git branch), `role` (explorer|implementer|reviewer|integrator), `model`, `effort`, `runtime`.\n   - `wait: true` blocks until the child finishes (or times out) and returns its result inline.\n   - `wait: false` starts parallel work in the background: you will be woken automatically with the child's result when it finishes, and the result also lands in your `message_inbox`.\n3. Specialists: pick the best provider/model per job with `agent: <preset>`; you may also reuse the room's configured specialists from the Team Roster below. Stopped/not-started roster specialists are not auto-launched — call `orchestration_start_agent` (omit `agent` to start every stopped specialist, or pass an agent id / preset / role title) to bring them up when the work needs them.\n4. Review & test: after implementation children finish, delegate review and/or test jobs to separate child agents (`role: reviewer` / `implementer`), giving them the branch/worktree path to inspect. Check `git_diff {{ \"task\": \"<child-id>\" }}` yourself before integrating.\n5. Integrate: merge verified child branches with `worktree_merge {{ \"task\": \"<child-id>\", \"squash\": false, \"remove_after\": false }}` only after review/tests pass; keep the user's main checkout clean.\n6. Communicate: use `message_send` (to a child task_id, or `to: \"{orch_id}\"` for a room broadcast) and `message_inbox`; use `task_send` with `mode: auto|steer|queue` for follow-ups. The user watches this traffic live in Agent Comms.\n7. Approvals: you cannot approve permission requests yourself — ask the user. Children never exceed your permission level.\n8. Report: use `notify` for milestones and call `task_complete` when the goal is achieved (concise summary, files_changed, verification, risks, followups).",
+                member.assignment.instructions()
+            );
+            if !teammates.is_empty() {
+                p.push_str(&format!(
+                    "\n\nOrchestration Team Roster (optional specialists):\n{}\nCall them via `delegate_task {{ \"agent\": \"<agent>\", ... }}` or message them by task_id.",
+                    teammates.join("\n")
                 ));
             } else {
+                p.push_str(
+                    "\n\nOrchestration Team Roster: (no pre-configured specialists; spawn children directly with `delegate_task`).",
+                );
+            }
+            p
+        } else {
+            let mut prompt = format!(
+                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: {}\nTask & Role: {}\n\n{}",
+                mode.label(),
+                member.assignment.title(),
+                member.assignment.instructions()
+            );
+            if let Some(goal) = orch_goal.filter(|g| !g.trim().is_empty()) {
+                prompt.push_str(&format!("\n\nOrchestration Goal:\n{goal}"));
+            }
+            if !teammates.is_empty() {
                 prompt.push_str(&format!(
-                    "\n\nTeam Communication: Share important findings, blockers, or handoffs with teammates via Konsol MCP `message_send {{ \"to\": \"{orch_id}\", \"message\": \"...\", \"deliver\": true }}` (or address a specific teammate by name/role/task_id), check `message_inbox`, and call `task_complete` when done."
+                    "\n\nOrchestration Team Roster:\n{}",
+                    teammates.join("\n")
+                ));
+                if is_lead {
+                    prompt.push_str(&format!(
+                        "\n\nTeam Coordination (Lead): Use Konsol MCP tools `task_list`, `task_send`, `delegate_task`, `task_wait`, `orchestration_start_agent` (start any stopped/not-started roster teammate), `message_send` (to a teammate's task_id/name or `{orch_id}` for team broadcast with `deliver: true`), `message_inbox`, `git_diff`, and `worktree_merge`."
+                    ));
+                } else {
+                    prompt.push_str(&format!(
+                        "\n\nTeam Communication: Share important findings, blockers, or handoffs with teammates via Konsol MCP `message_send {{ \"to\": \"{orch_id}\", \"message\": \"...\", \"deliver\": true }}` (or address a specific teammate by name/role/task_id), check `message_inbox`, and call `task_complete` when done."
+                    ));
+                }
+            } else if is_lead {
+                prompt.push_str(&format!(
+                    "\n\nTeam Coordination (Lead): Use Konsol MCP tools `task_list`, `task_send`, `delegate_task`, `task_wait`, `orchestration_start_agent` (start any stopped/not-started roster teammate), `message_send` (or `to: \"{orch_id}\"` for room broadcast), `message_inbox`, `git_diff`, and `worktree_merge`."
                 ));
             }
-        }
+            prompt
+        };
         let title = format!("{} · {}", member.agent, member.assignment.title());
         let spec = TaskSpec {
             title,
@@ -836,6 +1117,35 @@ impl App {
         let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
             return;
         };
+        if orch.mode == OrchestrationMode::LeadDriven {
+            let Some(lead_id) = orch
+                .agents
+                .iter()
+                .find(|a| matches!(a.assignment, AgentAssignment::Lead))
+                .map(|a| a.id.clone())
+            else {
+                self.toast(
+                    "Lead-driven mode needs a Lead agent: press 'a' to add one (first agent becomes Lead) or set a role to Lead / Manager",
+                    Tone::Warning,
+                );
+                return;
+            };
+            let lead_live = orch
+                .agents
+                .iter()
+                .find(|a| a.id == lead_id)
+                .and_then(|a| a.tab_id.as_deref())
+                .and_then(|tb| self.tabs.iter().find(|t| t.id == tb))
+                .is_some_and(|t| t.terminal.is_alive());
+            // In Lead-driven mode Start/Open always surfaces the Lead's live chat
+            // tab (PTY TUI or ACP transcript + prompt box). Specialists are not
+            // auto-started; the Lead spawns children dynamically via delegate_task.
+            self.start_or_open_orch_agent(orch_id, &lead_id, true);
+            if !lead_live {
+                self.toast("Starting Lead agent…", Tone::Success);
+            }
+            return;
+        }
         let to_start: Vec<String> = orch
             .agents
             .iter()
@@ -858,7 +1168,10 @@ impl App {
             .map(|a| a.id.clone())
             .collect();
         if to_start.is_empty() {
-            self.toast("All agents in this orchestration are already started", Tone::Info);
+            self.toast(
+                "All agents in this orchestration are already started",
+                Tone::Info,
+            );
             return;
         }
         let count = to_start.len();
@@ -999,12 +1312,7 @@ impl App {
 
     /// Link a newly created `Task` back to its `OrchestrationAgent` slot when
     /// `spec.orchestration_id` has the form `"<orch_id>:<agent_id>"`.
-    pub fn link_task_to_orchestration(
-        &mut self,
-        orch_binding: &str,
-        task_id: &str,
-        tab_id: &str,
-    ) {
+    pub fn link_task_to_orchestration(&mut self, orch_binding: &str, task_id: &str, tab_id: &str) {
         let Some(binding) = OrchestrationBinding::parse(orch_binding) else {
             return;
         };
@@ -1060,7 +1368,8 @@ impl App {
                 self.orch_tab.insert(orch_id, OrchestrationTab::Overview);
             }
             KeyCode::Char('2') | KeyCode::Char('C') => {
-                self.orch_tab.insert(orch_id.clone(), OrchestrationTab::Comms);
+                self.orch_tab
+                    .insert(orch_id.clone(), OrchestrationTab::Comms);
                 self.orch_scroll.insert(orch_id, 0);
             }
             KeyCode::Char('n') | KeyCode::Char('R') => {
@@ -1072,6 +1381,7 @@ impl App {
                     self.toggle_orch_runtime(&orch_id, &aid);
                 }
             }
+            KeyCode::Char('t') => self.cycle_orch_mode(&orch_id),
             KeyCode::Char('p') => {
                 if let Some(aid) = selected_agent_id {
                     self.orch_selected_field.insert(orch_id.clone(), 5);
@@ -1081,7 +1391,12 @@ impl App {
             KeyCode::Char('a') | KeyCode::Char('+') => self.open_orch_add_agent(&orch_id),
             KeyCode::Char('g') => {
                 let value = orch.goal.clone().unwrap_or_default();
-                self.overlay = Some(Overlay::OrchEditGoal { orch_id, value });
+                let cursor = value.chars().count();
+                self.overlay = Some(Overlay::OrchEditGoal {
+                    orch_id,
+                    value,
+                    cursor,
+                });
             }
             KeyCode::Char('s') => self.start_all_orch_agents(&orch_id),
             KeyCode::Char('S') => self.stop_all_orch_agents(&orch_id),
@@ -1166,7 +1481,11 @@ impl App {
     }
 
     fn handle_orchestration_comms_key(&mut self, orch_id: &str, key: KeyEvent) {
-        let composing = self.orch_comms_composing.get(orch_id).copied().unwrap_or(false);
+        let composing = self
+            .orch_comms_composing
+            .get(orch_id)
+            .copied()
+            .unwrap_or(false);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if composing {
             match key.code {
@@ -1180,15 +1499,35 @@ impl App {
                     self.send_orch_comms_message(orch_id);
                 }
                 KeyCode::Backspace => {
+                    let cursor = self
+                        .orch_comms_cursor
+                        .entry(orch_id.to_string())
+                        .or_insert(0);
                     if let Some(buf) = self.orch_comms_input.get_mut(orch_id) {
-                        buf.pop();
+                        text_input::backspace(buf, cursor);
                     }
                 }
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Delete => {
+                    let cursor = self
+                        .orch_comms_cursor
+                        .entry(orch_id.to_string())
+                        .or_insert(0);
+                    let buf = self
+                        .orch_comms_input
+                        .entry(orch_id.to_string())
+                        .or_default();
+                    text_input::apply_nav(key.code, buf, cursor);
+                }
                 KeyCode::Char(c) if !alt => {
-                    let buf = self.orch_comms_input.entry(orch_id.to_string()).or_default();
-                    if buf.chars().count() < 4000 {
-                        buf.push(c);
-                    }
+                    let cursor = self
+                        .orch_comms_cursor
+                        .entry(orch_id.to_string())
+                        .or_insert(0);
+                    let buf = self
+                        .orch_comms_input
+                        .entry(orch_id.to_string())
+                        .or_default();
+                    text_input::insert_char(buf, cursor, c, 4000);
                 }
                 _ => {}
             }
@@ -1217,6 +1556,12 @@ impl App {
             KeyCode::Tab => self.cycle_orch_comms_target(orch_id),
             KeyCode::Char('i') | KeyCode::Enter => {
                 self.orch_comms_composing.insert(orch_id.to_string(), true);
+                let len = self
+                    .orch_comms_input
+                    .get(orch_id)
+                    .map(|b| b.chars().count())
+                    .unwrap_or(0);
+                self.orch_comms_cursor.insert(orch_id.to_string(), len);
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 let cur = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
@@ -1246,12 +1591,9 @@ impl App {
     }
 
     pub fn cycle_orch_comms_target(&mut self, orch_id: &str) {
-        let count = self
-            .orchestrations
-            .iter()
-            .find(|o| o.id == orch_id)
-            .map(|o| o.agents.len() + 1) // 0 = Team Broadcast, 1..=N = specific agent
-            .unwrap_or(1);
+        // 0 = Team Broadcast, 1..=roster = roster agents, then dynamic
+        // delegated tasks (Lead's children) appended to the target cycle.
+        let count = self.comms_target_count(orch_id);
         let cur = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
         let next = (cur + 1) % count.max(1);
         self.orch_comms_target.insert(orch_id.to_string(), next);
@@ -1263,64 +1605,87 @@ impl App {
             .get_mut(orch_id)
             .map(std::mem::take)
             .unwrap_or_default();
+        self.orch_comms_cursor.insert(orch_id.to_string(), 0);
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
         let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
-        if target_idx > 0
-            && let Some(member) = self
+        let roster_len = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| o.agents.len())
+            .unwrap_or(0);
+
+        // Roster member that has not been started yet: queue the message and
+        // deliver it automatically when that member starts.
+        if target_idx > 0 && target_idx <= roster_len {
+            let member = self
                 .orchestrations
                 .iter()
                 .find(|o| o.id == orch_id)
                 .and_then(|o| o.agents.get(target_idx - 1))
-                .cloned()
-            && member.task_id.is_none()
-        {
-            let msg_id = self.next_id("msg");
-            self.pending_member_messages
-                .entry(member.id.clone())
-                .or_default()
-                .push(format!("[message from you] {trimmed}"));
-            self.messages.push(AgentMessage {
-                id: msg_id.clone(),
-                from: "you".to_string(),
-                to: member.id.clone(),
-                text: trimmed.clone(),
-                at: clock_now(),
-                read: false,
-                read_by: Vec::new(),
-            });
-            self.log_activity(
-                "message",
-                format!("Queued message for {} (not started yet)", member.agent),
-                Tone::Info,
-                None,
-                None,
-            );
-            self.toast(
-                format!(
-                    "Queued message for {} — will deliver when started",
-                    member.agent
-                ),
-                Tone::Info,
-            );
-            self.persist_state(
-                Some("message_queued"),
-                Some(json!({"id": msg_id, "to": member.id})),
-            );
-            self.orch_scroll.insert(orch_id.to_string(), 0);
-            return;
+                .cloned();
+            if let Some(member) = member
+                && member.task_id.is_none()
+            {
+                let msg_id = self.next_id("msg");
+                self.pending_member_messages
+                    .entry(member.id.clone())
+                    .or_default()
+                    .push(format!("[message from you] {trimmed}"));
+                self.messages.push(AgentMessage {
+                    id: msg_id.clone(),
+                    from: "you".to_string(),
+                    to: member.id.clone(),
+                    text: trimmed.clone(),
+                    at: clock_now(),
+                    read: false,
+                    read_by: Vec::new(),
+                });
+                self.log_activity(
+                    "message",
+                    format!("Queued message for {} (not started yet)", member.agent),
+                    Tone::Info,
+                    None,
+                    None,
+                );
+                self.toast(
+                    format!(
+                        "Queued message for {} — will deliver when started",
+                        member.agent
+                    ),
+                    Tone::Info,
+                );
+                self.persist_state(
+                    Some("message_queued"),
+                    Some(json!({"id": msg_id, "to": member.id})),
+                );
+                self.orch_scroll.insert(orch_id.to_string(), 0);
+                return;
+            }
         }
-        let target_id = if target_idx == 0 {
+
+        let is_broadcast = target_idx == 0;
+        let target_label = self.comms_target_label(orch_id, target_idx);
+        let target_id = if is_broadcast {
             orch_id.to_string()
-        } else {
+        } else if target_idx <= roster_len {
             self.orchestrations
                 .iter()
                 .find(|o| o.id == orch_id)
                 .and_then(|o| o.agents.get(target_idx - 1))
                 .and_then(|m| m.task_id.clone())
                 .unwrap_or_else(|| orch_id.to_string())
+        } else {
+            match self
+                .dynamic_room_tasks(orch_id)
+                .get(target_idx - roster_len - 1)
+            {
+                Some((tid, _)) => tid.clone(),
+                None => orch_id.to_string(),
+            }
         };
         let has_live_tab = if target_id == orch_id {
             true
@@ -1329,14 +1694,41 @@ impl App {
                 .iter()
                 .find(|t| t.id == target_id)
                 .and_then(|t| t.tab_id.as_deref())
-                .is_some_and(|tid| self.tabs.iter().any(|tab| tab.id == tid && tab.terminal.is_alive()))
+                .is_some_and(|tid| {
+                    self.tabs
+                        .iter()
+                        .any(|tab| tab.id == tid && tab.terminal.is_alive())
+                })
         };
-        self.pending_commands.push(AppCommand::MessageSend {
-            from: Some("you".to_string()),
-            to: target_id,
-            message: trimmed,
-            deliver: has_live_tab,
-        });
+        // Execute synchronously so the composer can tell the user whether the
+        // message actually reached a live agent (finished agents may have exited).
+        match self.cmd_message_send(Some("you".to_string()), target_id, trimmed, has_live_tab) {
+            Ok(value) => {
+                let delivered_count = value
+                    .get("delivered_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if is_broadcast {
+                    if delivered_count == 0 {
+                        self.toast(
+                            "Broadcast saved to Agent Comms, but no live agent received it (finished agents may have exited)",
+                            Tone::Warning,
+                        );
+                    } else {
+                        self.toast(
+                            format!("Broadcast delivered to {delivered_count} agent(s)"),
+                            Tone::Info,
+                        );
+                    }
+                } else if !has_live_tab || delivered_count == 0 {
+                    self.toast(
+                        format!("Message saved to Agent Comms, but {target_label} is not running — not delivered"),
+                        Tone::Warning,
+                    );
+                }
+            }
+            Err(err) => self.toast(format!("Message failed: {err}"), Tone::Danger),
+        }
         self.orch_scroll.insert(orch_id.to_string(), 0);
     }
 
@@ -1364,6 +1756,12 @@ impl App {
                 true
             }
             "@orch:comms:compose" => {
+                let len = self
+                    .orch_comms_input
+                    .get(&orch_id)
+                    .map(|b| b.chars().count())
+                    .unwrap_or(0);
+                self.orch_comms_cursor.insert(orch_id.clone(), len);
                 self.orch_comms_composing.insert(orch_id, true);
                 true
             }
@@ -1401,6 +1799,10 @@ impl App {
                 self.open_orch_add_agent(&orch_id);
                 true
             }
+            "@orch:mode" => {
+                self.cycle_orch_mode(&orch_id);
+                true
+            }
             "@orch:start-all" => {
                 self.start_all_orch_agents(&orch_id);
                 true
@@ -1416,7 +1818,12 @@ impl App {
                     .find(|o| o.id == orch_id)
                     .and_then(|o| o.goal.clone())
                     .unwrap_or_default();
-                self.overlay = Some(Overlay::OrchEditGoal { orch_id, value });
+                let cursor = value.chars().count();
+                self.overlay = Some(Overlay::OrchEditGoal {
+                    orch_id,
+                    value,
+                    cursor,
+                });
                 true
             }
             "@orch:shell" => {
@@ -1470,6 +1877,9 @@ impl App {
                     true
                 } else if let Some(aid) = token.strip_prefix("@oa:remove:") {
                     self.remove_orch_agent(&orch_id, aid);
+                    true
+                } else if let Some(tid) = token.strip_prefix("@orch:task:") {
+                    self.open_orch_task_tab(tid);
                     true
                 } else {
                     false
@@ -1536,11 +1946,7 @@ impl App {
             .collect()
     }
 
-    fn resolve_comms_party(
-        &self,
-        orch: &Orchestration,
-        raw: &str,
-    ) -> (String, Tone, AgentColor) {
+    fn resolve_comms_party(&self, orch: &Orchestration, raw: &str) -> (String, Tone, AgentColor) {
         if raw == "you" || raw == "user" {
             return ("you".to_string(), Tone::Accent, AgentColor::Auto);
         }
@@ -1597,19 +2003,18 @@ impl App {
             .min(7);
         let scroll = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
         let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
-        *target_label_storage = if target_idx == 0 {
-            "* All agents (broadcast)".to_string()
-        } else if let Some(m) = orch.agents.get(target_idx - 1) {
-            format!("{} · {}", m.agent, m.assignment.title())
-        } else {
-            "* All agents (broadcast)".to_string()
-        };
+        *target_label_storage = self.comms_target_label(orch_id, target_idx);
         let comms_input = self
             .orch_comms_input
             .get(orch_id)
             .map(String::as_str)
             .unwrap_or("");
-        let comms_composing = self.orch_comms_composing.get(orch_id).copied().unwrap_or(false);
+        let comms_composing = self
+            .orch_comms_composing
+            .get(orch_id)
+            .copied()
+            .unwrap_or(false);
+        let comms_cursor = self.orch_comms_cursor.get(orch_id).copied().unwrap_or(0);
 
         let now_secs = chrono::Utc::now().timestamp();
         let elapsed_secs = if orch.created_epoch_secs > 0 {
@@ -1623,7 +2028,55 @@ impl App {
             elapsed_secs,
             ..Default::default()
         };
-        let mut member_task_ids: Vec<&str> = Vec::new();
+        // Room task closure: roster members plus every task dynamically spawned
+        // under them (Lead's `delegate_task` children, grandchildren, ...) and
+        // any task historically bound to this room.
+        let roster_task_ids: HashSet<&str> = orch
+            .agents
+            .iter()
+            .filter_map(|m| m.task_id.as_deref())
+            .collect();
+        let mut room_task_ids: Vec<&str> = Vec::new();
+        let mut room_depth: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut queue: std::collections::VecDeque<(&str, usize)> =
+            std::collections::VecDeque::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for member in &orch.agents {
+            if let Some(tid) = member.task_id.as_deref()
+                && let Some(t) = self.tasks.iter().find(|t| t.id == tid)
+                && seen.insert(t.id.as_str())
+            {
+                room_depth.insert(t.id.as_str(), 0);
+                queue.push_back((t.id.as_str(), 0));
+            }
+        }
+        for t in &self.tasks {
+            if let Some(binding) = t
+                .orchestration_id
+                .as_deref()
+                .and_then(OrchestrationBinding::parse)
+                && binding.orch_id == orch.id
+                && seen.insert(t.id.as_str())
+            {
+                room_depth.insert(t.id.as_str(), 0);
+                queue.push_back((t.id.as_str(), 0));
+            }
+        }
+        while let Some((tid, depth)) = queue.pop_front() {
+            room_task_ids.push(tid);
+            for child in &self.tasks {
+                if child.parent_id.as_deref() == Some(tid) && seen.insert(child.id.as_str()) {
+                    room_depth.insert(child.id.as_str(), depth + 1);
+                    queue.push_back((child.id.as_str(), depth + 1));
+                }
+            }
+        }
+        let member_task_ids: Vec<&str> = room_task_ids.clone();
+        let has_lead = orch
+            .agents
+            .iter()
+            .any(|a| matches!(a.assignment, AgentAssignment::Lead));
         let member_ids: Vec<&str> = orch.agents.iter().map(|a| a.id.as_str()).collect();
         let mut cards = Vec::with_capacity(orch.agents.len());
 
@@ -1632,10 +2085,11 @@ impl App {
                 .task_id
                 .as_deref()
                 .and_then(|tid| self.tasks.iter().find(|t| t.id == tid));
-            let open_tab = member
-                .tab_id
-                .as_deref()
-                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid && t.terminal.is_alive()));
+            let open_tab = member.tab_id.as_deref().and_then(|tid| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == tid && t.terminal.is_alive())
+            });
             let status = task.map(|t| t.status);
             match status {
                 Some(TaskStatus::Starting | TaskStatus::Working) => stats.running += 1,
@@ -1645,7 +2099,6 @@ impl App {
                 _ => stats.idle += 1,
             }
             if let Some(t) = task {
-                member_task_ids.push(t.id.as_str());
                 if t.worktree.is_some() {
                     stats.worktrees += 1;
                 }
@@ -1694,6 +2147,54 @@ impl App {
             });
         }
 
+        // Dynamically delegated tasks (not roster members): reflect them in
+        // the room stats and expose them in the overview + Comms feed.
+        let mut delegated: Vec<DelegatedTaskView<'_>> = Vec::new();
+        for tid in &room_task_ids {
+            let Some(t) = self.tasks.iter().find(|t| t.id == *tid) else {
+                continue;
+            };
+            if roster_task_ids.contains(t.id.as_str()) {
+                continue;
+            }
+            match t.status {
+                TaskStatus::Starting | TaskStatus::Working => stats.running += 1,
+                TaskStatus::Waiting => stats.waiting += 1,
+                TaskStatus::Done => stats.done += 1,
+                TaskStatus::Failed => stats.failed += 1,
+                _ => {}
+            }
+            if t.worktree.is_some() {
+                stats.worktrees += 1;
+            }
+            if let Some(v) = &t.verification {
+                stats.verified_total += 1;
+                if v.passed {
+                    stats.verified_passed += 1;
+                }
+            }
+            let open_tab = t.tab_id.as_deref().and_then(|tb| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == tb && tab.terminal.is_alive())
+            });
+            stats.total_bytes += open_tab
+                .and_then(|tab| tab.terminal.handle.as_ref().map(|h| h.runtime().bytes_read))
+                .unwrap_or(0);
+            let depth = room_depth.get(t.id.as_str()).copied().unwrap_or(1);
+            delegated.push(DelegatedTaskView {
+                task_id: t.id.as_str(),
+                title: t.title.as_str(),
+                agent: t.agent.as_deref().or(t.command.as_deref()),
+                role: t.role.map(|r| r.as_str()),
+                status: t.status,
+                depth: depth.saturating_sub(1),
+                tab_id: open_tab.map(|tab| tab.id.as_str()),
+                branch: t.worktree.as_ref().map(|w| w.branch.as_str()),
+                note: t.note.as_deref(),
+            });
+        }
+
         let comms_filter = self
             .orch_comms_filter
             .get(orch_id)
@@ -1712,7 +2213,7 @@ impl App {
                     || member_ids.contains(&m.to.as_str())
             })
             .collect();
-        let comms_agents: Vec<CommsAgentSummary> = orch
+        let mut comms_agents: Vec<CommsAgentSummary> = orch
             .agents
             .iter()
             .enumerate()
@@ -1723,6 +2224,9 @@ impl App {
                     .as_deref()
                     .and_then(|tb| self.tabs.iter().find(|t| t.id == tb))
                     .is_some_and(|t| t.terminal.is_alive());
+                let status = tid
+                    .and_then(|id| self.tasks.iter().find(|t| t.id == id))
+                    .map(|t| t.status);
                 let sent = tid
                     .map(|id| orch_messages.iter().filter(|m| m.from == id).count())
                     .unwrap_or(0);
@@ -1741,12 +2245,43 @@ impl App {
                     tone: member.assignment.tone(),
                     color: member.color.resolve_for(&member.agent),
                     running,
+                    status,
                     sent,
                     received,
                     is_selected_target: target_idx == i + 1,
                 }
             })
             .collect();
+        // Dynamic delegated tasks join the Comms target strip as well, so the
+        // composer can message Lead's children directly.
+        for (j, (tid, _depth)) in self.dynamic_room_tasks(orch_id).into_iter().enumerate() {
+            let Some(t) = self.tasks.iter().find(|t| t.id == tid) else {
+                continue;
+            };
+            let sent = orch_messages.iter().filter(|m| m.from == t.id).count();
+            let received = orch_messages
+                .iter()
+                .filter(|m| m.to == t.id || ((m.to == orch.id || m.to == "*") && m.from != t.id))
+                .count();
+            let running = t
+                .tab_id
+                .as_deref()
+                .and_then(|tb| self.tabs.iter().find(|tab| tab.id == tb))
+                .is_some_and(|tab| tab.terminal.is_alive());
+            let agent_name = t.agent.clone().unwrap_or_else(|| "task".to_string());
+            let target_index = orch.agents.len() + 1 + j;
+            comms_agents.push(CommsAgentSummary {
+                target_index,
+                label: format!("{} · {}", agent_name, t.title),
+                tone: t.status.tone(),
+                color: AgentColor::default_for_agent(&agent_name),
+                running,
+                status: Some(t.status),
+                sent,
+                received,
+                is_selected_target: target_idx == target_index,
+            });
+        }
         let comms: Vec<CommsMessageView> = orch_messages
             .into_iter()
             .map(|m| {
@@ -1788,15 +2323,19 @@ impl App {
             goal: orch.goal.as_deref(),
             cwd: cwd_storage.as_str(),
             in_git_repo,
+            mode: orch.mode,
+            has_lead,
             active_tab,
             stats,
             agents: cards,
+            delegated,
             comms,
             comms_agents,
             comms_filter,
             comms_target_label: target_label_storage.as_str(),
-            comms_input,
             comms_composing,
+            comms_input,
+            comms_cursor,
             scroll,
         })
     }

@@ -572,6 +572,20 @@ pub fn all_tools() -> Vec<ToolDef> {
             destructive: false,
         },
         ToolDef {
+            name: "orchestration_start_agent",
+            title: "Start stopped roster agent(s) (Lead/Manager)",
+            description: "Start or restart stopped roster agents in your orchestration room. Only the room's Lead / Manager agent (or an unscoped user/orchestrator call) may use this; running agents are left untouched. Stop/cancelled/failed/done agents are relaunched with their configured role, model, effort and runtime. With `agent` omitted, every stopped specialist in the room except the caller is started. `agent` accepts a roster agent id (e.g. oa-9), its task id, an agent preset name (claude, opencode, ...), or a role title (Research, Implementation, ...). Returns started agents with their task_id/tab_id/status plus which agents were already running.",
+            input_schema: obj(
+                json!({
+                    "orch_id": {"type": "string", "description": "Orchestration room id (defaults to the caller's room, or the active room when unscoped)."},
+                    "agent": {"type": "string", "description": "Optional target roster agent: agent id (oa-9), task id, preset name (claude/opencode/...) or role title (Research). Omit (or '*') to start all stopped specialists except the caller."}
+                }),
+                &[],
+            ),
+            read_only: false,
+            destructive: false,
+        },
+        ToolDef {
             name: "task_wait",
             title: "Wait for task",
             description: "Block until a task reaches a terminal status (done, failed or cancelled) or the timeout expires. Returns {timed_out, elapsed_ms, status, task, screen_tail}. Use it to collect the result of a child started with delegate_task { wait: false } or to wait for any running task to finish.",
@@ -934,6 +948,7 @@ mod tests {
         assert!(tools.len() >= 42);
         for expected in [
             "delegate_task",
+            "orchestration_start_agent",
             "task_wait",
             "task_complete",
             "task_verify",

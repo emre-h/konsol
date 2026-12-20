@@ -160,11 +160,7 @@ impl Callbacks for TerminalCallbacks {
         params: &[&[u16]],
         c: char,
     ) {
-        let first = params
-            .first()
-            .and_then(|s| s.first())
-            .copied()
-            .unwrap_or(0);
+        let first = params.first().and_then(|s| s.first()).copied().unwrap_or(0);
         match (i1, i2, c) {
             // DSR: CSI 6 n (Cursor Position Report) / CSI 5 n (Operating Status)
             (None, None, 'n') if first == 6 => {
@@ -192,10 +188,18 @@ impl Callbacks for TerminalCallbacks {
                 let status = match first {
                     2026 => 2, // Synchronized output supported (currently reset)
                     2004 => {
-                        if screen.bracketed_paste() { 1 } else { 2 }
+                        if screen.bracketed_paste() {
+                            1
+                        } else {
+                            2
+                        }
                     }
                     1049 => {
-                        if screen.alternate_screen() { 1 } else { 2 }
+                        if screen.alternate_screen() {
+                            1
+                        } else {
+                            2
+                        }
                     }
                     1000 | 1002 | 1003 | 1006 => 2,
                     _ => 0, // Not recognized
@@ -627,7 +631,8 @@ impl TerminalHandle {
                                         } else {
                                             let tail = trailing_prefix_len(slice, SYNC_BEGIN);
                                             let ready = slice.len() - tail;
-                                            if ready > 0 && !flush(&slice[..ready], &inner, &events) {
+                                            if ready > 0 && !flush(&slice[..ready], &inner, &events)
+                                            {
                                                 return;
                                             }
                                             if tail > 0 {
@@ -638,8 +643,8 @@ impl TerminalHandle {
                                     } else {
                                         let prev_len = sync_buf.len();
                                         sync_buf.extend_from_slice(slice);
-                                        let search_from =
-                                            prev_len.saturating_sub(SYNC_END.len().saturating_sub(1));
+                                        let search_from = prev_len
+                                            .saturating_sub(SYNC_END.len().saturating_sub(1));
                                         if let Some(rel) =
                                             find_subslice(&sync_buf[search_from..], SYNC_END)
                                         {
@@ -665,13 +670,17 @@ impl TerminalHandle {
                                                         return;
                                                     }
                                                     in_sync = true;
-                                                    rem_slice = &rem_slice[pos + SYNC_BEGIN.len()..];
+                                                    rem_slice =
+                                                        &rem_slice[pos + SYNC_BEGIN.len()..];
                                                     if let Some(epos) =
                                                         find_subslice(rem_slice, SYNC_END)
                                                     {
                                                         in_sync = false;
-                                                        if !flush(&rem_slice[..epos], &inner, &events)
-                                                        {
+                                                        if !flush(
+                                                            &rem_slice[..epos],
+                                                            &inner,
+                                                            &events,
+                                                        ) {
                                                             return;
                                                         }
                                                         rem_slice =
@@ -694,7 +703,8 @@ impl TerminalHandle {
                                                         return;
                                                     }
                                                     if tail > 0 {
-                                                        carry.extend_from_slice(&rem_slice[ready..]);
+                                                        carry
+                                                            .extend_from_slice(&rem_slice[ready..]);
                                                     }
                                                     break;
                                                 }
@@ -1080,10 +1090,8 @@ mod tests {
     fn osc52_clipboard_copy_emits_decoded_event() {
         let (tx, mut rx) = unbounded_channel();
         // "hello konsol" -> base64 "aGVsbG8ga29uc29s"
-        let req = SpawnRequest::new("term-test-5", "/bin/sh", std::env::temp_dir()).args([
-            "-c",
-            "printf '\\033]52;c;aGVsbG8ga29uc29s\\007DONE\\n'",
-        ]);
+        let req = SpawnRequest::new("term-test-5", "/bin/sh", std::env::temp_dir())
+            .args(["-c", "printf '\\033]52;c;aGVsbG8ga29uc29s\\007DONE\\n'"]);
         let handle = TerminalHandle::spawn(req, tx).expect("spawn");
         assert!(wait_until(Duration::from_secs(5), || {
             handle.screen_text(false, 20).contains("DONE")

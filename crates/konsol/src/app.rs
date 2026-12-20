@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use konsol_acp::{
-    AcpEvent, AcpHandle, AcpMcpServer, AcpPermissionOutcome, AcpSpawnRequest,
-};
+use konsol_acp::{AcpEvent, AcpHandle, AcpMcpServer, AcpPermissionOutcome, AcpSpawnRequest};
 use konsol_core::{
     ActionSpec, ActivityEvent, AgentAssignment, AgentColor, AgentMessage, AppCommand, Button,
     CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision, PermissionOption,
@@ -36,6 +34,7 @@ use tokio::sync::oneshot;
 use crate::config::{Config, McpInjectMode, state_dir};
 use crate::plugins::{PluginEntry, default_plugins, spawn_plugin_install};
 use crate::store::{PersistedState, StateStore};
+use crate::text_input;
 
 pub fn clock_now() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
@@ -92,6 +91,7 @@ pub struct TerminalSlot {
     pub acp: Option<AcpHandle>,
     pub transcript: Vec<TranscriptEntry>,
     pub acp_input: String,
+    pub acp_input_cursor: usize,
     pub acp_session_id: Option<String>,
     pub task_id: Option<String>,
 }
@@ -183,9 +183,11 @@ pub enum NewThreadStep {
 pub struct NewThreadState {
     pub step: NewThreadStep,
     pub name: String,
+    pub name_cursor: usize,
     pub agents: Vec<String>,
     pub agent_idx: usize,
     pub prompt: String,
+    pub prompt_cursor: usize,
     pub worktree: bool,
     pub worktree_enabled: bool,
     pub error: Option<String>,
@@ -208,17 +210,23 @@ pub enum DeleteTarget {
 #[derive(Debug, Clone)]
 pub enum Overlay {
     Help,
-    AgentPicker { selected: usize, len: usize },
+    AgentPicker {
+        selected: usize,
+        len: usize,
+    },
     Rename {
         target: RenameTarget,
         value: String,
+        cursor: usize,
     },
     McpInfo,
     NewThread(NewThreadState),
     NewOrchestration {
         step: usize,
         name: String,
+        name_cursor: usize,
         goal: String,
+        goal_cursor: usize,
         error: Option<String>,
     },
     OrchAddAgent {
@@ -233,7 +241,9 @@ pub enum Overlay {
         custom_mode: bool,
         custom_field: usize,
         custom_title: String,
+        custom_title_cursor: usize,
         custom_instructions: String,
+        custom_instructions_cursor: usize,
         error: Option<String>,
     },
     OrchModelPicker {
@@ -243,10 +253,12 @@ pub enum Overlay {
         selected: usize,
         models: Vec<String>,
         filter: String,
+        filter_cursor: usize,
         source: String,
         loading: bool,
         custom_mode: bool,
         custom_value: String,
+        custom_value_cursor: usize,
     },
     OrchEffortPicker {
         orch_id: String,
@@ -261,10 +273,12 @@ pub enum Overlay {
     OrchEditGoal {
         orch_id: String,
         value: String,
+        cursor: usize,
     },
     ConfirmDeleteOrchestration {
         target: DeleteTarget,
         confirm_input: String,
+        confirm_input_cursor: usize,
         error: Option<String>,
     },
     ConfirmRemoveAgent {
@@ -279,8 +293,10 @@ pub enum Overlay {
     Settings {
         selected: usize,
         custom_hex: String,
+        custom_hex_cursor: usize,
         editing_hex: bool,
         mcp_port_input: String,
+        mcp_port_cursor: usize,
         editing_port: bool,
         error: Option<String>,
     },
@@ -291,18 +307,23 @@ pub enum Overlay {
         show_hidden: bool,
         creating_folder: bool,
         new_folder_name: String,
+        new_folder_name_cursor: usize,
         error: Option<String>,
     },
     ProjectsList {
         selected: usize,
         filter: String,
+        filter_cursor: usize,
     },
     ToolbarEditor {
         editing_id: Option<String>,
         scope: ToolbarScope,
         label: String,
+        label_cursor: usize,
         icon_input: String,
+        icon_input_cursor: usize,
         command: String,
+        command_cursor: usize,
         tone: Tone,
         active_field: usize,
         error: Option<String>,
@@ -442,6 +463,7 @@ pub struct App {
     pub orch_tab: HashMap<String, OrchestrationTab>,
     pub orch_comms_target: HashMap<String, usize>,
     pub orch_comms_input: HashMap<String, String>,
+    pub orch_comms_cursor: HashMap<String, usize>,
     pub orch_comms_composing: HashMap<String, bool>,
     pub orch_comms_filter: HashMap<String, CommsFilter>,
     pub orch_scroll: HashMap<String, usize>,
@@ -518,6 +540,7 @@ impl App {
             orch_tab: HashMap::new(),
             orch_comms_target: HashMap::new(),
             orch_comms_input: HashMap::new(),
+            orch_comms_cursor: HashMap::new(),
             orch_comms_composing: HashMap::new(),
             orch_comms_filter: HashMap::new(),
             orch_scroll: HashMap::new(),
@@ -601,7 +624,10 @@ impl App {
                 if self.cfg.persist_state && !self.tasks.is_empty() {
                     self.log_activity(
                         "state",
-                        format!("Restored {} task(s) from previous session", self.tasks.len()),
+                        format!(
+                            "Restored {} task(s) from previous session",
+                            self.tasks.len()
+                        ),
                         Tone::Info,
                         None,
                         None,
@@ -931,9 +957,11 @@ impl App {
         self.overlay = Some(Overlay::NewThread(NewThreadState {
             step: NewThreadStep::Name,
             name: String::new(),
+            name_cursor: 0,
             agents,
             agent_idx,
             prompt: String::new(),
+            prompt_cursor: 0,
             worktree: worktree_enabled,
             worktree_enabled,
             error: None,
@@ -1468,12 +1496,15 @@ impl App {
                     McpInjectMode::OpenCodeEnv => {
                         // Already injected above via `build_opencode_config_content` (includes model/effort + mcp).
                     }
-                    McpInjectMode::AntigravityConfig => {
+                    McpInjectMode::AntigravityConfig =>
+                    {
                         #[cfg(not(test))]
                         if let Some(home) = dirs::home_dir() {
-                            let agy_mcp = home.join(".gemini").join("config").join("mcp_config.json");
+                            let agy_mcp =
+                                home.join(".gemini").join("config").join("mcp_config.json");
                             let base_url = self.mcp_url.as_deref().unwrap_or(url.as_str());
-                            let _ = crate::models::upsert_antigravity_mcp_config(&agy_mcp, base_url);
+                            let _ =
+                                crate::models::upsert_antigravity_mcp_config(&agy_mcp, base_url);
                         }
                     }
                     McpInjectMode::EnvOnly | McpInjectMode::None => {}
@@ -1530,6 +1561,7 @@ impl App {
                 acp: acp_handle,
                 transcript: Vec::new(),
                 acp_input: String::new(),
+                acp_input_cursor: 0,
                 acp_session_id: launch.resume_session_id.clone(),
                 task_id: task_id.clone(),
             },
@@ -1592,9 +1624,12 @@ impl App {
 
     pub fn open_rename_tab(&mut self, tab_id: &str) {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            let value = tab.title.clone();
+            let cursor = value.chars().count();
             self.overlay = Some(Overlay::Rename {
                 target: RenameTarget::Tab(tab.id.clone()),
-                value: tab.title.clone(),
+                value,
+                cursor,
             });
         }
     }
@@ -1801,7 +1836,12 @@ impl App {
                 });
                 acp.send_prompt(text.to_string());
             } else {
-                tab.terminal.acp_input.push_str(text);
+                text_input::insert_str(
+                    &mut tab.terminal.acp_input,
+                    &mut tab.terminal.acp_input_cursor,
+                    text,
+                    1_000_000,
+                );
             }
             return Ok(());
         }
@@ -2352,12 +2392,7 @@ impl App {
                 attempts,
             } => {
                 self.handle_verification_finished(
-                    &task_id,
-                    command,
-                    passed,
-                    exit_code,
-                    output,
-                    attempts,
+                    &task_id, command, passed, exit_code, output, attempts,
                 );
             }
         }
@@ -2476,9 +2511,7 @@ impl App {
             task.updated_at = clock_now();
             self.log_activity(
                 "verify",
-                format!(
-                    "Verification failed for '{title}' — sent retry {attempts}/{max_retries}"
-                ),
+                format!("Verification failed for '{title}' — sent retry {attempts}/{max_retries}"),
                 Tone::Warning,
                 tab_id,
                 Some(task_id.to_string()),
@@ -2534,7 +2567,11 @@ impl App {
         let Some(cmd) = task.verify_cmd.clone() else {
             return false;
         };
-        let attempts = task.verification.as_ref().map(|v| v.attempts + 1).unwrap_or(1);
+        let attempts = task
+            .verification
+            .as_ref()
+            .map(|v| v.attempts + 1)
+            .unwrap_or(1);
         let task_id = task.id.clone();
         let title = task.title.clone();
         let tab_id = task.tab_id.clone();
@@ -2554,7 +2591,13 @@ impl App {
         true
     }
 
-    pub fn spawn_verification_gate(&self, task_id: String, cwd: PathBuf, command: String, attempts: u32) {
+    pub fn spawn_verification_gate(
+        &self,
+        task_id: String,
+        cwd: PathBuf,
+        command: String,
+        attempts: u32,
+    ) {
         let signal_tx = self.signal_tx.clone();
         let shell = self.cfg.shell();
         tokio::spawn(async move {
@@ -2680,7 +2723,10 @@ impl App {
                     self.notify_parent_if_needed(idx);
                     self.schedule_dependents();
                 }
-                self.toast(format!("ACP failed: {}", clamp_text(&error, 60)), Tone::Danger);
+                self.toast(
+                    format!("ACP failed: {}", clamp_text(&error, 60)),
+                    Tone::Danger,
+                );
             }
             AcpEvent::MessageChunk { tag, text } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
@@ -2830,7 +2876,9 @@ impl App {
                     {
                         self.persist_state(
                             Some("acp_turn_verifying"),
-                            Some(json!({"task_id": self.tasks[idx].id, "stop_reason": stop_reason})),
+                            Some(
+                                json!({"task_id": self.tasks[idx].id, "stop_reason": stop_reason}),
+                            ),
                         );
                         return;
                     }
@@ -3063,15 +3111,18 @@ impl App {
                     resolved_at: Some(now),
                 };
                 self.permissions.push(rec);
-                self.tabs[tab_idx].terminal.transcript.push(TranscriptEntry {
-                    at: clock_now(),
-                    kind: TranscriptKind::Permission,
-                    title: Some(title),
-                    text: format!("Auto-approved by policy ({})", policy.as_str()),
-                    tone: Tone::Success,
-                    status: Some("auto_approved".into()),
-                    call_id: Some(perm_id),
-                });
+                self.tabs[tab_idx]
+                    .terminal
+                    .transcript
+                    .push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::Permission,
+                        title: Some(title),
+                        text: format!("Auto-approved by policy ({})", policy.as_str()),
+                        tone: Tone::Success,
+                        status: Some("auto_approved".into()),
+                        call_id: Some(perm_id),
+                    });
             }
             PolicyVerdict::Reject => {
                 let outcome = pick_reject_option(&options);
@@ -3092,15 +3143,18 @@ impl App {
                     resolved_at: Some(now),
                 };
                 self.permissions.push(rec);
-                self.tabs[tab_idx].terminal.transcript.push(TranscriptEntry {
-                    at: clock_now(),
-                    kind: TranscriptKind::Permission,
-                    title: Some(title.clone()),
-                    text: format!("Blocked by policy ({})", policy.as_str()),
-                    tone: Tone::Danger,
-                    status: Some("rejected".into()),
-                    call_id: Some(perm_id),
-                });
+                self.tabs[tab_idx]
+                    .terminal
+                    .transcript
+                    .push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::Permission,
+                        title: Some(title.clone()),
+                        text: format!("Blocked by policy ({})", policy.as_str()),
+                        tone: Tone::Danger,
+                        status: Some("rejected".into()),
+                        call_id: Some(perm_id),
+                    });
                 self.log_activity(
                     "permission",
                     format!("Policy blocked '{title}'"),
@@ -3134,15 +3188,18 @@ impl App {
                     (None, Some(d)) => d.clone(),
                     (None, None) => "Awaiting approval".to_string(),
                 };
-                self.tabs[tab_idx].terminal.transcript.push(TranscriptEntry {
-                    at: clock_now(),
-                    kind: TranscriptKind::Permission,
-                    title: Some(title.clone()),
-                    text: format!("{body} (id: {perm_id})"),
-                    tone: Tone::Warning,
-                    status: Some("pending".into()),
-                    call_id: Some(perm_id.clone()),
-                });
+                self.tabs[tab_idx]
+                    .terminal
+                    .transcript
+                    .push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::Permission,
+                        title: Some(title.clone()),
+                        text: format!("{body} (id: {perm_id})"),
+                        tone: Tone::Warning,
+                        status: Some("pending".into()),
+                        call_id: Some(perm_id.clone()),
+                    });
                 if let Some(ti) = task_idx {
                     self.tasks[ti].status = TaskStatus::Waiting;
                     self.tasks[ti].note = Some(format!("awaiting approval: {title}"));
@@ -3491,7 +3548,8 @@ impl App {
         let idle_after = self.cfg.idle_after_ms;
         let mut updates: Vec<(usize, TaskStatus, Option<Option<i32>>)> = Vec::new();
         for (i, task) in self.tasks.iter().enumerate() {
-            if !matches!(task.status, TaskStatus::Working | TaskStatus::Starting) || task.verifying {
+            if !matches!(task.status, TaskStatus::Working | TaskStatus::Starting) || task.verifying
+            {
                 continue;
             }
             let Some(tab) = task
@@ -3691,11 +3749,13 @@ impl App {
     }
 
     pub fn install_plugin(&mut self, index: usize) {
-        let Some((installing, empty_cmd, name)) = self
-            .plugins
-            .get(index)
-            .map(|e| (e.installing, e.install_cmd.trim().is_empty(), e.name.clone()))
-        else {
+        let Some((installing, empty_cmd, name)) = self.plugins.get(index).map(|e| {
+            (
+                e.installing,
+                e.install_cmd.trim().is_empty(),
+                e.name.clone(),
+            )
+        }) else {
             return;
         };
         if installing {
@@ -3973,6 +4033,7 @@ impl App {
             }
             KeyCode::Enter => {
                 let text = std::mem::take(&mut tab.terminal.acp_input);
+                tab.terminal.acp_input_cursor = 0;
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     return;
@@ -3985,7 +4046,17 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
-                tab.terminal.acp_input.pop();
+                text_input::backspace(
+                    &mut tab.terminal.acp_input,
+                    &mut tab.terminal.acp_input_cursor,
+                );
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Delete => {
+                text_input::apply_nav(
+                    key.code,
+                    &mut tab.terminal.acp_input,
+                    &mut tab.terminal.acp_input_cursor,
+                );
             }
             KeyCode::PageUp => {
                 tab.scrollback = tab.scrollback.saturating_add(10);
@@ -3993,11 +4064,13 @@ impl App {
             KeyCode::PageDown => {
                 tab.scrollback = tab.scrollback.saturating_sub(10);
             }
-            KeyCode::End => {
-                tab.scrollback = 0;
-            }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                tab.terminal.acp_input.push(c);
+                text_input::insert_char(
+                    &mut tab.terminal.acp_input,
+                    &mut tab.terminal.acp_input_cursor,
+                    c,
+                    1_000_000,
+                );
             }
             _ => {}
         }
@@ -4024,12 +4097,20 @@ impl App {
                 let cleaned = clean_single_line(text);
                 match state.step {
                     NewThreadStep::Name => {
-                        let room = 80usize.saturating_sub(state.name.chars().count());
-                        state.name.extend(cleaned.chars().take(room));
+                        text_input::insert_str(
+                            &mut state.name,
+                            &mut state.name_cursor,
+                            &cleaned,
+                            80,
+                        );
                     }
                     NewThreadStep::Prompt => {
-                        let room = 4000usize.saturating_sub(state.prompt.chars().count());
-                        state.prompt.extend(cleaned.chars().take(room));
+                        text_input::insert_str(
+                            &mut state.prompt,
+                            &mut state.prompt_cursor,
+                            &cleaned,
+                            4000,
+                        );
                     }
                     NewThreadStep::Agent => {}
                 }
@@ -4038,16 +4119,17 @@ impl App {
             Some(Overlay::NewOrchestration {
                 step,
                 name,
+                name_cursor,
                 goal,
+                goal_cursor,
                 error,
+                ..
             }) => {
                 let cleaned = clean_single_line(text);
                 if *step == 0 {
-                    let room = 80usize.saturating_sub(name.chars().count());
-                    name.extend(cleaned.chars().take(room));
+                    text_input::insert_str(name, name_cursor, &cleaned, 80);
                 } else {
-                    let room = 2000usize.saturating_sub(goal.chars().count());
-                    goal.extend(cleaned.chars().take(room));
+                    text_input::insert_str(goal, goal_cursor, &cleaned, 2000);
                 }
                 *error = None;
                 return;
@@ -4056,17 +4138,22 @@ impl App {
                 custom_mode: true,
                 custom_field,
                 custom_title,
+                custom_title_cursor,
                 custom_instructions,
+                custom_instructions_cursor,
                 error,
                 ..
             }) => {
                 let cleaned = clean_single_line(text);
                 if *custom_field == 0 {
-                    let room = 60usize.saturating_sub(custom_title.chars().count());
-                    custom_title.extend(cleaned.chars().take(room));
+                    text_input::insert_str(custom_title, custom_title_cursor, &cleaned, 60);
                 } else {
-                    let room = 4000usize.saturating_sub(custom_instructions.chars().count());
-                    custom_instructions.extend(cleaned.chars().take(room));
+                    text_input::insert_str(
+                        custom_instructions,
+                        custom_instructions_cursor,
+                        &cleaned,
+                        4000,
+                    );
                 }
                 *error = None;
                 return;
@@ -4074,45 +4161,114 @@ impl App {
             Some(Overlay::OrchModelPicker {
                 custom_mode: true,
                 custom_value,
+                custom_value_cursor,
                 ..
             }) => {
                 let cleaned = clean_single_line(text);
-                let room = 120usize.saturating_sub(custom_value.chars().count());
-                custom_value.extend(cleaned.chars().take(room));
+                text_input::insert_str(custom_value, custom_value_cursor, &cleaned, 120);
                 return;
             }
             Some(Overlay::OrchModelPicker {
                 custom_mode: false,
                 filter,
+                filter_cursor,
                 selected,
                 ..
             }) => {
                 let cleaned = clean_single_line(text);
-                let room = 80usize.saturating_sub(filter.chars().count());
-                filter.extend(cleaned.chars().take(room));
+                text_input::insert_str(filter, filter_cursor, &cleaned, 80);
                 *selected = 0;
                 return;
             }
-            Some(Overlay::OrchEditGoal { value, .. }) => {
+            Some(Overlay::OrchEditGoal { value, cursor, .. }) => {
                 let cleaned = clean_single_line(text);
-                let room = 2000usize.saturating_sub(value.chars().count());
-                value.extend(cleaned.chars().take(room));
+                text_input::insert_str(value, cursor, &cleaned, 2000);
                 return;
             }
-            Some(Overlay::Rename { value, .. }) => {
+            Some(Overlay::Rename { value, cursor, .. }) => {
                 let cleaned = clean_single_line(text);
-                let room = 80usize.saturating_sub(value.chars().count());
-                value.extend(cleaned.chars().take(room));
+                text_input::insert_str(value, cursor, &cleaned, 80);
                 return;
             }
             Some(Overlay::ConfirmDeleteOrchestration {
                 confirm_input,
+                confirm_input_cursor,
                 error,
                 ..
             }) => {
                 let cleaned = clean_single_line(text);
-                let room = 32usize.saturating_sub(confirm_input.chars().count());
-                confirm_input.extend(cleaned.chars().take(room));
+                text_input::insert_str(confirm_input, confirm_input_cursor, &cleaned, 32);
+                *error = None;
+                return;
+            }
+            Some(Overlay::Settings {
+                custom_hex,
+                custom_hex_cursor,
+                editing_hex,
+                mcp_port_input,
+                mcp_port_cursor,
+                editing_port,
+                error,
+                ..
+            }) => {
+                if *editing_hex {
+                    let cleaned: String = clean_single_line(text)
+                        .chars()
+                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
+                        .collect();
+                    text_input::insert_str(custom_hex, custom_hex_cursor, &cleaned, 7);
+                    *error = None;
+                } else if *editing_port {
+                    let cleaned: String = clean_single_line(text)
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .collect();
+                    text_input::insert_str(mcp_port_input, mcp_port_cursor, &cleaned, 5);
+                    *error = None;
+                }
+                return;
+            }
+            Some(Overlay::FolderPicker {
+                creating_folder: true,
+                new_folder_name,
+                new_folder_name_cursor,
+                error,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                text_input::insert_str(new_folder_name, new_folder_name_cursor, &cleaned, 80);
+                *error = None;
+                return;
+            }
+            Some(Overlay::ProjectsList {
+                filter,
+                filter_cursor,
+                selected,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                text_input::insert_str(filter, filter_cursor, &cleaned, 60);
+                *selected = 0;
+                return;
+            }
+            Some(Overlay::ToolbarEditor {
+                label,
+                label_cursor,
+                icon_input,
+                icon_input_cursor,
+                command,
+                command_cursor,
+                active_field,
+                error,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                match *active_field {
+                    1 => text_input::insert_str(label, label_cursor, &cleaned, 32),
+                    2 => text_input::insert_str(icon_input, icon_input_cursor, &cleaned, 42),
+                    3 => text_input::insert_str(command, command_cursor, &cleaned, 240),
+                    _ => {}
+                }
                 *error = None;
                 return;
             }
@@ -4123,12 +4279,16 @@ impl App {
             && let Some(orch_id) = self.active_orchestration.clone()
         {
             if self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms)
-                && self.orch_comms_composing.get(&orch_id).copied().unwrap_or(false)
+                && self
+                    .orch_comms_composing
+                    .get(&orch_id)
+                    .copied()
+                    .unwrap_or(false)
             {
                 let cleaned = clean_single_line(text);
+                let cursor = self.orch_comms_cursor.entry(orch_id.clone()).or_insert(0);
                 let buf = self.orch_comms_input.entry(orch_id).or_default();
-                let room = 4000usize.saturating_sub(buf.chars().count());
-                buf.extend(cleaned.chars().take(room));
+                text_input::insert_str(buf, cursor, &cleaned, 4000);
             }
             return;
         }
@@ -4139,7 +4299,12 @@ impl App {
             return;
         };
         if tab.terminal.is_acp() {
-            tab.terminal.acp_input.push_str(text);
+            text_input::insert_str(
+                &mut tab.terminal.acp_input,
+                &mut tab.terminal.acp_input_cursor,
+                text,
+                1_000_000,
+            );
             return;
         }
         let Some(handle) = tab.terminal.handle.clone() else {
@@ -4195,7 +4360,11 @@ impl App {
                 KeyCode::Enter => action = Some(OverlayAction::Spawn(*selected)),
                 _ => {}
             },
-            Overlay::Rename { target, value } => match key.code {
+            Overlay::Rename {
+                target,
+                value,
+                cursor,
+            } => match key.code {
                 KeyCode::Esc => keep_open = false,
                 KeyCode::Enter => {
                     action = Some(OverlayAction::Rename {
@@ -4203,21 +4372,23 @@ impl App {
                         value: value.trim().to_string(),
                     });
                 }
-                KeyCode::Backspace => {
-                    value.pop();
+                KeyCode::Backspace => text_input::backspace(value, cursor),
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Delete => {
+                    text_input::apply_nav(key.code, value, cursor);
                 }
                 KeyCode::Char(c)
                     if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT)
-                        && value.chars().count() < 80 =>
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    value.push(c);
+                    text_input::insert_char(value, cursor, c, 80);
                 }
                 _ => {}
             },
             Overlay::ConfirmQuit { selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
-                KeyCode::Char('y') | KeyCode::Char('Y') => action = Some(OverlayAction::ConfirmQuit),
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    action = Some(OverlayAction::ConfirmQuit)
+                }
                 KeyCode::Left
                 | KeyCode::Right
                 | KeyCode::Tab
@@ -4252,11 +4423,22 @@ impl App {
                             }
                         }
                         KeyCode::Backspace => {
-                            state.name.pop();
+                            text_input::backspace(&mut state.name, &mut state.name_cursor);
                             state.error = None;
                         }
-                        KeyCode::Char(c) if !ctrl && !alt && state.name.chars().count() < 80 => {
-                            state.name.push(c);
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(
+                                key.code,
+                                &mut state.name,
+                                &mut state.name_cursor,
+                            );
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(&mut state.name, &mut state.name_cursor, c, 80);
                             state.error = None;
                         }
                         _ => {}
@@ -4308,12 +4490,26 @@ impl App {
                             });
                         }
                         KeyCode::Backspace => {
-                            state.prompt.pop();
+                            text_input::backspace(&mut state.prompt, &mut state.prompt_cursor);
                         }
-                        KeyCode::Char(c)
-                            if !ctrl && !alt && state.prompt.chars().count() < 4000 =>
-                        {
-                            state.prompt.push(c);
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(
+                                key.code,
+                                &mut state.prompt,
+                                &mut state.prompt_cursor,
+                            );
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(
+                                &mut state.prompt,
+                                &mut state.prompt_cursor,
+                                c,
+                                4000,
+                            );
                         }
                         _ => {}
                     },
@@ -4322,7 +4518,9 @@ impl App {
             Overlay::NewOrchestration {
                 step,
                 name,
+                name_cursor,
                 goal,
+                goal_cursor,
                 error,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -4336,14 +4534,22 @@ impl App {
                             } else {
                                 *error = None;
                                 *step = 1;
+                                *goal_cursor = goal.chars().count();
                             }
                         }
                         KeyCode::Backspace => {
-                            name.pop();
+                            text_input::backspace(name, name_cursor);
                             *error = None;
                         }
-                        KeyCode::Char(c) if !ctrl && !alt && name.chars().count() < 80 => {
-                            name.push(c);
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, name, name_cursor);
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(name, name_cursor, c, 80);
                             *error = None;
                         }
                         _ => {}
@@ -4353,6 +4559,7 @@ impl App {
                         KeyCode::Esc => {
                             *step = 0;
                             *error = None;
+                            *name_cursor = name.chars().count();
                         }
                         KeyCode::Enter => {
                             action = Some(OverlayAction::CreateOrchestration {
@@ -4361,10 +4568,17 @@ impl App {
                             });
                         }
                         KeyCode::Backspace => {
-                            goal.pop();
+                            text_input::backspace(goal, goal_cursor);
                         }
-                        KeyCode::Char(c) if !ctrl && !alt && goal.chars().count() < 2000 => {
-                            goal.push(c);
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, goal, goal_cursor);
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(goal, goal_cursor, c, 2000);
                         }
                         _ => {}
                     }
@@ -4401,7 +4615,9 @@ impl App {
                 custom_mode,
                 custom_field,
                 custom_title,
+                custom_title_cursor,
                 custom_instructions,
+                custom_instructions_cursor,
                 error,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -4451,19 +4667,40 @@ impl App {
                         }
                         KeyCode::Backspace => {
                             if *custom_field == 0 {
-                                custom_title.pop();
+                                text_input::backspace(custom_title, custom_title_cursor);
                             } else {
-                                custom_instructions.pop();
+                                text_input::backspace(
+                                    custom_instructions,
+                                    custom_instructions_cursor,
+                                );
                             }
                             *error = None;
                         }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            if *custom_field == 0 {
+                                text_input::apply_nav(key.code, custom_title, custom_title_cursor);
+                            } else {
+                                text_input::apply_nav(
+                                    key.code,
+                                    custom_instructions,
+                                    custom_instructions_cursor,
+                                );
+                            }
+                        }
                         KeyCode::Char(c) if !ctrl && !alt => {
                             if *custom_field == 0 {
-                                if custom_title.chars().count() < 60 {
-                                    custom_title.push(c);
-                                }
-                            } else if custom_instructions.chars().count() < 4000 {
-                                custom_instructions.push(c);
+                                text_input::insert_char(custom_title, custom_title_cursor, c, 60);
+                            } else {
+                                text_input::insert_char(
+                                    custom_instructions,
+                                    custom_instructions_cursor,
+                                    c,
+                                    4000,
+                                );
                             }
                             *error = None;
                         }
@@ -4491,6 +4728,8 @@ impl App {
                             } else {
                                 *custom_mode = true;
                                 *custom_field = 0;
+                                *custom_title_cursor = custom_title.chars().count();
+                                *custom_instructions_cursor = custom_instructions.chars().count();
                                 *error = None;
                             }
                         }
@@ -4505,16 +4744,21 @@ impl App {
                 selected,
                 models,
                 filter,
+                filter_cursor,
                 loading,
                 custom_mode,
                 custom_value,
+                custom_value_cursor,
                 ..
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 if *custom_mode {
                     match key.code {
-                        KeyCode::Esc => *custom_mode = false,
+                        KeyCode::Esc => {
+                            *custom_mode = false;
+                            *filter_cursor = filter.chars().count();
+                        }
                         KeyCode::Enter => {
                             let val = custom_value.trim().to_string();
                             action = Some(OverlayAction::SetOrchModel {
@@ -4524,10 +4768,17 @@ impl App {
                             });
                         }
                         KeyCode::Backspace => {
-                            custom_value.pop();
+                            text_input::backspace(custom_value, custom_value_cursor);
                         }
-                        KeyCode::Char(c) if !ctrl && !alt && custom_value.chars().count() < 120 => {
-                            custom_value.push(c);
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, custom_value, custom_value_cursor);
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(custom_value, custom_value_cursor, c, 120);
                         }
                         _ => {}
                     }
@@ -4541,6 +4792,7 @@ impl App {
                         KeyCode::Esc => {
                             if !filter.is_empty() {
                                 filter.clear();
+                                *filter_cursor = 0;
                                 *selected = 0;
                             } else {
                                 keep_open = false;
@@ -4567,11 +4819,18 @@ impl App {
                             *selected = (*selected + 8).min(max_idx);
                         }
                         KeyCode::Backspace => {
-                            filter.pop();
+                            text_input::backspace(filter, filter_cursor);
                             *selected = 0;
                         }
-                        KeyCode::Char(c) if !ctrl && !alt && filter.chars().count() < 80 => {
-                            filter.push(c);
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, filter, filter_cursor);
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(filter, filter_cursor, c, 80);
                             *selected = 0;
                         }
                         KeyCode::Enter => {
@@ -4588,6 +4847,7 @@ impl App {
                                 });
                             } else {
                                 *custom_mode = true;
+                                *custom_value_cursor = custom_value.chars().count();
                             }
                         }
                         _ => {}
@@ -4648,7 +4908,11 @@ impl App {
                 }
                 _ => {}
             },
-            Overlay::OrchEditGoal { orch_id, value } => {
+            Overlay::OrchEditGoal {
+                orch_id,
+                value,
+                cursor,
+            } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 match key.code {
@@ -4660,10 +4924,17 @@ impl App {
                         });
                     }
                     KeyCode::Backspace => {
-                        value.pop();
+                        text_input::backspace(value, cursor);
                     }
-                    KeyCode::Char(c) if !ctrl && !alt && value.chars().count() < 2000 => {
-                        value.push(c);
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete => {
+                        text_input::apply_nav(key.code, value, cursor);
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        text_input::insert_char(value, cursor, c, 2000);
                     }
                     _ => {}
                 }
@@ -4671,6 +4942,7 @@ impl App {
             Overlay::ConfirmDeleteOrchestration {
                 target,
                 confirm_input,
+                confirm_input_cursor,
                 error,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -4678,8 +4950,15 @@ impl App {
                 match key.code {
                     KeyCode::Esc => keep_open = false,
                     KeyCode::Backspace => {
-                        confirm_input.pop();
+                        text_input::backspace(confirm_input, confirm_input_cursor);
                         *error = None;
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete => {
+                        text_input::apply_nav(key.code, confirm_input, confirm_input_cursor);
                     }
                     KeyCode::Enter => {
                         if confirm_input.trim().eq_ignore_ascii_case("delete") {
@@ -4688,8 +4967,8 @@ impl App {
                             *error = Some("Type \"delete\" to confirm".to_string());
                         }
                     }
-                    KeyCode::Char(c) if !ctrl && !alt && confirm_input.chars().count() < 32 => {
-                        confirm_input.push(c);
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        text_input::insert_char(confirm_input, confirm_input_cursor, c, 32);
                         *error = None;
                     }
                     _ => {}
@@ -4751,8 +5030,10 @@ impl App {
             Overlay::Settings {
                 selected,
                 custom_hex,
+                custom_hex_cursor,
                 editing_hex,
                 mcp_port_input,
+                mcp_port_cursor,
                 editing_port,
                 error,
             } => {
@@ -4768,8 +5049,15 @@ impl App {
                             *error = None;
                         }
                         KeyCode::Backspace => {
-                            custom_hex.pop();
+                            text_input::backspace(custom_hex, custom_hex_cursor);
                             *error = None;
+                        }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, custom_hex, custom_hex_cursor);
                         }
                         KeyCode::Enter => {
                             if konsol_core::parse_hex_rgb(custom_hex).is_some() {
@@ -4780,10 +5068,8 @@ impl App {
                                 *error = Some("Enter a valid #RRGGBB hex color".to_string());
                             }
                         }
-                        KeyCode::Char(c)
-                            if (c == '#' || c.is_ascii_hexdigit()) && custom_hex.len() < 7 =>
-                        {
-                            custom_hex.push(c);
+                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
+                            text_input::insert_char(custom_hex, custom_hex_cursor, c, 7);
                             *error = None;
                         }
                         _ => {}
@@ -4796,25 +5082,28 @@ impl App {
                             *error = None;
                         }
                         KeyCode::Backspace => {
-                            mcp_port_input.pop();
+                            text_input::backspace(mcp_port_input, mcp_port_cursor);
                             *error = None;
                         }
-                        KeyCode::Enter => {
-                            match mcp_port_input.trim().parse::<u16>() {
-                                Ok(port) if port > 0 => {
-                                    *editing_port = false;
-                                    *error = None;
-                                    action = Some(OverlayAction::ApplyMcpPort(port));
-                                }
-                                _ => {
-                                    *error = Some(
-                                        "Enter a valid port number (1-65535)".to_string(),
-                                    );
-                                }
-                            }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, mcp_port_input, mcp_port_cursor);
                         }
-                        KeyCode::Char(c) if c.is_ascii_digit() && mcp_port_input.len() < 5 => {
-                            mcp_port_input.push(c);
+                        KeyCode::Enter => match mcp_port_input.trim().parse::<u16>() {
+                            Ok(port) if port > 0 => {
+                                *editing_port = false;
+                                *error = None;
+                                action = Some(OverlayAction::ApplyMcpPort(port));
+                            }
+                            _ => {
+                                *error = Some("Enter a valid port number (1-65535)".to_string());
+                            }
+                        },
+                        KeyCode::Char(c) if c.is_ascii_digit() => {
+                            text_input::insert_char(mcp_port_input, mcp_port_cursor, c, 5);
                             *error = None;
                         }
                         _ => {}
@@ -4845,12 +5134,14 @@ impl App {
                                 if custom_hex.is_empty() {
                                     custom_hex.push('#');
                                 }
+                                *custom_hex_cursor = custom_hex.chars().count();
                                 *error = None;
                             } else if *selected == mcp_toggle_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleMcpServer);
                             } else if *selected == mcp_port_idx {
                                 *editing_port = true;
+                                *mcp_port_cursor = mcp_port_input.chars().count();
                                 *error = None;
                             } else {
                                 action = Some(OverlayAction::OpenPluginsFromSettings);
@@ -4867,6 +5158,7 @@ impl App {
                 show_hidden,
                 creating_folder,
                 new_folder_name,
+                new_folder_name_cursor,
                 error,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -4879,12 +5171,27 @@ impl App {
                             *error = None;
                         }
                         KeyCode::Backspace => {
-                            new_folder_name.pop();
+                            text_input::backspace(new_folder_name, new_folder_name_cursor);
                             *error = None;
+                        }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(
+                                key.code,
+                                new_folder_name,
+                                new_folder_name_cursor,
+                            );
                         }
                         KeyCode::Enter => {
                             let clean = new_folder_name.trim();
-                            if clean.is_empty() || clean.contains('/') || clean == "." || clean == ".." {
+                            if clean.is_empty()
+                                || clean.contains('/')
+                                || clean == "."
+                                || clean == ".."
+                            {
                                 *error = Some("Enter a valid folder name (no slashes)".to_string());
                             } else {
                                 let target = current_dir.join(clean);
@@ -4914,8 +5221,8 @@ impl App {
                                 }
                             }
                         }
-                        KeyCode::Char(c) if !ctrl && !alt && new_folder_name.chars().count() < 80 => {
-                            new_folder_name.push(c);
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(new_folder_name, new_folder_name_cursor, c, 80);
                             *error = None;
                         }
                         _ => {}
@@ -4981,14 +5288,14 @@ impl App {
                         KeyCode::Char('n') | KeyCode::Char('N') => {
                             *creating_folder = true;
                             new_folder_name.clear();
+                            *new_folder_name_cursor = 0;
                             *error = None;
                         }
                         KeyCode::Char('.') => {
                             *show_hidden = !*show_hidden;
-                            if let Ok(list) = crate::projects::read_folder_entries_safe(
-                                current_dir,
-                                *show_hidden,
-                            ) {
+                            if let Ok(list) =
+                                crate::projects::read_folder_entries_safe(current_dir, *show_hidden)
+                            {
                                 *entries = list;
                                 *selected = 0;
                             }
@@ -4997,7 +5304,11 @@ impl App {
                     }
                 }
             }
-            Overlay::ProjectsList { selected, filter } => {
+            Overlay::ProjectsList {
+                selected,
+                filter,
+                filter_cursor,
+            } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 let indices = self.filtered_project_indices(filter);
@@ -5008,6 +5319,7 @@ impl App {
                     KeyCode::Esc => {
                         if !filter.is_empty() {
                             filter.clear();
+                            *filter_cursor = 0;
                             *selected = 0;
                         } else {
                             keep_open = false;
@@ -5022,8 +5334,15 @@ impl App {
                         }
                     }
                     KeyCode::Backspace => {
-                        filter.pop();
+                        text_input::backspace(filter, filter_cursor);
                         *selected = 0;
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete => {
+                        text_input::apply_nav(key.code, filter, filter_cursor);
                     }
                     KeyCode::Enter => {
                         if let Some(&pi) = indices.get(*selected) {
@@ -5034,8 +5353,8 @@ impl App {
                             action = Some(OverlayAction::OpenFolderPickerFromList);
                         }
                     }
-                    KeyCode::Char(c) if !ctrl && !alt && filter.chars().count() < 60 => {
-                        filter.push(c);
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        text_input::insert_char(filter, filter_cursor, c, 60);
                         *selected = 0;
                     }
                     _ => {}
@@ -5045,8 +5364,11 @@ impl App {
                 editing_id,
                 scope,
                 label,
+                label_cursor,
                 icon_input,
+                icon_input_cursor,
                 command,
+                command_cursor,
                 tone,
                 active_field,
                 error,
@@ -5068,7 +5390,11 @@ impl App {
                         *active_field = (*active_field + 1) % 5;
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        *active_field = if *active_field == 0 { 4 } else { *active_field - 1 };
+                        *active_field = if *active_field == 0 {
+                            4
+                        } else {
+                            *active_field - 1
+                        };
                     }
                     KeyCode::Char(' ') if *active_field == 0 => {
                         *scope = match *scope {
@@ -5100,24 +5426,34 @@ impl App {
                     }
                     KeyCode::Backspace => {
                         match *active_field {
-                            1 => {
-                                label.pop();
-                            }
-                            2 => {
-                                icon_input.pop();
-                            }
-                            3 => {
-                                command.pop();
-                            }
+                            1 => text_input::backspace(label, label_cursor),
+                            2 => text_input::backspace(icon_input, icon_input_cursor),
+                            3 => text_input::backspace(command, command_cursor),
                             _ => {}
                         }
                         *error = None;
                     }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete => match *active_field {
+                        1 => {
+                            text_input::apply_nav(key.code, label, label_cursor);
+                        }
+                        2 => {
+                            text_input::apply_nav(key.code, icon_input, icon_input_cursor);
+                        }
+                        3 => {
+                            text_input::apply_nav(key.code, command, command_cursor);
+                        }
+                        _ => {}
+                    },
                     KeyCode::Char(c) if !ctrl && !alt => {
                         match *active_field {
-                            1 if label.chars().count() < 32 => label.push(c),
-                            2 if icon_input.chars().count() < 42 => icon_input.push(c),
-                            3 if command.chars().count() < 240 => command.push(c),
+                            1 => text_input::insert_char(label, label_cursor, c, 32),
+                            2 => text_input::insert_char(icon_input, icon_input_cursor, c, 42),
+                            3 => text_input::insert_char(command, command_cursor, c, 240),
                             _ => {}
                         }
                         *error = None;
@@ -5690,10 +6026,7 @@ impl App {
                     self.focus = Focus::Center;
                     let force_select = mouse.modifiers.contains(KeyModifiers::SHIFT)
                         || mouse.modifiers.contains(KeyModifiers::ALT);
-                    let in_inner = self
-                        .hits
-                        .center_inner
-                        .is_some_and(|r| r.contains(pos));
+                    let in_inner = self.hits.center_inner.is_some_and(|r| r.contains(pos));
                     if !force_select
                         && let Some((_, token)) = self
                             .hits
@@ -5734,12 +6067,8 @@ impl App {
                 if self.selecting_mouse
                     && let Some(inner) = self.hits.center_inner
                 {
-                    let cx = mouse
-                        .column
-                        .clamp(inner.x, inner.right().saturating_sub(1));
-                    let cy = mouse
-                        .row
-                        .clamp(inner.y, inner.bottom().saturating_sub(1));
+                    let cx = mouse.column.clamp(inner.x, inner.right().saturating_sub(1));
+                    let cy = mouse.row.clamp(inner.y, inner.bottom().saturating_sub(1));
                     if let Some(sel) = self.selection.as_mut() {
                         sel.end = (cx, cy);
                     }
@@ -5877,13 +6206,19 @@ impl App {
                     *selected = (*selected + step).min(max_idx);
                 }
             }
-            Overlay::ProjectsList { selected, filter } => {
-                let count = self.projects.iter().filter(|p| {
-                    let q = filter.trim().to_ascii_lowercase();
-                    q.is_empty()
-                        || p.name.to_ascii_lowercase().contains(&q)
-                        || p.path.to_ascii_lowercase().contains(&q)
-                }).count();
+            Overlay::ProjectsList {
+                selected, filter, ..
+            } => {
+                let count = self
+                    .projects
+                    .iter()
+                    .filter(|p| {
+                        let q = filter.trim().to_ascii_lowercase();
+                        q.is_empty()
+                            || p.name.to_ascii_lowercase().contains(&q)
+                            || p.path.to_ascii_lowercase().contains(&q)
+                    })
+                    .count();
                 let max_idx = count.saturating_sub(1);
                 if up {
                     *selected = selected.saturating_sub(1);
@@ -5931,6 +6266,7 @@ impl App {
                     target,
                     confirm_input,
                     error,
+                    ..
                 }) => {
                     if confirm_input.trim().eq_ignore_ascii_case("delete") {
                         Some(target.clone())
@@ -6019,6 +6355,10 @@ impl App {
                 selected,
                 custom_mode,
                 custom_field,
+                custom_title,
+                custom_title_cursor,
+                custom_instructions,
+                custom_instructions_cursor,
                 error,
                 ..
             }) = self.overlay.as_mut()
@@ -6026,6 +6366,8 @@ impl App {
                 *selected = presets.len();
                 *custom_mode = true;
                 *custom_field = 0;
+                *custom_title_cursor = custom_title.chars().count();
+                *custom_instructions_cursor = custom_instructions.chars().count();
                 *error = None;
             }
         } else if let Some(index) = token
@@ -6042,11 +6384,14 @@ impl App {
                 if let Some(Overlay::OrchModelPicker {
                     selected,
                     custom_mode,
+                    custom_value,
+                    custom_value_cursor,
                     ..
                 }) = self.overlay.as_mut()
                 {
                     *selected = filtered_len;
                     *custom_mode = true;
+                    *custom_value_cursor = custom_value.chars().count();
                 }
             } else if let Some(Overlay::OrchModelPicker {
                 orch_id,
@@ -6114,6 +6459,7 @@ impl App {
                 editing_hex,
                 editing_port,
                 custom_hex,
+                custom_hex_cursor,
                 error,
                 ..
             }) = self.overlay.as_mut()
@@ -6124,6 +6470,7 @@ impl App {
                 if custom_hex.is_empty() {
                     custom_hex.push('#');
                 }
+                *custom_hex_cursor = custom_hex.chars().count();
                 *error = None;
             }
         } else if token == "@settings:mcp-toggle" {
@@ -6152,6 +6499,8 @@ impl App {
                 selected,
                 editing_hex,
                 editing_port,
+                mcp_port_input,
+                mcp_port_cursor,
                 error,
                 ..
             }) = self.overlay.as_mut()
@@ -6159,6 +6508,7 @@ impl App {
                 *selected = ThemeAccentPreset::ALL.len() + 2;
                 *editing_hex = false;
                 *editing_port = true;
+                *mcp_port_cursor = mcp_port_input.chars().count();
                 *error = None;
             }
         } else if token == "@settings:plugins" {
@@ -6226,12 +6576,14 @@ impl App {
             if let Some(Overlay::FolderPicker {
                 creating_folder,
                 new_folder_name,
+                new_folder_name_cursor,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
                 *creating_folder = true;
                 new_folder_name.clear();
+                *new_folder_name_cursor = 0;
                 *error = None;
             }
         } else if token == "@fp:cancel" || token == "@tbed:cancel" {
@@ -6271,12 +6623,18 @@ impl App {
                 tone,
             )
         {
+            let label_cursor = label.chars().count();
+            let icon_input_cursor = icon_input.chars().count();
+            let command_cursor = command.chars().count();
             self.overlay = Some(Overlay::ToolbarEditor {
                 editing_id,
                 scope,
                 label,
+                label_cursor,
                 icon_input,
+                icon_input_cursor,
                 command,
+                command_cursor,
                 tone,
                 active_field: 1,
                 error: Some(err),
@@ -6288,7 +6646,8 @@ impl App {
         let pos = Position::new(mouse.column, mouse.row);
         if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
             if let Some(orch_id) = self.active_orchestration.clone() {
-                let is_comms = self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms);
+                let is_comms =
+                    self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms);
                 let cur = self.orch_scroll.get(&orch_id).copied().unwrap_or(0);
                 let next = if is_comms {
                     // Comms view scrolls upward from latest bottom (0).
@@ -6522,7 +6881,7 @@ impl App {
                 "agent_id": agent_id,
                 "selected": selected,
             }),
-            Some(Overlay::OrchEditGoal { orch_id, value }) => json!({
+            Some(Overlay::OrchEditGoal { orch_id, value, .. }) => json!({
                 "kind": "orch_edit_goal",
                 "orch_id": orch_id,
                 "value": value,
@@ -6571,7 +6930,9 @@ impl App {
                 "kind": "folder_picker",
                 "current_dir": current_dir.to_string_lossy(),
             }),
-            Some(Overlay::ProjectsList { selected, filter }) => json!({
+            Some(Overlay::ProjectsList {
+                selected, filter, ..
+            }) => json!({
                 "kind": "projects_list",
                 "selected": selected,
                 "filter": filter,
@@ -6760,10 +7121,7 @@ impl App {
         let mut status_tone = Tone::Muted;
         let center = if let Some(orch) = orch_view {
             let active_count = orch.stats.running + orch.stats.waiting;
-            status_text = format!(
-                "{}/{} active",
-                active_count, orch.stats.total_agents
-            );
+            status_text = format!("{}/{} active", active_count, orch.stats.total_agents);
             status_tone = if orch.stats.failed > 0 {
                 Tone::Danger
             } else if active_count > 0 {
@@ -6874,6 +7232,7 @@ impl App {
                         entries: &tab.terminal.transcript,
                         scroll: tab.scrollback,
                         input: &tab.terminal.acp_input,
+                        input_cursor: tab.terminal.acp_input_cursor,
                         pending_permissions,
                         session_id: tab.terminal.acp_session_id.as_deref(),
                     })
@@ -7084,34 +7443,35 @@ impl App {
             Some(Overlay::FolderPicker { current_dir, .. }) => display_path(current_dir),
             _ => String::new(),
         };
-        let plist_items_owned: Vec<(String, String, String, usize, usize, bool)> = match &self.overlay {
-            Some(Overlay::ProjectsList { filter, .. }) => self
-                .filtered_project_indices(filter)
-                .into_iter()
-                .map(|pi| {
-                    let p = &self.projects[pi];
-                    let orch_count = self
-                        .orchestrations
-                        .iter()
-                        .filter(|o| {
-                            std::fs::canonicalize(&o.cwd)
-                                .unwrap_or_else(|_| PathBuf::from(&o.cwd))
-                                .to_string_lossy()
-                                == p.path
-                        })
-                        .count();
-                    (
-                        p.id.clone(),
-                        p.name.clone(),
-                        display_path(Path::new(&p.path)),
-                        orch_count,
-                        p.toolbar.len(),
-                        p.hidden,
-                    )
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let plist_items_owned: Vec<(String, String, String, usize, usize, bool)> =
+            match &self.overlay {
+                Some(Overlay::ProjectsList { filter, .. }) => self
+                    .filtered_project_indices(filter)
+                    .into_iter()
+                    .map(|pi| {
+                        let p = &self.projects[pi];
+                        let orch_count = self
+                            .orchestrations
+                            .iter()
+                            .filter(|o| {
+                                std::fs::canonicalize(&o.cwd)
+                                    .unwrap_or_else(|_| PathBuf::from(&o.cwd))
+                                    .to_string_lossy()
+                                    == p.path
+                            })
+                            .count();
+                        (
+                            p.id.clone(),
+                            p.name.clone(),
+                            display_path(Path::new(&p.path)),
+                            orch_count,
+                            p.toolbar.len(),
+                            p.hidden,
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
         let plist_items: Vec<ProjectListItem<'_>> = plist_items_owned
             .iter()
             .map(|(id, name, path, oc, tc, hidden)| ProjectListItem {
@@ -7130,7 +7490,11 @@ impl App {
                 selected: *selected,
                 items: picker_items,
             }),
-            Some(Overlay::Rename { target, value }) => Some(OverlayModel::Rename {
+            Some(Overlay::Rename {
+                target,
+                value,
+                cursor,
+            }) => Some(OverlayModel::Rename {
                 heading: match target {
                     RenameTarget::Tab(_) => "Rename shell / tab",
                     RenameTarget::Orchestration(_) => "Rename orchestration",
@@ -7138,6 +7502,7 @@ impl App {
                 },
                 current_name: overlay_label_owned.as_str(),
                 value: value.as_str(),
+                cursor: *cursor,
             }),
             Some(Overlay::McpInfo) => Some(OverlayModel::McpInfo {
                 url: self.mcp_url.as_deref(),
@@ -7154,12 +7519,16 @@ impl App {
             Some(Overlay::NewOrchestration {
                 step,
                 name,
+                name_cursor,
                 goal,
+                goal_cursor,
                 error,
             }) => Some(OverlayModel::NewOrchestration {
                 step: *step,
                 name: name.as_str(),
+                name_cursor: *name_cursor,
                 goal: goal.as_str(),
+                goal_cursor: *goal_cursor,
                 error: error.as_deref(),
             }),
             Some(Overlay::OrchAddAgent { selected, .. }) => Some(OverlayModel::OrchAddAgent {
@@ -7172,7 +7541,9 @@ impl App {
                 custom_mode,
                 custom_field,
                 custom_title,
+                custom_title_cursor,
                 custom_instructions,
+                custom_instructions_cursor,
                 error,
                 ..
             }) => {
@@ -7187,7 +7558,9 @@ impl App {
                     custom_mode: *custom_mode,
                     custom_field: *custom_field,
                     custom_title: custom_title.as_str(),
+                    custom_title_cursor: *custom_title_cursor,
                     custom_instructions: custom_instructions.as_str(),
+                    custom_instructions_cursor: *custom_instructions_cursor,
                     error: error.as_deref(),
                 })
             }
@@ -7195,20 +7568,24 @@ impl App {
                 selected,
                 models,
                 filter,
+                filter_cursor,
                 source,
                 loading,
                 custom_mode,
                 custom_value,
+                custom_value_cursor,
                 ..
             }) => Some(OverlayModel::OrchModelPicker {
                 agent_label: overlay_label_owned.as_str(),
                 selected: *selected,
                 models: filter_model_list(models, filter),
                 filter: filter.as_str(),
+                filter_cursor: *filter_cursor,
                 source: source.as_str(),
                 loading: *loading,
                 custom_mode: *custom_mode,
                 custom_value: custom_value.as_str(),
+                custom_value_cursor: *custom_value_cursor,
             }),
             Some(Overlay::OrchEffortPicker { selected, .. }) => {
                 Some(OverlayModel::OrchEffortPicker {
@@ -7222,13 +7599,15 @@ impl App {
                     selected: *selected,
                 })
             }
-            Some(Overlay::OrchEditGoal { value, .. }) => Some(OverlayModel::OrchEditGoal {
+            Some(Overlay::OrchEditGoal { value, cursor, .. }) => Some(OverlayModel::OrchEditGoal {
                 orch_name: overlay_label_owned.as_str(),
                 value: value.as_str(),
+                cursor: *cursor,
             }),
             Some(Overlay::ConfirmDeleteOrchestration {
                 target,
                 confirm_input,
+                confirm_input_cursor,
                 error,
             }) => {
                 let (agent_count, running_count, is_legacy_task, is_project) = match target {
@@ -7265,6 +7644,7 @@ impl App {
                     is_legacy_task,
                     is_project,
                     confirm_input: confirm_input.as_str(),
+                    confirm_input_cursor: *confirm_input_cursor,
                     error: error.as_deref(),
                 })
             }
@@ -7283,8 +7663,10 @@ impl App {
             Some(Overlay::Settings {
                 selected,
                 custom_hex,
+                custom_hex_cursor,
                 editing_hex,
                 mcp_port_input,
+                mcp_port_cursor,
                 editing_port,
                 error,
             }) => Some(OverlayModel::Settings {
@@ -7292,10 +7674,12 @@ impl App {
                 config_path: settings_cfg_path_owned.as_str(),
                 accent: self.cfg.ui.accent.as_str(),
                 custom_hex: custom_hex.as_str(),
+                custom_hex_cursor: *custom_hex_cursor,
                 editing_hex: *editing_hex,
                 mcp_enabled: self.cfg.mcp.enabled,
                 mcp_host: self.cfg.mcp.host.as_str(),
                 mcp_port_input: mcp_port_input.as_str(),
+                mcp_port_cursor: *mcp_port_cursor,
                 editing_port: *editing_port,
                 mcp_active_url: self.mcp_url.as_deref(),
                 selected: *selected,
@@ -7309,6 +7693,7 @@ impl App {
                 show_hidden,
                 creating_folder,
                 new_folder_name,
+                new_folder_name_cursor,
                 error,
                 ..
             }) => Some(OverlayModel::FolderPicker {
@@ -7324,19 +7709,28 @@ impl App {
                 show_hidden: *show_hidden,
                 creating_folder: *creating_folder,
                 new_folder_name: new_folder_name.as_str(),
+                new_folder_name_cursor: *new_folder_name_cursor,
                 error: error.as_deref(),
             }),
-            Some(Overlay::ProjectsList { selected, filter }) => Some(OverlayModel::ProjectsList {
+            Some(Overlay::ProjectsList {
+                selected,
+                filter,
+                filter_cursor,
+            }) => Some(OverlayModel::ProjectsList {
                 items: plist_items,
                 selected: *selected,
                 filter: filter.as_str(),
+                filter_cursor: *filter_cursor,
             }),
             Some(Overlay::ToolbarEditor {
                 editing_id,
                 scope,
                 label,
+                label_cursor,
                 icon_input,
+                icon_input_cursor,
                 command,
+                command_cursor,
                 tone,
                 active_field,
                 error,
@@ -7344,8 +7738,11 @@ impl App {
                 is_edit: editing_id.is_some(),
                 scope: *scope,
                 label: label.as_str(),
+                label_cursor: *label_cursor,
                 icon_input: icon_input.as_str(),
+                icon_input_cursor: *icon_input_cursor,
                 command: command.as_str(),
+                command_cursor: *command_cursor,
                 tone: *tone,
                 active_field: *active_field,
                 error: error.as_deref(),
@@ -7364,7 +7761,9 @@ impl App {
                 Some(OverlayModel::NewThread(NewThreadModel {
                     step,
                     name: &state.name,
+                    name_cursor: state.name_cursor,
                     prompt: &state.prompt,
+                    prompt_cursor: state.prompt_cursor,
                     agent,
                     selected_agent: state.agent_idx,
                     items: picker_items,

@@ -21,11 +21,7 @@ pub struct PluginEntry {
 
 impl PluginEntry {
     pub fn check_installed(&self) -> bool {
-        binary_on_path(&self.binary)
-            || self
-                .alt_binary
-                .as_deref()
-                .is_some_and(binary_on_path)
+        binary_on_path(&self.binary) || self.alt_binary.as_deref().is_some_and(binary_on_path)
     }
 }
 

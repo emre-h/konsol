@@ -127,11 +127,8 @@ mod tests {
     #[test]
     fn renders_unicode_block_logo_and_wide_glyphs_without_gaps() {
         use std::num::NonZeroU16;
-        let mut parser = vt100::Parser::new(
-            NonZeroU16::new(4).unwrap(),
-            NonZeroU16::new(30).unwrap(),
-            0,
-        );
+        let mut parser =
+            vt100::Parser::new(NonZeroU16::new(4).unwrap(), NonZeroU16::new(30).unwrap(), 0);
         // Simulate OpenCode-style block-element logo followed by CJK wide glyph
         parser.process("█▀▀█ █▀▀█ █▀▀ █▀▀▄\r\n日本語OK".as_bytes());
         let area = Rect::new(0, 0, 30, 4);

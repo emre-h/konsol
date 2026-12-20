@@ -43,7 +43,8 @@ impl Theme {
         let accent = Color::Rgb(r, g, b);
         let accent_soft = Color::Rgb(r / 2, g / 2, b / 2);
         // Subtle selection background blending ~24% accent over dark surface (19, 24, 34).
-        let blend = |base: u8, top: u8| -> u8 { ((base as u16 * 76 + top as u16 * 24) / 100) as u8 };
+        let blend =
+            |base: u8, top: u8| -> u8 { ((base as u16 * 76 + top as u16 * 24) / 100) as u8 };
         let selection_bg = Color::Rgb(blend(19, r), blend(24, g), blend(34, b));
         Self {
             bg: Color::Rgb(13, 16, 23),

@@ -9,6 +9,7 @@ mod orchestration;
 mod plugins;
 mod projects;
 mod store;
+mod text_input;
 mod worktree;
 
 use std::io::{self, Write};
@@ -270,9 +271,15 @@ fn run_doctor() -> Result<()> {
         } else {
             let cmd = if command_on_path(&agent.command) {
                 agent.command.clone()
-            } else if name == "antigravity" && agent.command == "antigravity" && command_on_path("agy") {
+            } else if name == "antigravity"
+                && agent.command == "antigravity"
+                && command_on_path("agy")
+            {
                 "agy".to_string()
-            } else if name == "antigravity" && agent.command == "agy" && command_on_path("antigravity") {
+            } else if name == "antigravity"
+                && agent.command == "agy"
+                && command_on_path("antigravity")
+            {
                 "antigravity".to_string()
             } else {
                 agent.command.clone()
@@ -288,10 +295,7 @@ fn run_doctor() -> Result<()> {
                 } else {
                     format!(" {}", agent.acp_args.join(" "))
                 };
-                format!(
-                    "acp:{cmd}{args} ({})",
-                    if ok { "found" } else { "missing" }
-                )
+                format!("acp:{cmd}{args} ({})", if ok { "found" } else { "missing" })
             }
             _ => "acp:none".to_string(),
         };
@@ -446,6 +450,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let _guard = TerminalGuard;
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
         restore_terminal();
         previous_hook(info);
     }));
@@ -501,13 +506,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                         instance.url = None;
                         instance.port = None;
                         let _ = instance.write();
-                        app.on_mcp_server_restarted(
-                            true,
-                            port,
-                            None,
-                            None,
-                            Some(err.to_string()),
-                        );
+                        app.on_mcp_server_restarted(true, port, None, None, Some(err.to_string()));
                     }
                 }
             } else {

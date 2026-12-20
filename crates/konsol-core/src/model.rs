@@ -631,7 +631,13 @@ pub enum EffortLevel {
 }
 
 impl EffortLevel {
-    pub const ALL: [Self; 5] = [Self::Default, Self::Low, Self::Medium, Self::High, Self::Max];
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Max,
+    ];
 
     pub fn parse(input: &str) -> Option<Self> {
         match input.trim().to_ascii_lowercase().as_str() {
@@ -731,7 +737,7 @@ impl AgentAssignment {
     pub fn instructions(&self) -> &str {
         match self {
             Self::Lead => {
-                "Your assigned role is **Lead / Manager** (optional coordinator). Break down the orchestration goal, coordinate teammate agents through Konsol MCP (`task_list`, `task_send`, `delegate_task`, `task_wait`, `message_send`, `message_inbox`), inspect their work with `git_diff`, and synthesize or merge (`worktree_merge`) verified results cleanly. Avoid duplicating work already assigned to specialists."
+                "Your assigned role is **Lead / Manager** (optional coordinator). Break down the orchestration goal, coordinate teammate agents through Konsol MCP (`task_list`, `task_send`, `delegate_task`, `task_wait`, `orchestration_start_agent`, `message_send`, `message_inbox`), inspect their work with `git_diff`, and synthesize or merge (`worktree_merge`) verified results cleanly. Use `orchestration_start_agent` to start any stopped or not-yet-started roster specialist when needed. Avoid duplicating work already assigned to specialists."
             }
             Self::Implementation => {
                 "Your assigned role is **Implementation**. Implement the requested feature or changes cleanly in your workspace/worktree, follow existing codebase patterns, run relevant tests/checks, and report a structured summary via task_complete."
@@ -836,7 +842,9 @@ impl ToolbarButton {
             return Err("toolbar button label is too long (max 32 chars)".to_string());
         }
         if self.icon.len() > 2 {
-            return Err("toolbar button icon supports at most 2 art lines above the label".to_string());
+            return Err(
+                "toolbar button icon supports at most 2 art lines above the label".to_string(),
+            );
         }
         for line in &self.icon {
             if line.chars().count() > 20 {
@@ -1096,6 +1104,42 @@ pub struct OrchestrationAgent {
     pub added_at: String,
 }
 
+/// How an Orchestration room works.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationMode {
+    /// Every roster member is started independently (classic behavior).
+    #[default]
+    Parallel,
+    /// T3-style autonomous delegation: Start launches only the Lead agent,
+    /// which splits the goal and spawns child agents dynamically with
+    /// `delegate_task`. Other roster members act as optional specialists.
+    LeadDriven,
+}
+
+impl OrchestrationMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Parallel => "Parallel",
+            Self::LeadDriven => "Lead-driven",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Parallel => "parallel",
+            Self::LeadDriven => "lead_driven",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Parallel => Self::LeadDriven,
+            Self::LeadDriven => Self::Parallel,
+        }
+    }
+}
+
 /// A dedicated multi-agent Orchestration workspace (room/mission) with its own
 /// dashboard screen, live statistics, and configurable agent roster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1110,6 +1154,10 @@ pub struct Orchestration {
     pub created_epoch_secs: i64,
     #[serde(default)]
     pub agents: Vec<OrchestrationAgent>,
+    /// Work style of the room (`parallel` by default, `lead_driven` for the
+    /// T3-style autonomous lead workflow).
+    #[serde(default)]
+    pub mode: OrchestrationMode,
 }
 
 /// Role of an orchestrated agent task; determines default permissions and
@@ -1791,7 +1839,15 @@ mod tests {
 
     #[test]
     fn task_status_roundtrip() {
-        for s in ["queued", "starting", "working", "waiting", "done", "failed", "cancelled"] {
+        for s in [
+            "queued",
+            "starting",
+            "working",
+            "waiting",
+            "done",
+            "failed",
+            "cancelled",
+        ] {
             assert_eq!(TaskStatus::parse(s).unwrap().label(), s);
         }
     }

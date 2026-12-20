@@ -488,14 +488,29 @@ description = "Google Antigravity agent"
 "#;
         let mut cfg: Config = toml::from_str(legacy).unwrap();
         cfg.hydrate_builtin_agent_defaults();
-        assert_eq!(cfg.agents["opencode"].acp_command.as_deref(), Some("opencode"));
+        assert_eq!(
+            cfg.agents["opencode"].acp_command.as_deref(),
+            Some("opencode")
+        );
         assert_eq!(cfg.agents["opencode"].acp_args, vec!["acp"]);
-        assert_eq!(cfg.agents["opencode"].mcp_inject, McpInjectMode::OpenCodeEnv);
-        assert_eq!(cfg.agents["claude"].acp_command.as_deref(), Some("claude-agent-acp"));
+        assert_eq!(
+            cfg.agents["opencode"].mcp_inject,
+            McpInjectMode::OpenCodeEnv
+        );
+        assert_eq!(
+            cfg.agents["claude"].acp_command.as_deref(),
+            Some("claude-agent-acp")
+        );
         assert_eq!(cfg.agents["claude"].mcp_inject, McpInjectMode::ClaudeConfig);
-        assert_eq!(cfg.agents["codex"].acp_command.as_deref(), Some("codex-acp"));
+        assert_eq!(
+            cfg.agents["codex"].acp_command.as_deref(),
+            Some("codex-acp")
+        );
         assert_eq!(cfg.agents["codex"].mcp_inject, McpInjectMode::CodexFlag);
-        assert_eq!(cfg.agents["antigravity"].acp_command.as_deref(), Some("agy"));
+        assert_eq!(
+            cfg.agents["antigravity"].acp_command.as_deref(),
+            Some("agy")
+        );
         assert_eq!(cfg.agents["antigravity"].acp_args, vec!["acp"]);
         assert_eq!(
             cfg.agents["antigravity"].mcp_inject,

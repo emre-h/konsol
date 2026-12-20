@@ -458,11 +458,7 @@ impl AcpHandle {
         let mut child_guard = self.inner.child.lock().await;
         if let Some(child) = child_guard.as_mut() {
             let _ = child.kill().await;
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                child.wait(),
-            )
-            .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(300), child.wait()).await;
         }
     }
 
@@ -676,7 +672,12 @@ impl AcpHandle {
         if !has_method && has_id {
             // Response to one of our outgoing requests.
             if let Some(id) = msg["id"].as_u64() {
-                let tx = self.inner.pending.lock().ok().and_then(|mut m| m.remove(&id));
+                let tx = self
+                    .inner
+                    .pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.remove(&id));
                 if let Some(tx) = tx {
                     if let Some(err) = msg.get("error") {
                         let text = err
@@ -925,7 +926,10 @@ impl AcpHandle {
                     .get("line")
                     .and_then(Value::as_u64)
                     .map(|n| n.saturating_sub(1) as usize);
-                let limit = params.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
                 let out = match (line_start, limit) {
                     (None, None) => content,
                     (start, lim) => {
