@@ -15,19 +15,20 @@ mod worktree;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use crossterm::cursor::Show;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use futures::StreamExt;
 use konsol_acp::AcpEvent;
@@ -364,6 +365,7 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        DisableFocusChange,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
@@ -488,18 +490,26 @@ async fn run_tui(cli: Cli) -> Result<()> {
     // --- Enter the alternate screen ------------------------------------
     enable_raw_mode().context("failed to enable raw mode")?;
     let _guard = TerminalGuard;
+    let main_thread_id = std::thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        tracing::error!("panic: {info}");
-        restore_terminal();
-        previous_hook(info);
+        if std::thread::current().id() == main_thread_id {
+            // Only a main-thread panic should tear down the alternate screen;
+            // background reader/worker panics must not corrupt the live TUI.
+            tracing::error!("panic: {info}");
+            restore_terminal();
+            previous_hook(info);
+        } else {
+            tracing::error!("background thread panic (TUI left intact): {info}");
+        }
     }));
     let mut stdout = io::stdout();
     execute!(
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        EnableFocusChange
     )
     .context("failed to initialize the terminal")?;
     // Ask supporting terminals (kitty protocol: kitty, Ghostty, WezTerm,
@@ -524,6 +534,12 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
     let (mcp_restart_tx, mut mcp_restart_rx) = unbounded_channel::<McpRestartOutcome>();
     let mut mcp_restart_gen: u64 = 0;
+    let mut last_full_redraw = Instant::now();
+    let mut force_full_redraw = true;
+    // Terminal apps can lose/clear alternate-screen contents after sleep, lock,
+    // focus changes or renderer resets while ratatui still holds the previous
+    // frame buffer. Periodically forcing a full redraw (plus focus/mouse/resize
+    // triggers) heals the display instead of leaving only sparse diff patches.
 
     loop {
         if let Some((enabled, host, port)) = app.pending_mcp_restart.take() {
@@ -584,9 +600,26 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 }
             });
         }
-        if app.needs_draw {
+        let periodic_full_redraw = last_full_redraw.elapsed() >= Duration::from_secs(2);
+        let full_redraw = force_full_redraw || periodic_full_redraw;
+        if app.needs_draw || full_redraw {
             app.needs_draw = false;
-            if let Err(err) = app.draw(&mut terminal) {
+            if full_redraw {
+                force_full_redraw = false;
+                last_full_redraw = Instant::now();
+                // Keep clear + full frame atomic on terminals that support
+                // synchronized updates (Ghostty, kitty, WezTerm, iTerm2...).
+                let _ = execute!(io::stdout(), BeginSynchronizedUpdate);
+                if let Ok(size) = terminal.size() {
+                    let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                    let _ = terminal.resize(area);
+                }
+            }
+            let draw_result = app.draw(&mut terminal);
+            if full_redraw {
+                let _ = execute!(io::stdout(), EndSynchronizedUpdate);
+            }
+            if let Err(err) = draw_result {
                 tracing::error!("draw failed: {err:#}");
                 return Err(err).context("failed to draw the TUI");
             }
@@ -660,9 +693,27 @@ async fn run_tui(cli: Cli) -> Result<()> {
             }
             Some(event) = events.next() => {
                 match event {
+                    Ok(crossterm::event::Event::FocusGained) => {
+                        force_full_redraw = true;
+                        app.needs_draw = true;
+                    }
+                    Ok(crossterm::event::Event::Resize(cols, rows)) => {
+                        force_full_redraw = true;
+                        app.handle_event(crossterm::event::Event::Resize(cols, rows));
+                        app.drain_pending().await;
+                        app.needs_draw = true;
+                    }
                     Ok(event) => {
+                        let mouse_trigger = matches!(
+                            &event,
+                            crossterm::event::Event::Mouse(m)
+                                if !matches!(m.kind, crossterm::event::MouseEventKind::Moved)
+                        );
                         app.handle_event(event);
                         app.drain_pending().await;
+                        if mouse_trigger {
+                            force_full_redraw = true;
+                        }
                         app.needs_draw = true;
                     }
                     Err(err) => tracing::warn!("terminal event error: {err}"),
