@@ -406,6 +406,7 @@ impl App {
         self.sort_projects_by_recent();
         self.active_orchestration = None;
         self.active_project = Some(project_id.to_string());
+        self.toolbar_general = false;
         self.focus = Focus::Center;
         self.project_scroll
             .entry(project_id.to_string())
@@ -845,7 +846,7 @@ impl App {
     // ------------------------------------------------------------------
 
     pub fn build_toolbar_view(&self) -> ToolbarView<'_> {
-        let proj_idx = self.current_project_index();
+        let proj_idx = self.toolbar_project_index();
         let project_name = proj_idx.map(|i| self.projects[i].name.as_str());
         let mut buttons = Vec::new();
         if let Some(pi) = proj_idx {
@@ -905,7 +906,7 @@ impl App {
                 true
             }
             ToolbarScope::Project => {
-                let Some(pi) = self.current_project_index() else {
+                let Some(pi) = self.toolbar_project_index() else {
                     return false;
                 };
                 let Some(from) = self.projects[pi].toolbar.iter().position(|b| b.id == id) else {
@@ -932,7 +933,7 @@ impl App {
         match scope {
             ToolbarScope::Global => self.global_toolbar.iter().map(|b| b.id.clone()).collect(),
             ToolbarScope::Project => self
-                .current_project_index()
+                .toolbar_project_index()
                 .map(|pi| {
                     self.projects[pi]
                         .toolbar
@@ -944,10 +945,103 @@ impl App {
         }
     }
 
+    /// Project index that owns the Action Ribbon right now. Honors the
+    /// explicit General override selected from the scope chip.
+    pub fn toolbar_project_index(&self) -> Option<usize> {
+        if self.toolbar_general {
+            return None;
+        }
+        self.current_project_index()
+    }
+
+    /// Open the Action Bar scope picker listing General plus every project.
+    pub fn open_toolbar_scope_picker(&mut self) {
+        let active_pi = self.toolbar_project_index();
+        let active_pid = active_pi.map(|i| self.projects[i].id.clone());
+        let mut items = Vec::new();
+        let global_count = self.global_toolbar.len();
+        items.push(crate::app::ToolbarScopeChoice {
+            project_id: None,
+            label: "General".to_string(),
+            detail: format!(
+                "Global action bar · {global_count} button{}",
+                if global_count == 1 { "" } else { "s" }
+            ),
+            active: active_pi.is_none(),
+        });
+        for p in &self.projects {
+            let count = p.toolbar.len();
+            items.push(crate::app::ToolbarScopeChoice {
+                project_id: Some(p.id.clone()),
+                label: p.name.clone(),
+                detail: format!(
+                    "{count} project action button{} · {}",
+                    if count == 1 { "" } else { "s" },
+                    display_path(Path::new(&p.path))
+                ),
+                active: active_pid.as_deref() == Some(p.id.as_str()),
+            });
+        }
+        let selected = items.iter().position(|it| it.active).unwrap_or(0);
+        self.overlay = Some(Overlay::ToolbarScopePicker { selected, items });
+        self.needs_draw = true;
+    }
+
+    /// Switch the Action Ribbon to General (None) or a specific project.
+    pub fn apply_toolbar_scope(&mut self, project_id: Option<String>) {
+        match project_id {
+            Some(pid) => {
+                self.toolbar_general = false;
+                self.toolbar_drag = None;
+                if let Some(name) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name.clone())
+                {
+                    self.select_project(&pid);
+                    self.toast(format!("Action bar scope: project '{name}'"), Tone::Info);
+                } else {
+                    self.toast("Project not found for action bar scope", Tone::Warning);
+                }
+            }
+            None => {
+                self.toolbar_general = true;
+                self.toolbar_drag = None;
+                self.active_project = None;
+                self.active_orchestration = None;
+                self.needs_draw = true;
+                self.toast("Action bar scope: General", Tone::Info);
+            }
+        }
+        self.persist_state(None, None);
+    }
+
+    /// Remove a ribbon button from edit mode (the per-button × control).
+    pub fn delete_toolbar_button_from_ribbon(&mut self, scope: ToolbarScope, id: &str) {
+        let cwd = match scope {
+            ToolbarScope::Global => None,
+            ToolbarScope::Project => self
+                .toolbar_project_index()
+                .map(|pi| self.projects[pi].path.clone())
+                .or_else(|| Some(self.active_workspace_dir().to_string_lossy().into_owned())),
+        };
+        if let Err(err) = self.cmd_toolbar_remove_button(scope, cwd.as_deref(), id) {
+            self.toast(err.0, Tone::Danger);
+        }
+        if let Some(drag) = &self.toolbar_drag
+            && drag.scope == scope
+            && drag.id == id
+        {
+            self.toolbar_drag = None;
+        }
+        self.needs_draw = true;
+    }
+
     pub fn open_toolbar_editor(&mut self, scope: ToolbarScope, edit_id: Option<&str>) {
         let existing = edit_id.and_then(|id| match scope {
             ToolbarScope::Global => self.global_toolbar.iter().find(|b| b.id == id).cloned(),
-            ToolbarScope::Project => self.current_project_index().and_then(|pi| {
+            ToolbarScope::Project => self.toolbar_project_index().and_then(|pi| {
                 self.projects[pi]
                     .toolbar
                     .iter()
@@ -1027,9 +1121,10 @@ impl App {
             .map(str::to_string)
             .collect();
         let scope_cwd = match scope {
-            ToolbarScope::Project => {
-                Some(self.active_workspace_dir().to_string_lossy().into_owned())
-            }
+            ToolbarScope::Project => self
+                .toolbar_project_index()
+                .map(|pi| self.projects[pi].path.clone())
+                .or_else(|| Some(self.active_workspace_dir().to_string_lossy().into_owned())),
             ToolbarScope::Global => None,
         };
         let description_text = command.clone();
@@ -1155,7 +1250,7 @@ impl App {
     pub fn invoke_toolbar_button(&mut self, scope: ToolbarScope, id: &str) {
         let btn = match scope {
             ToolbarScope::Global => self.global_toolbar.iter().find(|b| b.id == id).cloned(),
-            ToolbarScope::Project => self.current_project_index().and_then(|pi| {
+            ToolbarScope::Project => self.toolbar_project_index().and_then(|pi| {
                 self.projects[pi]
                     .toolbar
                     .iter()

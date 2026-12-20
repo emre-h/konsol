@@ -9673,4 +9673,420 @@ for line in sys.stdin:
         assert!(!h.app.toolbar_edit_mode);
         h.app.shutdown_all().await;
     }
+    #[tokio::test]
+    async fn action_bar_scope_chip_switches_general_and_project_with_persisted_customization() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(tmp.path());
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store.clone());
+        for (id, label) in [("a", "Alpha"), ("b", "Beta")] {
+            h.app
+                .execute_command(AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Global,
+                    cwd: None,
+                    button: ToolbarButton {
+                        id: id.into(),
+                        label: label.into(),
+                        icon: vec![">_".into()],
+                        description: None,
+                        tone: Tone::Info,
+                        action: ActionSpec::Notify {
+                            message: label.into(),
+                            level: None,
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let pdir = tmp.path().join("alpha");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let pid = h.app.ensure_project_for_path(&pdir, true);
+        h.app.select_project(&pid);
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Project,
+                cwd: Some(pdir.to_string_lossy().into_owned()),
+                button: ToolbarButton {
+                    id: "p1".into(),
+                    label: "Project One".into(),
+                    icon: vec!["▶".into()],
+                    description: None,
+                    tone: Tone::Success,
+                    action: ActionSpec::Notify {
+                        message: "project-one".into(),
+                        level: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let row_text = |terminal: &Terminal<TestBackend>, y: u16| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        };
+        let ctx_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:context")
+            .map(|(r, _)| *r)
+            .expect("scope chip clickable at start of action bar");
+        assert!(
+            row_text(&terminal, ctx_rect.y).contains("Project: alpha"),
+            "scope chip names the active project"
+        );
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tb:project:p1")
+        );
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tb:global:a")
+        );
+
+        // Click the scope chip -> picker overlay with General + projects.
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ctx_rect.x + 1,
+            row: ctx_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ToolbarScopePicker { .. })
+        ));
+        h.app.draw(&mut terminal).unwrap();
+        let general_row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tbscope:0")
+            .map(|(r, _)| *r)
+            .expect("General row clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: general_row.x + 1,
+            row: general_row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.toolbar_general, "choosing General pins global scope");
+        assert!(h.app.active_project.is_none());
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .all(|(_, tok)| tok != "@tb:project:p1")
+        );
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tb:global:a")
+        );
+        let ctx_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:context")
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert!(
+            row_text(&terminal, ctx_rect.y).contains("General"),
+            "scope chip switches to General"
+        );
+
+        // Open scope picker again and switch back to the project.
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ctx_rect.x + 1,
+            row: ctx_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.draw(&mut terminal).unwrap();
+        let project_idx = match &h.app.overlay {
+            Some(Overlay::ToolbarScopePicker { items, .. }) => items
+                .iter()
+                .position(|it| it.project_id.as_deref() == Some(pid.as_str()))
+                .expect("project listed in scope picker"),
+            _ => panic!("scope picker overlay missing"),
+        };
+        let project_row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == &format!("@tbscope:{project_idx}"))
+            .map(|(r, _)| *r)
+            .expect("project row clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: project_row.x + 1,
+            row: project_row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.toolbar_general);
+        assert_eq!(h.app.active_project.as_deref(), Some(pid.as_str()));
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tb:project:p1")
+        );
+
+        // "+" in project scope opens a project-scoped editor; saving persists
+        // to that project's stored toolbar file.
+        let add_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:add")
+            .map(|(r, _)| *r)
+            .expect("add action chip");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: add_rect.x + 1,
+            row: add_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            matches!(
+                h.app.overlay,
+                Some(Overlay::ToolbarEditor {
+                    scope: ToolbarScope::Project,
+                    editing_id: None,
+                    ..
+                })
+            ),
+            "add button in project scope edits the project toolbar"
+        );
+        h.app.overlay = None;
+        h.app
+            .save_toolbar_editor(
+                None,
+                ToolbarScope::Project,
+                "Deploy".into(),
+                "▶".into(),
+                "echo deploy".into(),
+                Tone::Success,
+                None,
+            )
+            .unwrap();
+        let saved_project = store
+            .load_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pid)
+            .expect("project persisted");
+        assert!(
+            saved_project.toolbar.iter().any(|b| b.label == "Deploy"),
+            "project action button saved to project store"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn action_bar_edit_mode_esc_and_x_delete_persist() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(tmp.path());
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store.clone());
+        for (id, label) in [("a", "Alpha"), ("b", "Beta")] {
+            h.app
+                .execute_command(AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Global,
+                    cwd: None,
+                    button: ToolbarButton {
+                        id: id.into(),
+                        label: label.into(),
+                        icon: vec![">_".into()],
+                        description: None,
+                        tone: Tone::Info,
+                        action: ActionSpec::Notify {
+                            message: label.into(),
+                            level: None,
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let pdir = tmp.path().join("beta-proj");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let pid = h.app.ensure_project_for_path(&pdir, true);
+        h.app.select_project(&pid);
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Project,
+                cwd: Some(pdir.to_string_lossy().into_owned()),
+                button: ToolbarButton {
+                    id: "p1".into(),
+                    label: "Project One".into(),
+                    icon: vec!["▶".into()],
+                    description: None,
+                    tone: Tone::Success,
+                    action: ActionSpec::Notify {
+                        message: "project-one".into(),
+                        level: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let edit_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:edit")
+            .map(|(r, _)| *r)
+            .expect("edit icon hit");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: edit_rect.x + 1,
+            row: edit_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.toolbar_edit_mode);
+        h.app.draw(&mut terminal).unwrap();
+        let del_global = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:del:global:a")
+            .map(|(r, _)| *r)
+            .expect("per-button × delete control for global button");
+        let del_project = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:del:project:p1")
+            .map(|(r, _)| *r)
+            .expect("per-button × delete control for project button");
+        // Delete global Alpha via × in edit mode.
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: del_global.x,
+            row: del_global.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app
+                .global_toolbar
+                .iter()
+                .all(|b| b.id != "a" && b.id != "del:global:a")
+        );
+        assert!(h.app.global_toolbar.iter().any(|b| b.id == "b"));
+        assert!(h.app.toolbar_edit_mode, "delete keeps edit mode active");
+        let saved_global = store.load_global_toolbar().unwrap().unwrap();
+        assert!(saved_global.iter().all(|b| b.id != "a"));
+        assert!(saved_global.iter().any(|b| b.id == "b"));
+        // Delete project button via × in edit mode.
+        h.app.draw(&mut terminal).unwrap();
+        let del_project2 = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:del:project:p1")
+            .map(|(r, _)| *r)
+            .unwrap_or(del_project);
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: del_project2.x,
+            row: del_project2.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app
+                .projects
+                .iter()
+                .find(|p| p.id == pid)
+                .unwrap()
+                .toolbar
+                .is_empty(),
+            "project button removed from ribbon"
+        );
+        let saved_project = store
+            .load_projects()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pid)
+            .unwrap();
+        assert!(
+            saved_project.toolbar.is_empty(),
+            "project button deletion persisted to project store"
+        );
+
+        // Esc leaves edit mode and restores normal click-to-invoke behavior.
+        h.app.draw(&mut terminal).unwrap();
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!h.app.toolbar_edit_mode, "Esc exits edit mode");
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .all(|(_, tok)| !tok.starts_with("@tb:del:")),
+            "delete controls disappear outside edit mode"
+        );
+        let btn_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:global:b")
+            .map(|(r, _)| *r)
+            .expect("remaining global button clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: btn_rect.x + 1,
+            row: btn_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app.toasts.iter().any(|t| t.message.contains("Beta")),
+            "normal click still invokes the button action after leaving edit mode"
+        );
+        h.app.shutdown_all().await;
+    }
 }

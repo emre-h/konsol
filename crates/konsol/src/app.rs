@@ -21,7 +21,8 @@ use konsol_ui::Theme;
 use konsol_ui::model::{
     AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, FolderEntryView, NavModel,
     NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel,
-    PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection, UiHits,
+    PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
+    ToolbarScopeOption, UiHits,
 };
 use ratatui::Frame;
 use ratatui::Terminal;
@@ -318,6 +319,10 @@ pub enum Overlay {
         filter: String,
         filter_cursor: usize,
     },
+    ToolbarScopePicker {
+        selected: usize,
+        items: Vec<ToolbarScopeChoice>,
+    },
     ToolbarEditor {
         editing_id: Option<String>,
         scope: ToolbarScope,
@@ -338,6 +343,15 @@ pub enum Overlay {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
     },
+}
+
+/// One selectable Action Bar scope (General or a project) in the scope picker.
+#[derive(Debug, Clone)]
+pub struct ToolbarScopeChoice {
+    pub project_id: Option<String>,
+    pub label: String,
+    pub detail: String,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -444,6 +458,7 @@ enum OverlayAction {
     ToggleAutoMode,
     ChooseProjectFolder(PathBuf),
     SelectProjectById(String),
+    SelectToolbarScope(Option<String>),
     OpenFolderPickerFromList,
     SaveToolbarButton {
         editing_id: Option<String>,
@@ -469,6 +484,9 @@ pub struct App {
     /// become drag-reorderable and a plain click opens the button editor.
     pub toolbar_edit_mode: bool,
     pub toolbar_drag: Option<ToolbarDrag>,
+    /// When true the Action Ribbon is pinned to the General (global) scope
+    /// even if the active workspace belongs to a project.
+    pub toolbar_general: bool,
     /// Left menu collapsed state (toggled by the top-bar ◀/▶ button).
     pub left_collapsed: bool,
     /// Active mouse drag resizing the left menu: (start column, start width).
@@ -559,6 +577,7 @@ impl App {
             zoom: false,
             toolbar_edit_mode: false,
             toolbar_drag: None,
+            toolbar_general: false,
             left_collapsed: false,
             resizing_left: None,
             prefix: false,
@@ -1876,7 +1895,7 @@ impl App {
         self.needs_draw = true;
         if self.toolbar_edit_mode {
             self.toast(
-                "Action bar edit mode: drag buttons to reorder, click one to edit",
+                "Action bar edit mode: drag to reorder · × delete · click to edit · Esc exit",
                 Tone::Info,
             );
         } else {
@@ -4135,6 +4154,13 @@ impl App {
             self.handle_overlay_key(key);
             return;
         }
+        if key.code == KeyCode::Esc && self.toolbar_edit_mode {
+            self.toolbar_edit_mode = false;
+            self.toolbar_drag = None;
+            self.needs_draw = true;
+            self.toast("Action bar edit mode off", Tone::Muted);
+            return;
+        }
         if self.prefix {
             self.prefix = false;
             self.handle_prefix_key(key);
@@ -5541,6 +5567,23 @@ impl App {
                     _ => {}
                 }
             }
+            Overlay::ToolbarScopePicker { selected, items } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < items.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = items.get(*selected) {
+                        action = Some(OverlayAction::SelectToolbarScope(item.project_id.clone()));
+                    }
+                }
+                _ => {}
+            },
             Overlay::ToolbarEditor {
                 editing_id,
                 scope,
@@ -5821,6 +5864,10 @@ impl App {
             Some(OverlayAction::SelectProjectById(pid)) => {
                 self.overlay = None;
                 self.select_project(&pid);
+            }
+            Some(OverlayAction::SelectToolbarScope(project_id)) => {
+                self.overlay = None;
+                self.apply_toolbar_scope(project_id);
             }
             Some(OverlayAction::OpenFolderPickerFromList) => {
                 self.open_folder_picker(None);
@@ -6235,15 +6282,23 @@ impl App {
                     .find(|(rect, _)| rect.contains(pos))
                 {
                     let tok = tok.clone();
-                    if tok == "@tb:edit" {
+                    if tok == "@tb:context" {
+                        self.open_toolbar_scope_picker();
+                    } else if tok == "@tb:edit" {
                         self.toggle_toolbar_edit_mode();
                     } else if tok == "@tb:add" {
-                        let scope = if self.current_project_index().is_some() {
+                        let scope = if self.toolbar_project_index().is_some() {
                             ToolbarScope::Project
                         } else {
                             ToolbarScope::Global
                         };
                         self.open_toolbar_editor(scope, None);
+                    } else if let Some(rest) = tok.strip_prefix("@tb:del:") {
+                        if let Some((scope_s, id)) = rest.split_once(':')
+                            && let Some(scope) = ToolbarScope::parse(scope_s)
+                        {
+                            self.delete_toolbar_button_from_ribbon(scope, id);
+                        }
                     } else if let Some(rest) = tok.strip_prefix("@tb:")
                         && let Some((scope_s, id)) = rest.split_once(':')
                         && let Some(scope) = ToolbarScope::parse(scope_s)
@@ -6475,6 +6530,14 @@ impl App {
                     *selected = selected.saturating_sub(step);
                 } else {
                     *selected = (*selected + step).min(max_idx);
+                }
+            }
+            Overlay::ToolbarScopePicker { selected, items } => {
+                let max_idx = items.len().saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
                 }
             }
             Overlay::ProjectsList {
@@ -6891,6 +6954,19 @@ impl App {
                 self.overlay = None;
                 self.select_project(&pid);
             }
+        } else if let Some(idx) = token
+            .strip_prefix("@tbscope:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let pid = if let Some(Overlay::ToolbarScopePicker { items, .. }) = &self.overlay {
+                items.get(idx).map(|it| it.project_id.clone())
+            } else {
+                None
+            };
+            if let Some(pid) = pid {
+                self.overlay = None;
+                self.apply_toolbar_scope(pid);
+            }
         } else if token == "@tbed:save"
             && let Some(Overlay::ToolbarEditor {
                 editing_id,
@@ -7236,6 +7312,10 @@ impl App {
                 "kind": "projects_list",
                 "selected": selected,
                 "filter": filter,
+            }),
+            Some(Overlay::ToolbarScopePicker { selected, .. }) => json!({
+                "kind": "toolbar_scope_picker",
+                "selected": selected,
             }),
             Some(Overlay::ToolbarEditor { scope, label, .. }) => json!({
                 "kind": "toolbar_editor",
@@ -8023,6 +8103,19 @@ impl App {
                 filter: filter.as_str(),
                 filter_cursor: *filter_cursor,
             }),
+            Some(Overlay::ToolbarScopePicker { selected, items }) => {
+                Some(OverlayModel::ToolbarScopePicker {
+                    selected: *selected,
+                    items: items
+                        .iter()
+                        .map(|item| ToolbarScopeOption {
+                            label: item.label.clone(),
+                            detail: item.detail.clone(),
+                            active: item.active,
+                        })
+                        .collect(),
+                })
+            }
             Some(Overlay::ToolbarEditor {
                 editing_id,
                 original_action: _,
@@ -8130,6 +8223,9 @@ impl App {
                 }
                 Some(Overlay::ProjectsList { .. }) => {
                     "Type to filter · ↑↓ select · Enter open project · Esc close"
+                }
+                Some(Overlay::ToolbarScopePicker { .. }) => {
+                    "↑↓ choose scope · Enter switch General/project · Esc cancel"
                 }
                 Some(Overlay::ToolbarEditor { .. }) => {
                     "Tab switch field · Space toggle Scope/Tone · Enter save · Esc cancel"

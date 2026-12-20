@@ -602,7 +602,34 @@ fn render_toolbar(
         hits.toolbar_hits.push((add_rect, "@tb:add".to_string()));
     }
 
+    // Left-aligned scope chip: shows whether the ribbon is General or tied to
+    // a project. Clicking opens the scope/project picker overlay.
+    let scope_text = match toolbar.project_name {
+        Some(p) => format!(" ▸ Project: {} ", ellipsize(p, 22)),
+        None => " ▸ General ".to_string(),
+    };
+    let scope_w = str_width(&scope_text) as u16;
     let mut x = area.x + 1;
+    if scope_w > 0 && x + scope_w < area.right().saturating_sub(10) {
+        let scope_y = area.y + area.height / 2;
+        let scope_rect = Rect::new(x, scope_y, scope_w, 1);
+        buf.set_style(
+            scope_rect,
+            Style::new().bg(theme.surface_alt).fg(theme.info),
+        );
+        buf.set_line(
+            x,
+            scope_y,
+            &Line::from(Span::styled(
+                scope_text,
+                Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+            )),
+            scope_w,
+        );
+        hits.toolbar_hits
+            .push((scope_rect, "@tb:context".to_string()));
+        x = x.saturating_add(scope_w + 1);
+    }
     if toolbar.buttons.is_empty() {
         let ctx = match toolbar.project_name {
             Some(p) => {
@@ -626,18 +653,36 @@ fn render_toolbar(
     if !toolbar.multiline || area.height < 3 {
         for btn in &toolbar.buttons {
             let glyph = btn.icon.first().map(String::as_str).unwrap_or("");
-            let mut text = if glyph.is_empty() {
+            let base_text = if glyph.is_empty() {
                 format!(" {} ", btn.label)
             } else {
                 format!(" {glyph} {} ", btn.label)
             };
-            if toolbar.edit_mode {
-                text = format!("⠿{text}");
-            }
-            let w = (str_width(&text) as u16).min(limit_x.saturating_sub(x));
-            if w < 3 {
-                break;
-            }
+            let avail = limit_x.saturating_sub(x);
+            let (text, w) = if toolbar.edit_mode {
+                let prefix = "⠿";
+                let suffix = "× ";
+                let extra = (str_width(prefix) + str_width(suffix)) as u16;
+                let total = str_width(&base_text) as u16 + extra;
+                let raw_w = total.min(avail);
+                if raw_w < 5 {
+                    break;
+                }
+                let shown = if total <= raw_w {
+                    format!("{prefix}{base_text}{suffix}")
+                } else {
+                    let keep = raw_w.saturating_sub(extra) as usize;
+                    format!("{prefix}{}{suffix}", ellipsize(&base_text, keep))
+                };
+                let shown_w = (str_width(&shown) as u16).min(raw_w);
+                (shown, shown_w)
+            } else {
+                let raw_w = (str_width(&base_text) as u16).min(avail);
+                if raw_w < 3 {
+                    break;
+                }
+                (base_text, raw_w)
+            };
             let rect = Rect::new(x, area.y, w, 1);
             let fg = if toolbar.edit_mode {
                 theme.bright
@@ -659,8 +704,21 @@ fn render_toolbar(
                 )),
                 w,
             );
-            hits.toolbar_hits
-                .push((rect, format!("@tb:{}:{}", btn.scope.as_str(), btn.id)));
+            let main_w = if toolbar.edit_mode {
+                w.saturating_sub(2).max(1)
+            } else {
+                w
+            };
+            if toolbar.edit_mode {
+                hits.toolbar_hits.push((
+                    Rect::new(x + w.saturating_sub(2), area.y, 2.min(w), 1),
+                    format!("@tb:del:{}:{}", btn.scope.as_str(), btn.id),
+                ));
+            }
+            hits.toolbar_hits.push((
+                Rect::new(x, area.y, main_w, 1),
+                format!("@tb:{}:{}", btn.scope.as_str(), btn.id),
+            ));
             x = x.saturating_add(w + 1);
         }
     } else {
@@ -741,6 +799,25 @@ fn render_toolbar(
                     )),
                     tile_w,
                 );
+            }
+            if toolbar.edit_mode {
+                let close_x = x + tile_w.saturating_sub(2);
+                buf.set_line(
+                    close_x,
+                    area.y,
+                    &Line::from(Span::styled(
+                        "× ",
+                        Style::new()
+                            .fg(theme.danger)
+                            .bg(theme.selection_bg)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    2.min(tile_w),
+                );
+                hits.toolbar_hits.push((
+                    Rect::new(close_x, area.y, 2.min(tile_w), 1),
+                    format!("@tb:del:{}:{}", btn.scope.as_str(), btn.id),
+                ));
             }
             hits.toolbar_hits
                 .push((rect, format!("@tb:{}:{}", btn.scope.as_str(), btn.id)));
@@ -3915,6 +3992,43 @@ fn render_overlay(
             ]));
             ("All Projects", 80, lines)
         }
+        OverlayModel::ToolbarScopePicker { selected, items } => {
+            let mut lines = vec![
+                plain_line(
+                    "Choose which Action Bar scope to view and customize:",
+                    Style::new().fg(theme.muted),
+                ),
+                Line::default(),
+            ];
+            for (i, item) in items.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let active_mark = if item.active { "  (current)" } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{}", item.label),
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{active_mark}  ·  {}", item.detail),
+                        Style::new().fg(theme.dim),
+                    ),
+                ]));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓ choose · Enter switch scope · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            ("Action Bar Scope", 88, lines)
+        }
         OverlayModel::ToolbarEditor {
             is_edit,
             scope,
@@ -4432,6 +4546,17 @@ fn render_overlay(
                 ));
             }
         }
+        OverlayModel::ToolbarScopePicker { items, .. } => {
+            for i in 0..items.len() {
+                let row = (2 + i) as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@tbscope:{i}"),
+                    ));
+                }
+            }
+        }
         OverlayModel::ToolbarEditor { error, .. } => {
             let err_rows = usize::from(error.is_some());
             let btn_row = (13 + err_rows) as u16;
@@ -4709,7 +4834,7 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
         ),
         (
             "Action bar ✎",
-            "Toggle edit mode · drag buttons to reorder · click a button to edit it",
+            "Edit mode: drag reorder · × delete · click edit · Esc exit · ▸ scope switches General/project",
         ),
         ("SIDEBARS", ""),
         ("↑↓ or j k · Enter", "Select and open a tab, task or action"),

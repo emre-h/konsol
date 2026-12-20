@@ -259,6 +259,13 @@ pub struct ToolbarView<'a> {
     pub edit_mode: bool,
 }
 
+/// One row in the Action Bar scope picker overlay (General or a project).
+pub struct ToolbarScopeOption {
+    pub label: String,
+    pub detail: String,
+    pub active: bool,
+}
+
 /// Summary row for one Orchestration inside a Project Overview screen.
 pub struct ProjectOrchSummary<'a> {
     pub orch_id: &'a str,
@@ -513,6 +520,10 @@ pub enum OverlayModel<'a> {
         tone: Tone,
         active_field: usize,
         error: Option<&'a str>,
+    },
+    ToolbarScopePicker {
+        selected: usize,
+        items: Vec<ToolbarScopeOption>,
     },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
