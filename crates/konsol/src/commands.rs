@@ -492,6 +492,9 @@ impl App {
             AppCommand::UiSetPanelTitle { tab, side, title } => {
                 self.cmd_ui_set_panel_title(tab, side, title)
             }
+            AppCommand::UiRegisterDialog { dialog } => self.cmd_ui_register_dialog(dialog),
+            AppCommand::UiRemoveDialog { dialog_id } => self.cmd_ui_remove_dialog(&dialog_id),
+            AppCommand::UiOpenDialog { dialog_id } => self.cmd_ui_open_dialog(&dialog_id),
             AppCommand::ActionInvoke { action_id } => {
                 Box::pin(self.invoke_action_async_as(caller.clone(), &action_id)).await
             }
@@ -2028,6 +2031,27 @@ impl App {
             }
         }
         out
+    }
+
+    /// Stop a task and close its tab from the Deployed Tasks UI.
+    pub fn stop_task_from_manager(&mut self, task_id: &str) {
+        let title = self
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| task_id.to_string());
+        match self.cmd_task_cancel(task_id, true, true) {
+            Ok(_) => {
+                self.toast(
+                    format!("Stopped task '{title}' and closed its tab"),
+                    Tone::Warning,
+                );
+                self.request_system_stats();
+            }
+            Err(err) => self.toast(err.to_string(), Tone::Danger),
+        }
+        self.needs_draw = true;
     }
 
     fn cmd_task_cancel(&mut self, task_ref: &str, close_tab: bool, cascade: bool) -> CommandResult {
@@ -6999,19 +7023,14 @@ time.sleep(2)
         let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
         let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
 
-        // 1. Top-right Plugins button opens the ACP adapters overlay.
+        // 1. ACP adapters overlay (top-bar Plugins button was removed; it is
+        // reached from Settings or directly).
         h.app.draw(&mut terminal).unwrap();
-        let plugins_rect = h
-            .app
-            .hits
-            .plugins
-            .expect("top-right Plugins button must be rendered");
-        h.app.handle_event(Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: plugins_rect.x + 1,
-            row: plugins_rect.y,
-            modifiers: KeyModifiers::NONE,
-        }));
+        assert!(
+            h.app.hits.plugins.is_none(),
+            "Plugins button must not be rendered in the top bar"
+        );
+        h.app.open_plugins();
         assert!(matches!(
             h.app.overlay,
             Some(Overlay::Plugins { selected: 0 })
@@ -7446,6 +7465,7 @@ time.sleep(2)
                     icon: vec!["▶".into()],
                     description: Some("notify ping".into()),
                     tone: Tone::Info,
+                    icon_only: false,
                     action: ActionSpec::Notify {
                         message: "toolbar-ping-ok".into(),
                         level: Some(Tone::Success),
@@ -7475,6 +7495,7 @@ time.sleep(2)
                     icon: vec!["╭─▶─╮".into(), "╰───╯".into()],
                     description: Some("run dev server".into()),
                     tone: Tone::Success,
+                    icon_only: false,
                     action: ActionSpec::Notify {
                         message: "ran-custom-tui-action".into(),
                         level: Some(Tone::Success),
@@ -8406,6 +8427,7 @@ time.sleep(2)
                         icon: vec![glyph.into()],
                         description: Some(format!("Start {agent}")),
                         tone: Tone::Accent,
+                        icon_only: false,
                         action: ActionSpec::OpenTab {
                             title: Some(label.into()),
                             agent: Some(agent.into()),
@@ -8657,6 +8679,7 @@ time.sleep(2)
             icon: vec!["!".into()],
             description: None,
             tone: Tone::Info,
+            icon_only: false,
             action: ActionSpec::Notify {
                 message: "hi".into(),
                 level: None,
@@ -8698,6 +8721,7 @@ time.sleep(2)
                     scope: ToolbarScope::Project,
                     cwd: Some(builder_cwd.clone()),
                     button: ToolbarButton {
+                        icon_only: false,
                         action: ActionSpec::PermissionRespond {
                             request_id: "req-x".into(),
                             decision: PermissionDecision::AllowAlways,
@@ -9260,6 +9284,7 @@ time.sleep(2)
                         icon: vec![">".into()],
                         description: None,
                         tone: Tone::Info,
+                        icon_only: false,
                         action,
                     },
                 })
@@ -9307,6 +9332,7 @@ time.sleep(2)
                 "▶".into(),
                 "echo ok".into(),
                 Tone::Info,
+                false,
                 None,
             )
             .unwrap();
@@ -9426,6 +9452,7 @@ time.sleep(2)
                     icon: vec![">_".into()],
                     description: None,
                     tone: Tone::Info,
+                    icon_only: false,
                     action: ActionSpec::Notify {
                         message: "x".into(),
                         level: None,
@@ -9742,6 +9769,7 @@ for line in sys.stdin:
                         icon: vec![">_".into()],
                         description: None,
                         tone: Tone::Info,
+                        icon_only: false,
                         action: ActionSpec::Notify {
                             message: label.into(),
                             level: None,
@@ -9904,6 +9932,7 @@ for line in sys.stdin:
                         icon: vec![">_".into()],
                         description: None,
                         tone: Tone::Info,
+                        icon_only: false,
                         action: ActionSpec::Notify {
                             message: label.into(),
                             level: None,
@@ -9927,6 +9956,7 @@ for line in sys.stdin:
                     icon: vec!["▶".into()],
                     description: None,
                     tone: Tone::Success,
+                    icon_only: false,
                     action: ActionSpec::Notify {
                         message: "project-one".into(),
                         level: None,
@@ -10107,6 +10137,7 @@ for line in sys.stdin:
                 "▶".into(),
                 "echo deploy".into(),
                 Tone::Success,
+                false,
                 None,
             )
             .unwrap();
@@ -10147,6 +10178,7 @@ for line in sys.stdin:
                         icon: vec![">_".into()],
                         description: None,
                         tone: Tone::Info,
+                        icon_only: false,
                         action: ActionSpec::Notify {
                             message: label.into(),
                             level: None,
@@ -10170,6 +10202,7 @@ for line in sys.stdin:
                     icon: vec!["▶".into()],
                     description: None,
                     tone: Tone::Success,
+                    icon_only: false,
                     action: ActionSpec::Notify {
                         message: "project-one".into(),
                         level: None,
@@ -10798,6 +10831,7 @@ for line in sys.stdin:
                     icon: vec!["╭─▶─╮".into(), "╰───╯".into()],
                     description: None,
                     tone: Tone::Success,
+                    icon_only: false,
                     action: ActionSpec::Notify {
                         message: "multi".into(),
                         level: None,
@@ -10922,6 +10956,7 @@ for line in sys.stdin:
                 "▶".into(),
                 "echo nope".into(),
                 Tone::Info,
+                false,
                 None,
             )
             .unwrap_err();
@@ -11692,6 +11727,344 @@ for line in sys.stdin:
         h.app.draw(&mut terminal).unwrap();
         let text = screen_text(&terminal);
         assert!(text.contains("Run #1 complete"), "{text}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn top_bar_deployed_tasks_system_stats_settings_and_task_manager() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(Config::default(), tmp.path().to_path_buf());
+        assert!(
+            h.app.cfg.ui.show_system_stats,
+            "show system stats defaults to ON"
+        );
+        // Inject deterministic stats so the UI test does not depend on host load.
+        h.app.sys_stats = crate::sysmon::SystemStats {
+            cpu_percent: Some(42.0),
+            mem_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            mem_free_bytes: Some(6 * 1024 * 1024 * 1024),
+            mem_used_bytes: Some(10 * 1024 * 1024 * 1024),
+            gpu_percent: Some(17.0),
+            gpu_name: Some("Test GPU".into()),
+            processes: Vec::new(),
+        };
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Deploy API", "sleep 30", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        let task_tab = created["tab_id"].as_str().unwrap().to_string();
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Deployed tasks: 1"), "{text}");
+        assert!(text.contains("CPU 42%"), "{text}");
+        assert!(text.contains("RAM 10.0G/16.0G (free 6.0G)"), "{text}");
+        assert!(text.contains("GPU 17%"), "{text}");
+        assert!(
+            !text.contains("Plugins"),
+            "top-bar Plugins button removed: {text}"
+        );
+        let chip = h
+            .app
+            .hits
+            .deployed_tasks
+            .expect("Deployed tasks chip must be clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chip.x + 2,
+            row: chip.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::TaskManager { .. })));
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Deployed Tasks"), "{text}");
+        assert!(text.contains("Deploy API"), "{text}");
+        assert!(text.contains("System: CPU 42%"), "{text}");
+        let kill = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == &format!("@tm:kill:{task_id}"))
+            .map(|(r, _)| *r)
+            .expect("task row exposes clickable Stop action");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: kill.x + 1,
+            row: kill.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        assert_eq!(h.app.tasks[idx].status, TaskStatus::Cancelled);
+        assert!(
+            !h.app.tabs.iter().any(|t| t.id == task_tab),
+            "stopping from the manager closes the task tab"
+        );
+        h.app
+            .handle_event(Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                KeyModifiers::NONE,
+            )));
+        assert!(h.app.overlay.is_none());
+
+        // Settings exposes the default-ON system stats row and toggles it.
+        h.app.open_settings();
+        h.app.draw(&mut terminal).unwrap();
+        let row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:system-stats")
+            .map(|(r, _)| *r)
+            .expect("Settings should expose clickable System stats row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 2,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.cfg.ui.show_system_stats);
+        h.app.overlay = None;
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(
+            !text.contains("CPU 42%"),
+            "disabled system stats hide top-bar totals: {text}"
+        );
+        assert!(text.contains("Deployed tasks: 0"), "{text}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn action_ribbon_info_icon_only_and_agent_custom_dialog() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 36)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(!text.contains("agents can add buttons via MCP"), "{text}");
+        let info = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:info")
+            .map(|(r, _)| *r)
+            .expect("far-left info icon must be rendered on the Action Ribbon");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: info.x,
+            row: info.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::ToolbarInfo)));
+        h.app.draw(&mut terminal).unwrap();
+        assert!(screen_text(&terminal).contains("Action Ribbon Info"));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(h.app.overlay.is_none());
+
+        // icon-only button via the MCP-facing command path.
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Global,
+                cwd: None,
+                button: konsol_core::ToolbarButton {
+                    id: "icon-only-go".into(),
+                    label: "Go".into(),
+                    icon: vec!["▶".into()],
+                    description: None,
+                    tone: Tone::Info,
+                    icon_only: true,
+                    action: ActionSpec::Notify {
+                        message: "icon-clicked".into(),
+                        level: Some(Tone::Info),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(
+            text.contains(" ▶ "),
+            "icon-only button renders glyph: {text}"
+        );
+        // The label lives in snapshot metadata but is hidden on the ribbon.
+        let snapshot = h.app.snapshot();
+        assert_eq!(
+            snapshot["global_toolbar"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["id"] == "icon-only-go")
+                .unwrap()["icon_only"],
+            serde_json::json!(true)
+        );
+
+        // An agent registers a custom dialog and a toolbar button opens it.
+        h.app
+            .execute_command(AppCommand::UiRegisterDialog {
+                dialog: konsol_core::CustomDialog {
+                    id: "deploy-dialog".into(),
+                    title: "Deploy Service".into(),
+                    body: "Pick the target environment and confirm.".into(),
+                    fields: vec![konsol_core::CustomDialogField {
+                        id: "env".into(),
+                        label: "Environment".into(),
+                        default: "staging".into(),
+                        placeholder: None,
+                    }],
+                    buttons: vec![konsol_core::CustomDialogButton {
+                        label: "Deploy".into(),
+                        tone: Some(Tone::Success),
+                        action: ActionSpec::Notify {
+                            message: "Deploying to {{env}}".into(),
+                            level: Some(Tone::Success),
+                        },
+                        close: true,
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Global,
+                cwd: None,
+                button: konsol_core::ToolbarButton {
+                    id: "open-deploy".into(),
+                    label: "Deploy".into(),
+                    icon: vec!["D".into()],
+                    description: None,
+                    tone: Tone::Accent,
+                    icon_only: true,
+                    action: ActionSpec::OpenDialog {
+                        dialog_id: "deploy-dialog".into(),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        h.app
+            .invoke_toolbar_button(ToolbarScope::Global, "open-deploy");
+        assert!(matches!(h.app.overlay, Some(Overlay::CustomDialog { .. })));
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Deploy Service"), "{text}");
+        assert!(text.contains("staging"), "{text}");
+        // Edit the field value, Tab to the button, Enter to run it.
+        for _ in 0.."staging".len() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+            )));
+        }
+        for ch in "prod".chars() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert!(
+            h.app
+                .toasts
+                .iter()
+                .any(|t| t.message.contains("Deploying to prod")),
+            "dialog button action runs with substituted field values: {:?}",
+            h.app.toasts.iter().map(|t| &t.message).collect::<Vec<_>>()
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn navigation_header_shows_and_toggles_left_sidebar() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("◀ Navigation"), "{text}");
+        let toggle = h.app.hits.left_toggle.expect("Navigation toggle hit");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.left_collapsed);
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("▶ Navigation"), "{text}");
+        let toggle = h.app.hits.left_toggle.expect("top-bar expand hit");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: toggle.x + 1,
+            row: toggle.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.left_collapsed);
         h.app.shutdown_all().await;
     }
 }

@@ -131,6 +131,13 @@ pub struct UiConfig {
     /// (preset name like "blue", "cyan", "orange", "purple", "green", "rose",
     /// "amber", "mono", or a custom `#RRGGBB` hex string).
     pub accent: String,
+    /// Show total CPU / RAM / GPU usage and per-task process stats.
+    #[serde(default = "default_show_system_stats")]
+    pub show_system_stats: bool,
+}
+
+fn default_show_system_stats() -> bool {
+    true
 }
 
 impl Default for UiConfig {
@@ -142,6 +149,7 @@ impl Default for UiConfig {
             close_shell_on_exit: true,
             close_task_tabs_on_exit: false,
             accent: "blue".to_string(),
+            show_system_stats: true,
         }
     }
 }

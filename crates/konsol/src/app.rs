@@ -10,11 +10,12 @@ use crossterm::event::{
 use konsol_acp::{AcpEvent, AcpHandle, AcpMcpServer, AcpPermissionOutcome, AcpSpawnRequest};
 use konsol_core::{
     ActionSpec, ActivityEvent, AgentAssignment, AgentColor, AgentMessage, AppCommand, Button,
-    CallerIdentity, CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision,
-    PermissionOption, PermissionPolicy, PermissionRequestRecord, PermissionStatus, Project,
-    RemoteConnection, RemoteKind, RuntimeKind, Side, TabSpec, Task, TaskSpec, TaskStatus,
-    ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope, TranscriptEntry, TranscriptKind,
-    VerificationResult, Widget, WidgetBody, WorktreeRecord, clamp_text, display_path, expand_tilde,
+    CallerIdentity, CommandError, CustomDialog, EffortLevel, Focus, Orchestration, Panel,
+    PermissionDecision, PermissionOption, PermissionPolicy, PermissionRequestRecord,
+    PermissionStatus, Project, RemoteConnection, RemoteKind, RuntimeKind, Side, TabSpec, Task,
+    TaskSpec, TaskStatus, ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope, TranscriptEntry,
+    TranscriptKind, VerificationResult, Widget, WidgetBody, WorktreeRecord, clamp_text,
+    display_path, expand_tilde,
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
@@ -65,6 +66,8 @@ pub enum AppSignal {
         ok: bool,
         message: String,
     },
+    #[cfg_attr(test, allow(dead_code))]
+    SystemStats(Box<crate::sysmon::SystemStats>),
     ShellCwdUpdated {
         tab_id: String,
         cwd: PathBuf,
@@ -351,10 +354,23 @@ pub enum Overlay {
         command: String,
         command_cursor: usize,
         tone: Tone,
+        icon_only: bool,
         active_field: usize,
         /// Original action when editing an existing button; preserved by the
         /// editor instead of converting every button into a RunCommand.
         original_action: Option<ActionSpec>,
+        error: Option<String>,
+    },
+    TaskManager {
+        selected: usize,
+    },
+    ToolbarInfo,
+    CustomDialog {
+        dialog_id: String,
+        origin_tab: Option<String>,
+        values: Vec<String>,
+        cursors: Vec<usize>,
+        active_field: usize,
         error: Option<String>,
     },
     RemoteEditor {
@@ -500,6 +516,12 @@ enum OverlayAction {
     DeleteRemote {
         remote_id: String,
     },
+    RunDialogButton {
+        dialog_id: String,
+        button_index: usize,
+        values: Vec<String>,
+        origin_tab: Option<String>,
+    },
     InstallPlugin(usize),
     RefreshPlugins,
     OpenPluginsFromSettings,
@@ -507,6 +529,7 @@ enum OverlayAction {
     ToggleMcpServer,
     ApplyMcpPort(u16),
     ToggleAutoMode,
+    ToggleSystemStats,
     ChooseProjectFolder(PathBuf),
     SelectProjectById(String),
     SelectToolbarScope(Option<String>),
@@ -518,6 +541,7 @@ enum OverlayAction {
         icon_input: String,
         command: String,
         tone: Tone,
+        icon_only: bool,
         original_action: Option<ActionSpec>,
     },
     SaveRemote {
@@ -560,6 +584,8 @@ pub struct App {
     pub active_orchestration: Option<String>,
     pub projects: Vec<Project>,
     pub remotes: Vec<RemoteConnection>,
+    /// Agent-defined custom dialogs registered over MCP.
+    pub custom_dialogs: HashMap<String, CustomDialog>,
     pub active_project: Option<String>,
     pub project_scroll: HashMap<String, usize>,
     pub global_toolbar: Vec<ToolbarButton>,
@@ -610,6 +636,9 @@ pub struct App {
     pub antigravity_tabs: HashSet<String>,
     /// Test hook overriding `~/.gemini/config/mcp_config.json`.
     pub antigravity_mcp_path: Option<PathBuf>,
+    pub sys_stats: crate::sysmon::SystemStats,
+    pub sys_stats_at: Instant,
+    pub sys_stats_pending: bool,
     /// One-shot handoff summary for a freshly started next run.
     pub orch_previous_summary: HashMap<String, String>,
     pub pending_member_messages: HashMap<String, Vec<String>>,
@@ -659,6 +688,7 @@ impl App {
             active_orchestration: None,
             projects: Vec::new(),
             remotes: Vec::new(),
+            custom_dialogs: HashMap::new(),
             active_project: None,
             project_scroll: HashMap::new(),
             global_toolbar: Vec::new(),
@@ -701,6 +731,11 @@ impl App {
             task_tokens: HashMap::new(),
             antigravity_tabs: HashSet::new(),
             antigravity_mcp_path: None,
+            sys_stats: crate::sysmon::SystemStats::default(),
+            sys_stats_at: Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now),
+            sys_stats_pending: false,
             orch_previous_summary: HashMap::new(),
             pending_member_messages: HashMap::new(),
             plugins: default_plugins(),
@@ -741,6 +776,11 @@ impl App {
                 self.orchestrations = state.orchestrations;
                 self.projects = state.projects;
                 self.remotes = state.remotes;
+                self.custom_dialogs = state
+                    .custom_dialogs
+                    .into_iter()
+                    .map(|d| (d.id.clone(), d))
+                    .collect();
                 self.global_toolbar = state.global_toolbar;
                 self.reconcile_orchestrations();
                 self.sync_projects_from_orchestrations();
@@ -817,6 +857,7 @@ impl App {
             orchestrations: self.orchestrations.clone(),
             projects: self.projects.clone(),
             remotes: self.remotes.clone(),
+            custom_dialogs: self.custom_dialogs.values().cloned().collect(),
             global_toolbar: self.global_toolbar.clone(),
         };
         if let Err(err) = store.save_snapshot_only(&snap) {
@@ -2374,6 +2415,15 @@ impl App {
                 request_id,
                 decision,
             })),
+            ActionSpec::OpenDialog { dialog_id } => {
+                let origin_tab = self.tabs.get(origin).map(|t| t.id.clone());
+                self.open_custom_dialog(&dialog_id, origin_tab);
+                Ok(PreparedAction::Done(json!({
+                    "ok": true,
+                    "kind": "open_dialog",
+                    "dialog_id": dialog_id,
+                })))
+            }
         }
     }
 
@@ -2436,6 +2486,10 @@ impl App {
             return true;
         }
         match id {
+            "@nav:toggle" => {
+                self.toggle_left_sidebar();
+                true
+            }
             "@new-remote-ssh" => {
                 self.open_remote_editor(RemoteKind::Ssh, None);
                 true
@@ -2661,6 +2715,12 @@ impl App {
                     Some(tab_id),
                     Some(task_id),
                 );
+            }
+            AppSignal::SystemStats(stats) => {
+                self.sys_stats = *stats;
+                self.sys_stats_pending = false;
+                self.sys_stats_at = Instant::now();
+                self.needs_draw = true;
             }
             AppSignal::PluginInstallFinished { id, ok, message } => {
                 self.refresh_plugins();
@@ -4002,6 +4062,14 @@ impl App {
 
     pub fn on_tick(&mut self) -> bool {
         let now = Instant::now();
+        if (self.cfg.ui.show_system_stats
+            || matches!(self.overlay, Some(Overlay::TaskManager { .. })))
+            && self.sys_stats_at.elapsed() >= Duration::from_secs(2)
+            && !self.sys_stats_pending
+        {
+            self.sys_stats_at = now;
+            self.request_system_stats();
+        }
         let before = self.toasts.len();
         self.toasts.retain(|t| t.expires > now);
         let mut changed = self.toasts.len() != before;
@@ -4200,6 +4268,177 @@ impl App {
             }
         }
         changed
+    }
+
+    /// Spawn a background best-effort system stats sample (non-blocking).
+    pub fn request_system_stats(&mut self) {
+        if self.sys_stats_pending {
+            return;
+        }
+        self.sys_stats_pending = true;
+        #[cfg(not(test))]
+        {
+            let tx = self.signal_tx.clone();
+            std::thread::spawn(move || {
+                let stats = crate::sysmon::collect();
+                let _ = tx.send(AppSignal::SystemStats(Box::new(stats)));
+            });
+        }
+        #[cfg(test)]
+        {
+            self.sys_stats_pending = false;
+        }
+    }
+
+    pub fn task_manager_rows(&self) -> Vec<konsol_ui::model::TaskManagerRow> {
+        let mut rows = Vec::new();
+        for task in &self.tasks {
+            let tab = task
+                .tab_id
+                .as_deref()
+                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid));
+            let tab_alive = tab.is_some_and(|t| t.terminal.is_alive());
+            if task.status.is_terminal() && !tab_alive {
+                continue;
+            }
+            let pid = tab
+                .and_then(|t| t.terminal.handle.as_ref())
+                .and_then(|h| h.pid());
+            let (cpu, ram) = if let Some(pid) = pid {
+                let (cpu_pct, rss) = crate::sysmon::tree_usage(&self.sys_stats.processes, pid);
+                (
+                    format!("{:.0}%", cpu_pct.clamp(0.0, 999.0)),
+                    crate::sysmon::format_bytes(rss),
+                )
+            } else {
+                ("-".to_string(), "-".to_string())
+            };
+            rows.push(konsol_ui::model::TaskManagerRow {
+                task_id: task.id.clone(),
+                title: task.title.clone(),
+                status: task.status.label().to_string(),
+                status_tone: task.status.tone(),
+                cpu,
+                ram,
+                pid,
+            });
+        }
+        rows
+    }
+
+    pub fn open_task_manager(&mut self) {
+        self.request_system_stats();
+        self.overlay = Some(Overlay::TaskManager { selected: 0 });
+    }
+
+    pub fn toggle_show_system_stats(&mut self) {
+        let next = !self.cfg.ui.show_system_stats;
+        self.cfg.ui.show_system_stats = next;
+        self.persist_config();
+        if next {
+            self.request_system_stats();
+        }
+        let note = if next {
+            "System stats ON — showing CPU / RAM / GPU and task usage"
+        } else {
+            "System stats OFF"
+        };
+        self.toast(note, Tone::Info);
+        self.needs_draw = true;
+    }
+
+    pub fn open_custom_dialog(&mut self, dialog_id: &str, origin_tab: Option<String>) {
+        let Some(dialog) = self.custom_dialogs.get(dialog_id) else {
+            self.toast(
+                format!("Custom dialog '{dialog_id}' is not registered"),
+                Tone::Warning,
+            );
+            return;
+        };
+        let values: Vec<String> = dialog.fields.iter().map(|f| f.default.clone()).collect();
+        let cursors: Vec<usize> = values.iter().map(|v| v.chars().count()).collect();
+        self.overlay = Some(Overlay::CustomDialog {
+            dialog_id: dialog_id.to_string(),
+            origin_tab,
+            values,
+            cursors,
+            active_field: 0,
+            error: None,
+        });
+        self.needs_draw = true;
+    }
+
+    pub fn cmd_ui_register_dialog(
+        &mut self,
+        mut dialog: CustomDialog,
+    ) -> Result<Value, CommandError> {
+        if dialog.id.trim().is_empty() {
+            dialog.id = self.next_id("dlg");
+        }
+        dialog.validate().map_err(CommandError::new)?;
+        let id = dialog.id.clone();
+        let title = dialog.title.clone();
+        self.custom_dialogs.insert(id.clone(), dialog.clone());
+        self.persist_state_now(
+            Some("dialog_registered"),
+            Some(json!({"id": id, "title": title})),
+        );
+        self.toast(format!("Custom dialog registered: {title}"), Tone::Info);
+        self.needs_draw = true;
+        Ok(json!({"ok": true, "dialog": dialog}))
+    }
+
+    pub fn cmd_ui_remove_dialog(&mut self, dialog_id: &str) -> Result<Value, CommandError> {
+        let removed = self.custom_dialogs.remove(dialog_id).is_some();
+        if removed {
+            self.persist_state_now(Some("dialog_removed"), Some(json!({"id": dialog_id})));
+            self.needs_draw = true;
+        }
+        Ok(json!({"ok": true, "removed": removed, "dialog_id": dialog_id}))
+    }
+
+    pub fn cmd_ui_open_dialog(&mut self, dialog_id: &str) -> Result<Value, CommandError> {
+        if !self.custom_dialogs.contains_key(dialog_id) {
+            return Err(CommandError::new(format!(
+                "custom dialog '{dialog_id}' not found (register it with ui_register_dialog)"
+            )));
+        }
+        let origin_tab = self.tabs.get(self.active).map(|t| t.id.clone());
+        self.open_custom_dialog(dialog_id, origin_tab);
+        Ok(json!({"ok": true, "opened": dialog_id}))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_custom_dialog_button(
+        &mut self,
+        dialog_id: &str,
+        button_index: usize,
+        values: &[String],
+        origin_tab: Option<String>,
+        close: bool,
+    ) {
+        let Some(dialog) = self.custom_dialogs.get(dialog_id).cloned() else {
+            self.toast("Custom dialog is no longer registered", Tone::Warning);
+            self.overlay = None;
+            return;
+        };
+        let Some(button) = dialog.buttons.get(button_index).cloned() else {
+            return;
+        };
+        let action = substitute_dialog_action(&button.action, &dialog, values);
+        if close || button.close {
+            self.overlay = None;
+        }
+        let origin = origin_tab
+            .as_deref()
+            .and_then(|tid| self.tabs.iter().position(|t| t.id == tid))
+            .unwrap_or(self.active);
+        match self.prepare_action(origin, action) {
+            Ok(PreparedAction::Done(_)) => {}
+            Ok(PreparedAction::Deferred(cmd)) => self.pending_commands.push(cmd),
+            Err(err) => self.toast(err.to_string(), Tone::Danger),
+        }
+        self.needs_draw = true;
     }
 
     pub fn open_plugins(&mut self) {
@@ -4854,7 +5093,7 @@ impl App {
         let mut keep_open = true;
 
         match &mut overlay {
-            Overlay::Help | Overlay::McpInfo => match key.code {
+            Overlay::Help | Overlay::McpInfo | Overlay::ToolbarInfo => match key.code {
                 KeyCode::Esc
                 | KeyCode::Enter
                 | KeyCode::Char('q')
@@ -5663,9 +5902,10 @@ impl App {
                 let preset_count = ThemeAccentPreset::ALL.len();
                 let hex_idx = preset_count;
                 let auto_idx = preset_count + 1;
-                let mcp_toggle_idx = preset_count + 2;
-                let mcp_port_idx = preset_count + 3;
-                let plugins_idx = preset_count + 4;
+                let system_idx = preset_count + 2;
+                let mcp_toggle_idx = preset_count + 3;
+                let mcp_port_idx = preset_count + 4;
+                let plugins_idx = preset_count + 5;
                 if *editing_hex {
                     match key.code {
                         KeyCode::Esc => {
@@ -5744,11 +5984,15 @@ impl App {
                             }
                         }
                         KeyCode::Char(' ')
-                            if *selected == auto_idx || *selected == mcp_toggle_idx =>
+                            if *selected == auto_idx
+                                || *selected == system_idx
+                                || *selected == mcp_toggle_idx =>
                         {
                             *error = None;
                             action = Some(if *selected == auto_idx {
                                 OverlayAction::ToggleAutoMode
+                            } else if *selected == system_idx {
+                                OverlayAction::ToggleSystemStats
                             } else {
                                 OverlayAction::ToggleMcpServer
                             });
@@ -5769,6 +6013,9 @@ impl App {
                             } else if *selected == auto_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleAutoMode);
+                            } else if *selected == system_idx {
+                                *error = None;
+                                action = Some(OverlayAction::ToggleSystemStats);
                             } else if *selected == mcp_toggle_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleMcpServer);
@@ -6013,6 +6260,132 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::TaskManager { selected } => {
+                let rows = self.task_manager_rows();
+                if *selected >= rows.len() {
+                    *selected = rows.len().saturating_sub(1);
+                }
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => keep_open = false,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < rows.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.request_system_stats();
+                    }
+                    KeyCode::Enter => {
+                        if let Some(row) = rows.get(*selected) {
+                            let target = format!("@task:{}", row.task_id);
+                            self.overlay = None;
+                            let _ = self.activate_nav_pseudo(&target);
+                            self.needs_draw = true;
+                            return;
+                        }
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+                        if let Some(row) = rows.get(*selected) {
+                            self.stop_task_from_manager(&row.task_id);
+                            let remaining = self.task_manager_rows().len();
+                            *selected = (*selected).min(remaining.saturating_sub(1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::CustomDialog {
+                dialog_id,
+                origin_tab,
+                values,
+                cursors,
+                active_field,
+                error,
+            } => {
+                let field_count = self
+                    .custom_dialogs
+                    .get(dialog_id)
+                    .map(|d| d.fields.len())
+                    .unwrap_or(0);
+                let button_count = self
+                    .custom_dialogs
+                    .get(dialog_id)
+                    .map(|d| d.buttons.len())
+                    .unwrap_or(0);
+                let total = field_count + button_count;
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                if total == 0 {
+                    keep_open = false;
+                } else {
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Tab | KeyCode::Down => {
+                            *active_field = (*active_field + 1) % total;
+                            *error = None;
+                        }
+                        KeyCode::BackTab | KeyCode::Up => {
+                            *active_field = if *active_field == 0 {
+                                total - 1
+                            } else {
+                                *active_field - 1
+                            };
+                            *error = None;
+                        }
+                        KeyCode::Enter => {
+                            if *active_field < field_count {
+                                *active_field = (*active_field + 1) % total;
+                            } else {
+                                let button_index = *active_field - field_count;
+                                action = Some(OverlayAction::RunDialogButton {
+                                    dialog_id: dialog_id.clone(),
+                                    button_index,
+                                    values: values.clone(),
+                                    origin_tab: origin_tab.clone(),
+                                });
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if *active_field < field_count {
+                                if let (Some(v), Some(c)) = (
+                                    values.get_mut(*active_field),
+                                    cursors.get_mut(*active_field),
+                                ) {
+                                    text_input::backspace(v, c);
+                                }
+                                *error = None;
+                            }
+                        }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            if *active_field < field_count
+                                && let (Some(v), Some(c)) = (
+                                    values.get_mut(*active_field),
+                                    cursors.get_mut(*active_field),
+                                )
+                            {
+                                let _ = text_input::apply_nav(key.code, v, c);
+                            }
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt && *active_field < field_count => {
+                            if let (Some(v), Some(cur)) = (
+                                values.get_mut(*active_field),
+                                cursors.get_mut(*active_field),
+                            ) {
+                                text_input::insert_char(v, cur, c, 500);
+                            }
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Overlay::RemoteEditor {
                 editing_id,
                 kind,
@@ -6136,6 +6509,7 @@ impl App {
                 command,
                 command_cursor,
                 tone,
+                icon_only,
                 active_field,
                 original_action,
                 error,
@@ -6154,11 +6528,11 @@ impl App {
                 match key.code {
                     KeyCode::Esc => keep_open = false,
                     KeyCode::Tab | KeyCode::Down => {
-                        *active_field = (*active_field + 1) % 5;
+                        *active_field = (*active_field + 1) % 6;
                     }
                     KeyCode::BackTab | KeyCode::Up => {
                         *active_field = if *active_field == 0 {
-                            4
+                            5
                         } else {
                             *active_field - 1
                         };
@@ -6173,6 +6547,10 @@ impl App {
                         let cur = all_tones.iter().position(|t| t == tone).unwrap_or(0);
                         *tone = all_tones[(cur + 1) % all_tones.len()];
                     }
+                    KeyCode::Char(' ') if *active_field == 5 => {
+                        *icon_only = !*icon_only;
+                        *error = None;
+                    }
                     KeyCode::Enter => {
                         let command_optional = matches!(
                             original_action,
@@ -6181,6 +6559,11 @@ impl App {
                         if label.trim().is_empty() {
                             *error = Some("Label must not be empty".to_string());
                             *active_field = 1;
+                        } else if *icon_only
+                            && icon_input.split('|').map(str::trim).all(|s| s.is_empty())
+                        {
+                            *error = Some("Icon-only button needs an icon glyph".to_string());
+                            *active_field = 2;
                         } else if command.trim().is_empty() && !command_optional {
                             *error = Some("Command must not be empty".to_string());
                             *active_field = 3;
@@ -6192,6 +6575,7 @@ impl App {
                                 icon_input: icon_input.clone(),
                                 command: command.clone(),
                                 tone: *tone,
+                                icon_only: *icon_only,
                                 original_action: original_action.clone(),
                             });
                         }
@@ -6249,6 +6633,7 @@ impl App {
                 | Some(OverlayAction::ToggleMcpServer)
                 | Some(OverlayAction::ApplyMcpPort(_))
                 | Some(OverlayAction::ToggleAutoMode)
+                | Some(OverlayAction::ToggleSystemStats)
         );
         let consumed = action.is_some() && !keep_for_refresh;
         if !consumed {
@@ -6370,6 +6755,14 @@ impl App {
                 self.overlay = None;
                 self.remove_remote(&remote_id);
             }
+            Some(OverlayAction::RunDialogButton {
+                dialog_id,
+                button_index,
+                values,
+                origin_tab,
+            }) => {
+                self.run_custom_dialog_button(&dialog_id, button_index, &values, origin_tab, false);
+            }
             Some(OverlayAction::InstallPlugin(idx)) => {
                 self.install_plugin(idx);
             }
@@ -6410,6 +6803,9 @@ impl App {
                     *selected = ThemeAccentPreset::ALL.len() + 1;
                 }
             }
+            Some(OverlayAction::ToggleSystemStats) => {
+                self.toggle_show_system_stats();
+            }
             Some(OverlayAction::ChooseProjectFolder(path)) => {
                 self.overlay = None;
                 let pid = self.ensure_project_for_path(&path, true);
@@ -6437,6 +6833,7 @@ impl App {
                 icon_input,
                 command,
                 tone,
+                icon_only,
                 original_action,
             }) => {
                 self.overlay = None;
@@ -6447,6 +6844,7 @@ impl App {
                     icon_input,
                     command,
                     tone,
+                    icon_only,
                     original_action,
                 ) {
                     self.toast(err, Tone::Danger);
@@ -6887,6 +7285,14 @@ impl App {
                     self.open_plugins();
                     return;
                 }
+                if self
+                    .hits
+                    .deployed_tasks
+                    .is_some_and(|rect| rect.contains(pos))
+                {
+                    self.open_task_manager();
+                    return;
+                }
                 if let Some((_, tok)) = self
                     .hits
                     .toolbar_hits
@@ -6894,7 +7300,9 @@ impl App {
                     .find(|(rect, _)| rect.contains(pos))
                 {
                     let tok = tok.clone();
-                    if tok == "@tb:context" {
+                    if tok == "@tb:info" {
+                        self.overlay = Some(Overlay::ToolbarInfo);
+                    } else if tok == "@tb:context" {
                         self.open_toolbar_scope_picker();
                     } else if tok == "@tb:edit" {
                         self.toggle_toolbar_edit_mode();
@@ -7124,7 +7532,7 @@ impl App {
                 editing_port,
                 ..
             } if !*editing_hex && !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 4;
+                let max_idx = ThemeAccentPreset::ALL.len() + 5;
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -7241,6 +7649,36 @@ impl App {
             }
         } else if token == "@del-orch:cancel" {
             self.overlay = None;
+        } else if let Some(idx) = token
+            .strip_prefix("@dialog:field:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if let Some(Overlay::CustomDialog { active_field, .. }) = self.overlay.as_mut() {
+                *active_field = idx;
+            }
+        } else if let Some(idx) = token
+            .strip_prefix("@dialog:btn:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let data = match &self.overlay {
+                Some(Overlay::CustomDialog {
+                    dialog_id,
+                    origin_tab,
+                    values,
+                    ..
+                }) => Some((dialog_id.clone(), origin_tab.clone(), values.clone())),
+                _ => None,
+            };
+            if let Some((dialog_id, origin_tab, values)) = data {
+                self.run_custom_dialog_button(&dialog_id, idx, &values, origin_tab, false);
+            }
+        } else if let Some(task_id) = token.strip_prefix("@tm:open:") {
+            self.overlay = None;
+            let target = format!("@task:{task_id}");
+            let _ = self.activate_nav_pseudo(&target);
+            self.needs_draw = true;
+        } else if let Some(task_id) = token.strip_prefix("@tm:kill:") {
+            self.stop_task_from_manager(task_id);
         } else if token == "@remote-del:confirm" {
             if let Some(Overlay::ConfirmDeleteRemote { remote_id, .. }) = self.overlay.take() {
                 self.remove_remote(&remote_id);
@@ -7433,6 +7871,21 @@ impl App {
                 *custom_hex_cursor = custom_hex.chars().count();
                 *error = None;
             }
+        } else if token == "@settings:system-stats" {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 2;
+                *editing_hex = false;
+                *editing_port = false;
+                *error = None;
+            }
+            self.toggle_show_system_stats();
         } else if token == "@settings:mcp-toggle" {
             let next_enabled = !self.cfg.mcp.enabled;
             let port = self.cfg.mcp.port;
@@ -7444,7 +7897,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 1;
+                *selected = ThemeAccentPreset::ALL.len() + 3;
                 *editing_hex = false;
                 *editing_port = false;
                 *error = None;
@@ -7481,7 +7934,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 2;
+                *selected = ThemeAccentPreset::ALL.len() + 4;
                 *editing_hex = false;
                 *editing_port = true;
                 *mcp_port_cursor = mcp_port_input.chars().count();
@@ -7704,6 +8157,7 @@ impl App {
                 icon_input,
                 command,
                 tone,
+                icon_only,
                 original_action,
                 ..
             }) = self.overlay.take()
@@ -7714,6 +8168,7 @@ impl App {
                 icon_input.clone(),
                 command.clone(),
                 tone,
+                icon_only,
                 original_action.clone(),
             )
         {
@@ -7730,6 +8185,7 @@ impl App {
                 command,
                 command_cursor,
                 tone,
+                icon_only,
                 active_field: 1,
                 original_action,
                 error: Some(err),
@@ -8072,6 +8528,24 @@ impl App {
                 "kind": "toolbar_scope_picker",
                 "selected": selected,
             }),
+            Some(Overlay::TaskManager { selected }) => json!({
+                "kind": "task_manager",
+                "selected": selected,
+            }),
+            Some(Overlay::ToolbarInfo) => json!({
+                "kind": "toolbar_info",
+            }),
+            Some(Overlay::CustomDialog {
+                dialog_id,
+                values,
+                active_field,
+                ..
+            }) => json!({
+                "kind": "custom_dialog",
+                "dialog_id": dialog_id,
+                "values": values,
+                "active_field": active_field,
+            }),
             Some(Overlay::RemoteEditor {
                 kind,
                 name,
@@ -8107,6 +8581,7 @@ impl App {
             "active_project": self.active_project,
             "projects": self.projects,
             "remotes": self.remotes,
+            "custom_dialogs": self.custom_dialogs.values().collect::<Vec<_>>(),
             "global_toolbar": self.global_toolbar,
             "focus": match self.focus { Focus::Left => "left", Focus::Center => "center", Focus::Right => "right" },
             "zoom": self.zoom,
@@ -8891,6 +9366,7 @@ impl App {
                 editing_port: *editing_port,
                 mcp_active_url: self.mcp_url.as_deref(),
                 auto_mode: self.cfg.auto_mode,
+                show_system_stats: self.cfg.ui.show_system_stats,
                 selected: *selected,
                 plugins_installed,
                 plugins_total,
@@ -8944,6 +9420,67 @@ impl App {
                         .collect(),
                 })
             }
+            Some(Overlay::TaskManager { selected }) => {
+                let rows = self.task_manager_rows();
+                let selected = (*selected).min(rows.len().saturating_sub(1));
+                Some(OverlayModel::TaskManager(
+                    konsol_ui::model::TaskManagerView {
+                        rows,
+                        selected,
+                        stats_line: crate::sysmon::format_stats_line(&self.sys_stats),
+                    },
+                ))
+            }
+            Some(Overlay::ToolbarInfo) => Some(OverlayModel::ToolbarInfo),
+            Some(Overlay::CustomDialog {
+                dialog_id,
+                values,
+                cursors,
+                active_field,
+                error,
+                ..
+            }) => {
+                let dialog = self.custom_dialogs.get(dialog_id);
+                let title = dialog
+                    .map(|d| d.title.clone())
+                    .unwrap_or_else(|| "Custom Dialog".to_string());
+                let body = dialog.map(|d| d.body.clone()).unwrap_or_default();
+                let fields: Vec<konsol_ui::model::DialogFieldView> = dialog
+                    .map(|d| {
+                        d.fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| konsol_ui::model::DialogFieldView {
+                                label: f.label.clone(),
+                                value: values.get(i).cloned().unwrap_or_default(),
+                                cursor: cursors.get(i).copied().unwrap_or(0),
+                                focused: i == *active_field,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let first_button = fields.len();
+                let buttons: Vec<konsol_ui::model::DialogButtonView> = dialog
+                    .map(|d| {
+                        d.buttons
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| konsol_ui::model::DialogButtonView {
+                                label: b.label.clone(),
+                                tone: b.tone.unwrap_or(Tone::Accent),
+                                focused: first_button + i == *active_field,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(OverlayModel::CustomDialog {
+                    title,
+                    body,
+                    fields,
+                    buttons,
+                    error: error.as_deref(),
+                })
+            }
             Some(Overlay::RemoteEditor {
                 editing_id,
                 kind,
@@ -8986,6 +9523,7 @@ impl App {
                 command,
                 command_cursor,
                 tone,
+                icon_only,
                 active_field,
                 error,
             }) => Some(OverlayModel::ToolbarEditor {
@@ -8998,6 +9536,7 @@ impl App {
                 command: command.as_str(),
                 command_cursor: *command_cursor,
                 tone: *tone,
+                icon_only: *icon_only,
                 active_field: *active_field,
                 error: error.as_deref(),
             }),
@@ -9095,6 +9634,13 @@ impl App {
                 Some(Overlay::ToolbarScopePicker { .. }) => {
                     "↑↓ choose scope · Enter switch General/project · Esc cancel"
                 }
+                Some(Overlay::TaskManager { .. }) => {
+                    "↑↓ select · Enter open tab · x/Delete stop & close · r refresh stats · Esc close"
+                }
+                Some(Overlay::ToolbarInfo) => "Esc close",
+                Some(Overlay::CustomDialog { .. }) => {
+                    "Tab switch field/button · type edit · Enter run · Esc close"
+                }
                 Some(Overlay::RemoteEditor { .. }) => {
                     "Tab/Up/Down switch field · Space toggle SSH/SFTP · Enter save · Esc cancel"
                 }
@@ -9139,28 +9685,12 @@ impl App {
             }
         };
 
-        let mcp_label = match &self.mcp_url {
-            Some(url) => {
-                let port = url
-                    .strip_prefix("http://")
-                    .unwrap_or(url)
-                    .split('/')
-                    .next()
-                    .and_then(|authority| authority.rsplit_once(':').map(|(_, p)| p.to_string()))
-                    .unwrap_or_default();
-                if port.is_empty() {
-                    "● mcp on".to_string()
-                } else {
-                    format!("● mcp :{port}")
-                }
-            }
-            None => "○ mcp off".to_string(),
+        let right_status = if self.cfg.ui.show_system_stats {
+            crate::sysmon::format_stats_line(&self.sys_stats)
+        } else {
+            String::new()
         };
-        let right_status = format!(
-            "{mcp_label} · {} task{}",
-            self.tasks.len(),
-            if self.tasks.len() == 1 { "" } else { "s" },
-        );
+        let deployed_tasks = self.task_manager_rows().len();
         let toast = self.toasts.last().map(|t| (t.message.as_str(), t.tone));
 
         let toolbar = self.build_toolbar_view();
@@ -9187,6 +9717,7 @@ impl App {
             selection: self.selection,
             plugins_installed,
             plugins_total,
+            deployed_tasks,
         };
         konsol_ui::draw(frame, &model)
     }
@@ -9226,6 +9757,13 @@ impl App {
                 self.panel_selected[side] = preferred.or_else(|| order.first().cloned());
             }
         }
+        let mut hits = hits;
+        if hits.left_toggle.is_none() {
+            hits.left_toggle = hits.action_rects[0]
+                .iter()
+                .find(|(_, id)| id == "@nav:toggle")
+                .map(|(rect, _)| *rect);
+        }
         self.hits = hits;
     }
 
@@ -9244,6 +9782,85 @@ impl App {
             self.apply_hits(hits);
         }
         Ok(())
+    }
+}
+
+fn substitute_dialog_text(text: &str, dialog: &CustomDialog, values: &[String]) -> String {
+    let mut out = text.to_string();
+    for (i, field) in dialog.fields.iter().enumerate() {
+        let val = values.get(i).map(String::as_str).unwrap_or("");
+        out = out.replace(&format!("{{{{{}}}}}", field.id), val);
+    }
+    out
+}
+
+fn substitute_dialog_action(
+    action: &ActionSpec,
+    dialog: &CustomDialog,
+    values: &[String],
+) -> ActionSpec {
+    let s = |v: &str| substitute_dialog_text(v, dialog, values);
+    match action {
+        ActionSpec::TerminalInput { text, submit } => ActionSpec::TerminalInput {
+            text: s(text),
+            submit: *submit,
+        },
+        ActionSpec::OpenTab {
+            title,
+            agent,
+            command,
+            cwd,
+        } => ActionSpec::OpenTab {
+            title: title.as_deref().map(s),
+            agent: agent.clone(),
+            command: command.as_deref().map(s),
+            cwd: cwd.as_deref().map(s),
+        },
+        ActionSpec::RunCommand {
+            title,
+            command,
+            cwd,
+            worktree,
+            activate,
+        } => ActionSpec::RunCommand {
+            title: s(title),
+            command: s(command),
+            cwd: cwd.as_deref().map(s),
+            worktree: *worktree,
+            activate: *activate,
+        },
+        ActionSpec::AgentTask {
+            title,
+            prompt,
+            agent,
+            cwd,
+            worktree,
+            base,
+            activate,
+        } => ActionSpec::AgentTask {
+            title: s(title),
+            prompt: s(prompt),
+            agent: agent.clone(),
+            cwd: cwd.as_deref().map(s),
+            worktree: *worktree,
+            base: base.clone(),
+            activate: *activate,
+        },
+        ActionSpec::Notify { message, level } => ActionSpec::Notify {
+            message: s(message),
+            level: *level,
+        },
+        ActionSpec::SelectTab { tab } => ActionSpec::SelectTab { tab: s(tab) },
+        ActionSpec::PermissionRespond {
+            request_id,
+            decision,
+        } => ActionSpec::PermissionRespond {
+            request_id: s(request_id),
+            decision: *decision,
+        },
+        ActionSpec::OpenDialog { dialog_id } => ActionSpec::OpenDialog {
+            dialog_id: s(dialog_id),
+        },
     }
 }
 

@@ -733,6 +733,7 @@ impl App {
                 icon: b.icon.as_slice(),
                 description: b.description.as_deref(),
                 tone: b.tone,
+                icon_only: b.icon_only,
             })
             .collect();
         let global_toolbar = self
@@ -745,6 +746,7 @@ impl App {
                 icon: b.icon.as_slice(),
                 description: b.description.as_deref(),
                 tone: b.tone,
+                icon_only: b.icon_only,
             })
             .collect();
 
@@ -900,6 +902,7 @@ impl App {
                     icon: b.icon.as_slice(),
                     description: b.description.as_deref(),
                     tone: b.tone,
+                    icon_only: b.icon_only,
                 });
             }
         }
@@ -911,6 +914,7 @@ impl App {
                 icon: b.icon.as_slice(),
                 description: b.description.as_deref(),
                 tone: b.tone,
+                icon_only: b.icon_only,
             });
         }
         let multiline = buttons.iter().any(|b| b.icon.len() >= 2);
@@ -1136,7 +1140,7 @@ impl App {
                     .cloned()
             }),
         });
-        let (editing_id, label, icon_input, command, tone, original_action) =
+        let (editing_id, label, icon_input, command, tone, icon_only, original_action) =
             if let Some(b) = existing {
                 let cmd = match &b.action {
                     ActionSpec::RunCommand { command, .. } => command.clone(),
@@ -1146,6 +1150,7 @@ impl App {
                     ActionSpec::Notify { message, .. } => message.clone(),
                     ActionSpec::SelectTab { tab } => tab.clone(),
                     ActionSpec::PermissionRespond { request_id, .. } => request_id.clone(),
+                    ActionSpec::OpenDialog { dialog_id } => dialog_id.clone(),
                 };
                 (
                     Some(b.id),
@@ -1153,6 +1158,7 @@ impl App {
                     b.icon.join("|"),
                     cmd,
                     b.tone,
+                    b.icon_only,
                     Some(b.action),
                 )
             } else {
@@ -1162,6 +1168,7 @@ impl App {
                     "▶".to_string(),
                     String::new(),
                     Tone::Accent,
+                    false,
                     None,
                 )
             };
@@ -1178,6 +1185,7 @@ impl App {
             command,
             command_cursor,
             tone,
+            icon_only,
             active_field: 1, // start on Label
             original_action,
             error: None,
@@ -1193,6 +1201,7 @@ impl App {
         icon_input: String,
         command: String,
         tone: Tone,
+        icon_only: bool,
         original_action: Option<ActionSpec>,
     ) -> Result<(), String> {
         let label = label.trim().to_string();
@@ -1310,6 +1319,12 @@ impl App {
                 request_id,
                 decision,
             },
+            Some(ActionSpec::OpenDialog { dialog_id: _ }) => {
+                if command.is_empty() {
+                    return Err("Dialog id must not be empty".to_string());
+                }
+                ActionSpec::OpenDialog { dialog_id: command }
+            }
             None => {
                 if command.is_empty() {
                     return Err("Command must not be empty".to_string());
@@ -1330,6 +1345,7 @@ impl App {
             icon,
             description: Some(description_text),
             tone,
+            icon_only,
             action,
         };
         button.validate()?;

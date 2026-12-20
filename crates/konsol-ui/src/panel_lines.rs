@@ -293,6 +293,22 @@ fn render_nav(
         }
     };
 
+    // ---- Navigation header row (collapse toggle on the left) ----------
+    let nav_idx = out.lines.len() as u16;
+    let nav_sel = selected == Some("@nav:toggle");
+    let nav_style = if nav_sel {
+        Style::new()
+            .bg(theme.selection_bg)
+            .fg(theme.selection_fg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+    };
+    let nav_label = fit("  ◀ Navigation", width);
+    out.lines
+        .push(Line::from(Span::styled(nav_label, nav_style)));
+    out.record(nav_idx, "@nav:toggle".to_string());
+
     // ---- Shells ------------------------------------------------------
     header(out, "Shells");
     for shell in &nav.shells {
@@ -1524,6 +1540,7 @@ mod tests {
         let all: Vec<String> = (0..built.lines.len()).map(line_text).collect();
         let joined = all.join("\n");
         for needle in [
+            "◀ Navigation",
             "▍ Shells",
             "▸ shell",
             "+ New shell",
@@ -1549,6 +1566,7 @@ mod tests {
         assert_eq!(
             built.action_order,
             vec![
+                "@nav:toggle",
                 "@tab:tab-1",
                 "@tab:tab-2",
                 "@new-shell",

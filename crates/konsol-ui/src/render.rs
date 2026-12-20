@@ -195,14 +195,11 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
     buf.set_line(x, y, &brand, bw);
     x += bw + 1;
 
-    // Clickable sidebar collapse/expand toggle (◀ when open, ▶ when collapsed).
-    let toggle_label = if model.left_collapsed {
-        " ▶ "
-    } else {
-        " ◀ "
-    };
+    // When the left panel is collapsed, show a top-bar expand control; when
+    // open, the toggle lives in the sidebar's "Navigation" header row.
+    let toggle_label = " ▶ Navigation ";
     let toggle_w = str_width(toggle_label) as u16;
-    if toggle_w > 0 && x + toggle_w < area.right().saturating_sub(24) {
+    if model.left_collapsed && toggle_w > 0 && x + toggle_w < area.right().saturating_sub(24) {
         let toggle_rect = Rect::new(x, y, toggle_w, 1);
         buf.set_style(
             toggle_rect,
@@ -239,56 +236,45 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
         right_edge = settings_x.saturating_sub(1);
     }
 
-    let plugins_label = if model.plugins_total > 0 {
-        format!(
-            " Plugins {}/{} ",
-            model.plugins_installed, model.plugins_total
-        )
-    } else {
-        " Plugins ".to_string()
-    };
-    let plugins_w = str_width(&plugins_label) as u16;
-    let plugins_x = right_edge.saturating_sub(plugins_w);
-    if plugins_w > 0 && plugins_x > x + 6 {
-        let p_rect = Rect::new(plugins_x, y, plugins_w, 1);
-        let p_fg = if model.plugins_total > 0 && model.plugins_installed == model.plugins_total {
-            theme.success
-        } else {
-            theme.accent
-        };
-        buf.set_style(p_rect, Style::new().bg(theme.surface_alt).fg(p_fg));
+    // Deployed tasks manager chip (replaces the old Plugins / mcp+task text).
+    let deployed_label = format!(" Deployed tasks: {} ", model.deployed_tasks);
+    let deployed_w = str_width(&deployed_label) as u16;
+    let deployed_x = right_edge.saturating_sub(deployed_w);
+    if deployed_w > 0 && deployed_x > x + 6 {
+        let d_rect = Rect::new(deployed_x, y, deployed_w, 1);
+        buf.set_style(d_rect, Style::new().bg(theme.surface_alt).fg(theme.info));
         buf.set_line(
-            plugins_x,
+            deployed_x,
             y,
             &Line::from(Span::styled(
-                plugins_label,
-                Style::new().fg(p_fg).add_modifier(Modifier::BOLD),
+                deployed_label,
+                Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
             )),
-            plugins_w,
+            deployed_w,
         );
-        hits.plugins = Some(p_rect);
-        right_edge = plugins_x.saturating_sub(1);
+        hits.deployed_tasks = Some(d_rect);
+        right_edge = deployed_x.saturating_sub(1);
     }
 
-    let right_w = str_width(model.right_status) as u16;
-    let right_x = right_edge.saturating_sub(right_w + 1);
-    if right_x > x + 4 {
-        let line = Line::from(Span::styled(
-            model.right_status,
-            Style::new().fg(theme.muted),
-        ));
-        buf.set_line(
-            right_x,
-            y,
-            &line,
-            right_w.min(right_edge.saturating_sub(right_x)),
-        );
+    // Compact total system stats (shown when Settings -> Show system stats ON).
+    let stats = model.right_status;
+    let right_w = str_width(stats) as u16;
+    if right_w > 0 && right_edge > x + 12 {
+        let avail = right_edge.saturating_sub(x + 2) as usize;
+        let shown = ellipsize(stats, avail);
+        let shown_w = str_width(&shown) as u16;
+        let stats_x = right_edge.saturating_sub(shown_w);
+        if stats_x > x + 2 {
+            buf.set_line(
+                stats_x,
+                y,
+                &Line::from(Span::styled(shown, Style::new().fg(theme.muted))),
+                shown_w,
+            );
+            right_edge = stats_x.saturating_sub(1);
+        }
     }
-    let limit_x = if right_x > x + 8 {
-        right_x.saturating_sub(1)
-    } else {
-        right_edge.saturating_sub(1)
-    };
+    let limit_x = right_edge.saturating_sub(1);
 
     for (i, tab) in model.tabs.iter().enumerate() {
         let title = ellipsize(tab.title, 16);
@@ -611,18 +597,38 @@ fn render_toolbar(
         hits.toolbar_hits.push((add_rect, "@tb:add".to_string()));
     }
 
-    // Left-aligned scope chip: shows whether the ribbon is General or tied to
-    // a project. Clicking opens the scope/project picker overlay. It is
-    // truncated/hidden before it can overlap the + / ✎ controls on narrow
-    // terminals.
-    let scope_budget = limit_x.saturating_sub(area.x + 1) as usize;
+    // Far-left information icon (replaces the old placeholder sentence).
+    let info_label = " i ";
+    let info_w = str_width(info_label) as u16;
+    let mut x = area.x + 1;
+    if info_w > 0 && x.saturating_add(info_w) <= limit_x {
+        let info_y = area.y + area.height / 2;
+        let info_rect = Rect::new(x, info_y, info_w, 1);
+        buf.set_style(info_rect, Style::new().bg(theme.surface_alt).fg(theme.info));
+        buf.set_line(
+            x,
+            info_y,
+            &Line::from(Span::styled(
+                info_label,
+                Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+            )),
+            info_w,
+        );
+        hits.toolbar_hits.push((info_rect, "@tb:info".to_string()));
+        x = x.saturating_add(info_w + 1);
+    }
+
+    // Scope chip: shows General or the active project; click opens picker.
+    let scope_budget = limit_x.saturating_sub(x) as usize;
     let scope_text = match toolbar.project_name {
         Some(p) => {
             let prefix = " ▸ Project: ";
-            let fixed = str_width(prefix) + 1;
+            let suffix = " ";
+            // Prefix includes leading space + glyph + space + "Project:" + space
+            let fixed = str_width("▸ Project: ") + 2 + str_width(suffix);
             if scope_budget >= fixed + 4 {
                 let label_budget = (scope_budget - fixed).min(22);
-                format!("{prefix}{} ", ellipsize(p, label_budget))
+                format!("{prefix}{}{suffix}", ellipsize(p, label_budget))
             } else {
                 String::new()
             }
@@ -631,7 +637,6 @@ fn render_toolbar(
         None => String::new(),
     };
     let scope_w = str_width(&scope_text) as u16;
-    let mut x = area.x + 1;
     if scope_w > 0 && x.saturating_add(scope_w) <= limit_x {
         let scope_y = area.y + area.height / 2;
         let scope_rect = Rect::new(x, scope_y, scope_w, 1);
@@ -653,29 +658,15 @@ fn render_toolbar(
         x = x.saturating_add(scope_w + 1);
     }
     if toolbar.buttons.is_empty() {
-        let ctx = match toolbar.project_name {
-            Some(p) => {
-                format!("Actions · {p}  (agents can add buttons via MCP or click + Add Action)")
-            }
-            None => "Actions  (agents can add buttons via MCP or click + Add Action)".to_string(),
-        };
-        let avail = limit_x.saturating_sub(x) as usize;
-        if avail > 4 {
-            let shown = ellipsize(&ctx, avail);
-            buf.set_line(
-                x,
-                area.y,
-                &Line::from(Span::styled(shown, Style::new().fg(theme.dim))),
-                avail as u16,
-            );
-        }
         return;
     }
 
     if !toolbar.multiline || area.height < 3 {
         for btn in &toolbar.buttons {
             let glyph = btn.icon.first().map(String::as_str).unwrap_or("");
-            let base_text = if glyph.is_empty() {
+            let base_text = if btn.icon_only && !glyph.is_empty() {
+                format!(" {glyph} ")
+            } else if glyph.is_empty() {
                 format!(" {} ", btn.label)
             } else {
                 format!(" {glyph} {} ", btn.label)
@@ -747,7 +738,8 @@ fn render_toolbar(
         for btn in &toolbar.buttons {
             let icon0 = btn.icon.first().map(String::as_str).unwrap_or("");
             let icon1 = btn.icon.get(1).map(String::as_str).unwrap_or("");
-            let content_w = str_width(btn.label)
+            let label_src = if btn.icon_only { "" } else { btn.label };
+            let content_w = str_width(label_src)
                 .max(str_width(icon0))
                 .max(str_width(icon1))
                 .clamp(4, 20);
@@ -803,7 +795,7 @@ fn render_toolbar(
                     x,
                     area.y + 2,
                     &Line::from(Span::styled(
-                        center_text(btn.label, label_w),
+                        center_text(label_src, label_w),
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                     )),
                     label_w as u16,
@@ -823,7 +815,7 @@ fn render_toolbar(
                     x,
                     area.y + 2,
                     &Line::from(Span::styled(
-                        center_text(btn.label, label_w),
+                        center_text(label_src, label_w),
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                     )),
                     label_w as u16,
@@ -2870,6 +2862,14 @@ fn orch_summary_preview_lines(summary: &str) -> Vec<String> {
     lines
 }
 
+fn dialog_body_lines(body: &str) -> Vec<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    wrap_plain(trimmed, 72).into_iter().take(8).collect()
+}
+
 fn render_overlay(
     frame: &mut Frame,
     overlay: &OverlayModel<'_>,
@@ -3889,6 +3889,7 @@ fn render_overlay(
             editing_port,
             mcp_active_url,
             auto_mode,
+            show_system_stats,
             selected,
             plugins_installed,
             plugins_total,
@@ -4015,6 +4016,39 @@ fn render_overlay(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            let system_idx = auto_idx + 1;
+            let system_sel = *selected == system_idx && !editing_any;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if system_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "System stats: ",
+                    if system_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+                Span::styled(
+                    if *show_system_stats {
+                        "[x] ON  — show CPU / RAM / GPU totals and task process stats"
+                    } else {
+                        "[ ] OFF — hide system stats"
+                    },
+                    Style::new()
+                        .fg(if *show_system_stats {
+                            theme.success
+                        } else {
+                            theme.warning
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
             lines.push(Line::default());
             let (srv_dot, srv_status, srv_color) = match mcp_active_url {
                 Some(url) => ("● ", url.to_string(), theme.success),
@@ -4028,7 +4062,7 @@ fn render_overlay(
                 Span::styled(srv_dot, Style::new().fg(srv_color)),
                 Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
             ]));
-            let mcp_toggle_idx = hex_idx + 2;
+            let mcp_toggle_idx = hex_idx + 3;
             let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4059,7 +4093,7 @@ fn render_overlay(
                     }),
                 ),
             ]));
-            let mcp_port_idx = hex_idx + 3;
+            let mcp_port_idx = hex_idx + 4;
             let mcp_port_sel = (*selected == mcp_port_idx && !*editing_hex) || *editing_port;
             let mut port_spans = vec![
                 Span::styled(
@@ -4098,7 +4132,7 @@ fn render_overlay(
             }
             lines.push(Line::from(port_spans));
             lines.push(Line::default());
-            let plug_idx = hex_idx + 4;
+            let plug_idx = hex_idx + 5;
             let plug_sel = *selected == plug_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4416,6 +4450,202 @@ fn render_overlay(
             ));
             ("Action Bar Scope", 88, lines)
         }
+        OverlayModel::CustomDialog {
+            title,
+            body,
+            fields,
+            buttons,
+            error,
+        } => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            for line in dialog_body_lines(body) {
+                lines.push(plain_line(line, Style::new().fg(theme.text)));
+            }
+            lines.push(Line::default());
+            for f in fields {
+                lines.push(plain_line(
+                    f.label.clone(),
+                    if f.focused {
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ));
+                if f.focused {
+                    lines.push(dialog_input_line(&f.value, f.cursor, theme));
+                } else {
+                    lines.push(plain_line(
+                        format!("  {}", f.value),
+                        Style::new().fg(theme.text),
+                    ));
+                }
+            }
+            lines.push(Line::default());
+            for b in buttons {
+                let style = if b.focused {
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                        .bg(theme.surface_alt)
+                        .fg(theme.tone(b.tone))
+                        .add_modifier(Modifier::BOLD)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  [ {} ]  ", b.label),
+                    style,
+                )));
+            }
+            if let Some(err) = error {
+                lines.push(plain_line(
+                    format!("Error: {err}"),
+                    Style::new().fg(theme.danger),
+                ));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "Tab/Up/Down switch field/button · type to edit · Enter run · Esc close",
+                Style::new().fg(theme.dim),
+            ));
+            (title.as_str(), 76, lines)
+        }
+        OverlayModel::ToolbarInfo => {
+            let lines = vec![
+                plain_line(
+                    "Action Ribbon",
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ),
+                Line::default(),
+                plain_line(
+                    "The Action Ribbon sits under the tab bar. Its left chip shows the active",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "scope (General or Project) and opens a picker to switch and customize each.",
+                    Style::new().fg(theme.text),
+                ),
+                Line::default(),
+                plain_line(
+                    "+ adds a button. The edit pencil enters edit mode: drag buttons to reorder,",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "click one to edit it, press x on a button to delete it, Esc or click outside",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line("to leave edit mode.", Style::new().fg(theme.text)),
+                Line::default(),
+                plain_line(
+                    "Button actions: run a command, open a tab, start an agent task, notify,",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "type terminal input, select a tab, respond to permissions, or open an",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "agent-defined custom dialog (open_dialog). Buttons can show a plain terminal",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "icon glyph instead of text (icon_only). Agents manage the ribbon over MCP:",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "toolbar_get, toolbar_upsert_button, toolbar_remove_button; dialogs via",
+                    Style::new().fg(theme.text),
+                ),
+                plain_line(
+                    "ui_register_dialog / ui_open_dialog / ui_remove_dialog.",
+                    Style::new().fg(theme.text),
+                ),
+                Line::default(),
+                plain_line("Esc / Enter close", Style::new().fg(theme.dim)),
+            ];
+            ("Action Ribbon Info", 84, lines)
+        }
+        OverlayModel::TaskManager(view) => {
+            let mut lines = vec![
+                if view.stats_line.is_empty() {
+                    plain_line("System stats unavailable", Style::new().fg(theme.dim))
+                } else {
+                    plain_line(
+                        format!("System: {}", view.stats_line),
+                        Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+                    )
+                },
+                Line::default(),
+                plain_line(
+                    "  TASK                                STATUS      CPU     RAM  ACTION",
+                    Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if view.rows.is_empty() {
+                lines.push(plain_line(
+                    "  No deployed or running tasks.",
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                let max_visible = 10usize;
+                let sel = view.selected.min(view.rows.len().saturating_sub(1));
+                let win_start = if sel >= max_visible {
+                    sel + 1 - max_visible
+                } else {
+                    0
+                };
+                let win_end = (win_start + max_visible).min(view.rows.len());
+                for idx in win_start..win_end {
+                    let row = &view.rows[idx];
+                    let is_sel = idx == sel;
+                    let base = if is_sel {
+                        Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+                    } else {
+                        Style::new().fg(theme.text)
+                    };
+                    let marker = if is_sel { "▸ " } else { "  " };
+                    let title = format!("{:<32}", ellipsize(&row.title, 32));
+                    let status = format!("{:<9}", ellipsize(&row.status, 9));
+                    let cpu = format!("{:>5}", ellipsize(&row.cpu, 5));
+                    let ram = format!("{:>7}", ellipsize(&row.ram, 7));
+                    lines.push(Line::from(vec![
+                        Span::styled(marker.to_string(), base.fg(theme.accent)),
+                        Span::styled(title, base.add_modifier(Modifier::BOLD)),
+                        Span::styled(" ", base),
+                        Span::styled(
+                            status,
+                            if is_sel {
+                                base
+                            } else {
+                                Style::new().fg(theme.tone(row.status_tone))
+                            },
+                        ),
+                        Span::styled(" ", base),
+                        Span::styled(cpu, base.fg(theme.info)),
+                        Span::styled(" ", base),
+                        Span::styled(ram, base.fg(theme.muted)),
+                        Span::styled(
+                            "  [Stop]",
+                            if is_sel {
+                                Style::new()
+                                    .bg(theme.selection_bg)
+                                    .fg(theme.danger)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::new().fg(theme.danger).add_modifier(Modifier::BOLD)
+                            },
+                        ),
+                    ]));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓ select · Enter open tab · x/Delete stop & close · r refresh stats · Esc close",
+                Style::new().fg(theme.dim),
+            ));
+            ("Deployed Tasks", 96, lines)
+        }
         OverlayModel::RemoteEditor {
             is_edit,
             kind,
@@ -4520,6 +4750,7 @@ fn render_overlay(
             command,
             command_cursor,
             tone,
+            icon_only,
             active_field,
             error,
         } => {
@@ -4583,6 +4814,23 @@ fn render_overlay(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
+                Line::from(vec![
+                    Span::styled("Icon-only (Space): ", field_lbl(5)),
+                    Span::styled(
+                        if *icon_only {
+                            " [x] ON — show the plain icon only (label kept as metadata) "
+                        } else {
+                            " [ ] OFF — show icon + label "
+                        },
+                        Style::new()
+                            .fg(if *icon_only {
+                                theme.success
+                            } else {
+                                theme.muted
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
             ];
             if let Some(err) = error {
                 lines.push(plain_line(
@@ -4606,7 +4854,7 @@ fn render_overlay(
                 ),
             ]));
             lines.push(plain_line(
-                "Tab / ↑↓ switch field · Space cycle Scope/Tone · Enter save · Esc cancel",
+                "Tab / ↑↓ switch field · Space cycle Scope/Tone/Icon-only · Enter save · Esc cancel",
                 Style::new().fg(theme.dim),
             ));
             let title = if *is_edit {
@@ -4964,7 +5212,8 @@ fn render_overlay(
                     "@settings:hex".into(),
                 ));
             }
-            // hex_row + 1 is Auto mode, +2 blank, +3 MCP header, +4 toggle, +5 port, +6 blank, +7 plugins
+            // hex_row +1 Auto, +2 System stats, +3 blank, +4 MCP header,
+            // +5 toggle, +6 port, +7 blank, +8 plugins.
             let auto_row = hex_row + 1;
             if auto_row < padded.height {
                 overlay_hits.push((
@@ -4972,21 +5221,28 @@ fn render_overlay(
                     "@settings:auto-mode".into(),
                 ));
             }
-            let mcp_toggle_row = hex_row + 4;
+            let system_row = hex_row + 2;
+            if system_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + system_row, padded.width, 1),
+                    "@settings:system-stats".into(),
+                ));
+            }
+            let mcp_toggle_row = hex_row + 5;
             if mcp_toggle_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + mcp_toggle_row, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
-            let mcp_port_row = hex_row + 5;
+            let mcp_port_row = hex_row + 6;
             if mcp_port_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + mcp_port_row, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
-            let plug_row = hex_row + 7;
+            let plug_row = hex_row + 8;
             if plug_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + plug_row, padded.width, 1),
@@ -5096,6 +5352,64 @@ fn render_overlay(
                 }
             }
         }
+        OverlayModel::TaskManager(view) => {
+            if !view.rows.is_empty() {
+                let max_visible = 10usize;
+                let sel = view.selected.min(view.rows.len().saturating_sub(1));
+                let win_start = if sel >= max_visible {
+                    sel + 1 - max_visible
+                } else {
+                    0
+                };
+                let win_end = (win_start + max_visible).min(view.rows.len());
+                for (vi, idx) in (win_start..win_end).enumerate() {
+                    let row = 3 + vi as u16;
+                    if row < padded.height {
+                        // "[Stop]" is rendered at fixed column 60 (2 marker +
+                        // 32 title + 1 + 9 status + 1 + 5 cpu + 1 + 7 ram + 2).
+                        if padded.width >= 66 {
+                            overlay_hits.push((
+                                Rect::new(padded.x + 60, padded.y + row, 6, 1),
+                                format!("@tm:kill:{}", view.rows[idx].task_id),
+                            ));
+                        }
+                        overlay_hits.push((
+                            Rect::new(padded.x, padded.y + row, padded.width, 1),
+                            format!("@tm:open:{}", view.rows[idx].task_id),
+                        ));
+                    }
+                }
+            }
+        }
+        OverlayModel::CustomDialog {
+            body,
+            fields,
+            buttons,
+            ..
+        } => {
+            let body_rows = dialog_body_lines(body).len() as u16;
+            let fields_start = body_rows + 1;
+            for i in 0..fields.len() {
+                let label_row = fields_start + (i as u16) * 2;
+                if label_row < padded.height {
+                    let rows = if label_row + 1 < padded.height { 2 } else { 1 };
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + label_row, padded.width, rows),
+                        format!("@dialog:field:{i}"),
+                    ));
+                }
+            }
+            let buttons_start = fields_start + (fields.len() as u16) * 2 + 1;
+            for i in 0..buttons.len() {
+                let row = buttons_start + i as u16;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@dialog:btn:{i}"),
+                    ));
+                }
+            }
+        }
         OverlayModel::RemoteEditor { error, .. } => {
             for (field, row) in [(0u8, 0u16), (1, 3), (2, 6), (3, 9), (4, 12), (5, 15)] {
                 if row < padded.height {
@@ -5124,7 +5438,7 @@ fn render_overlay(
         }
         OverlayModel::ToolbarEditor { error, .. } => {
             let err_rows = usize::from(error.is_some());
-            let btn_row = (13 + err_rows) as u16;
+            let btn_row = (14 + err_rows) as u16;
             if btn_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + btn_row, 8, 1),
@@ -5546,6 +5860,7 @@ mod tests {
             selection: None,
             plugins_installed: 0,
             plugins_total: 0,
+            deployed_tasks: 0,
         };
         let backend = TestBackend::new(90, 24);
         let mut terminal = Terminal::new(backend).unwrap();

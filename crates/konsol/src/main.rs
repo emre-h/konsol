@@ -10,6 +10,7 @@ mod plugins;
 mod projects;
 mod remotes;
 mod store;
+mod sysmon;
 mod text_input;
 mod worktree;
 

@@ -8,8 +8,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    PermissionDecision, SendMode, Side, TabSpec, TaskSpec, TaskStatus, Tone, ToolbarButton,
-    ToolbarScope, Widget, WidgetBody,
+    CustomDialog, PermissionDecision, SendMode, Side, TabSpec, TaskSpec, TaskStatus, Tone,
+    ToolbarButton, ToolbarScope, Widget, WidgetBody,
 };
 
 /// Error returned by a command execution. This is a *tool* error for MCP
@@ -73,6 +73,18 @@ pub enum AppCommand {
         tab: Option<String>,
         side: Side,
         title: String,
+    },
+    /// Register or replace an agent-defined custom dialog.
+    UiRegisterDialog {
+        dialog: CustomDialog,
+    },
+    /// Remove a registered custom dialog.
+    UiRemoveDialog {
+        dialog_id: String,
+    },
+    /// Open a registered custom dialog as a modal overlay.
+    UiOpenDialog {
+        dialog_id: String,
     },
     ActionInvoke {
         action_id: String,

@@ -174,6 +174,8 @@ pub enum ActionSpec {
         request_id: String,
         decision: PermissionDecision,
     },
+    /// Open an agent-defined custom dialog registered via MCP.
+    OpenDialog { dialog_id: String },
 }
 
 impl ActionSpec {
@@ -186,6 +188,7 @@ impl ActionSpec {
             Self::Notify { .. } => "notify",
             Self::SelectTab { .. } => "select_tab",
             Self::PermissionRespond { .. } => "permission_respond",
+            Self::OpenDialog { .. } => "open_dialog",
         }
     }
 
@@ -280,7 +283,111 @@ impl ActionSpec {
                 }
                 limit("request_id", request_id, 80)
             }
+            Self::OpenDialog { dialog_id } => {
+                if dialog_id.trim().is_empty() {
+                    return Err("open_dialog.dialog_id must not be empty".into());
+                }
+                limit("dialog_id", dialog_id, 120)
+            }
         }
+    }
+}
+
+/// Optional text input inside an agent-defined custom dialog.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomDialogField {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub default: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+}
+
+/// One button in an agent-defined custom dialog. Its action runs with the
+/// dialog's origin tab; `{{field_id}}` placeholders are substituted with the
+/// current input values before execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomDialogButton {
+    pub label: String,
+    #[serde(default)]
+    pub tone: Option<Tone>,
+    pub action: ActionSpec,
+    #[serde(default = "yes")]
+    pub close: bool,
+}
+
+/// Agent-defined custom dialog (registered/opened via MCP).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomDialog {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub fields: Vec<CustomDialogField>,
+    #[serde(default)]
+    pub buttons: Vec<CustomDialogButton>,
+}
+
+impl CustomDialog {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("dialog id must not be empty".into());
+        }
+        if self.id.chars().count() > 80 {
+            return Err("dialog id is too long (max 80 chars)".into());
+        }
+        if self.title.trim().is_empty() {
+            return Err("dialog title must not be empty".into());
+        }
+        if self.title.chars().count() > 120 {
+            return Err("dialog title is too long (max 120 chars)".into());
+        }
+        if self.body.chars().count() > 4000 {
+            return Err("dialog body is too long (max 4000 chars)".into());
+        }
+        if self.fields.len() > 8 {
+            return Err("dialog supports at most 8 fields".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for f in &self.fields {
+            let id = f.id.trim();
+            if id.is_empty() {
+                return Err("dialog field id must not be empty".into());
+            }
+            if !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(format!("dialog field id '{id}' must be alphanumeric/_/-"));
+            }
+            if !ids.insert(id.to_string()) {
+                return Err(format!("duplicate dialog field id '{id}'"));
+            }
+            if f.label.chars().count() > 80 {
+                return Err("dialog field label is too long (max 80 chars)".into());
+            }
+            if f.default.chars().count() > 500 {
+                return Err("dialog field default is too long (max 500 chars)".into());
+            }
+        }
+        if self.buttons.is_empty() {
+            return Err("dialog needs at least one button".into());
+        }
+        if self.buttons.len() > 8 {
+            return Err("dialog supports at most 8 buttons".into());
+        }
+        for b in &self.buttons {
+            if b.label.trim().is_empty() {
+                return Err("dialog button label must not be empty".into());
+            }
+            if b.label.chars().count() > 40 {
+                return Err("dialog button label is too long (max 40 chars)".into());
+            }
+            b.action.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -845,6 +952,9 @@ pub struct ToolbarButton {
     pub description: Option<String>,
     #[serde(default)]
     pub tone: Tone,
+    /// Render the icon glyph/art without the text label (plain icon button).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub icon_only: bool,
     pub action: ActionSpec,
 }
 
@@ -854,6 +964,9 @@ impl ToolbarButton {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.icon_only && self.icon.iter().all(|line| line.trim().is_empty()) {
+            return Err("icon-only toolbar button needs an icon glyph".to_string());
+        }
         if self.label.trim().is_empty() {
             return Err("toolbar button label must not be empty".to_string());
         }

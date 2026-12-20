@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use konsol_core::{
-    ActivityEvent, AgentMessage, Orchestration, PermissionRequestRecord, PermissionStatus, Project,
-    RemoteConnection, Task, TaskStatus, ToolbarButton, WorktreeRecord,
+    ActivityEvent, AgentMessage, CustomDialog, Orchestration, PermissionRequestRecord,
+    PermissionStatus, Project, RemoteConnection, Task, TaskStatus, ToolbarButton, WorktreeRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +41,8 @@ pub struct PersistedState {
     pub global_toolbar: Vec<ToolbarButton>,
     #[serde(default)]
     pub remotes: Vec<RemoteConnection>,
+    #[serde(default)]
+    pub custom_dialogs: Vec<CustomDialog>,
 }
 
 impl PersistedState {
@@ -426,6 +428,7 @@ impl StateStore {
                 projects: Vec::new(),
                 global_toolbar: Vec::new(),
                 remotes: Vec::new(),
+                custom_dialogs: Vec::new(),
             }
         } else {
             return Ok(None);
@@ -626,6 +629,7 @@ mod tests {
             projects: Vec::new(),
             global_toolbar: Vec::new(),
             remotes: Vec::new(),
+            custom_dialogs: Vec::new(),
         };
         store.save_snapshot(&state).unwrap();
         store
@@ -716,6 +720,7 @@ mod tests {
             projects: Vec::new(),
             global_toolbar: vec![button],
             remotes: Vec::new(),
+            custom_dialogs: Vec::new(),
         };
         store.save_snapshot_only(&state).unwrap();
         // User removed every global button: toolbar.json exists and is empty [].
@@ -754,6 +759,7 @@ mod tests {
             projects: Vec::new(),
             global_toolbar: Vec::new(),
             remotes: vec![remote.clone()],
+            custom_dialogs: Vec::new(),
         };
         store.save_snapshot(&state).unwrap();
         // No remotes dir yet -> legacy snapshot fallback still loads it.

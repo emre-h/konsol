@@ -158,6 +158,15 @@ fn action_schema() -> Value {
                     "request_id": {"type": "string"},
                     "decision": {"type": "string", "enum": ["allow_once", "allow_always", "reject"]}
                 }
+            },
+            {
+                "type": "object",
+                "description": "Open an agent-defined custom dialog registered with ui_register_dialog.",
+                "required": ["kind", "dialog_id"],
+                "properties": {
+                    "kind": {"const": "open_dialog"},
+                    "dialog_id": {"type": "string"}
+                }
             }
         ]
     })
@@ -358,6 +367,75 @@ pub fn all_tools() -> Vec<ToolDef> {
                     "title": {"type": "string"}
                 }),
                 &["side", "title"],
+            ),
+            read_only: false,
+            destructive: false,
+        },
+        ToolDef {
+            name: "ui_register_dialog",
+            title: "Register custom dialog",
+            description: "Register or replace an agent-defined modal dialog. The dialog has a title, optional wrapped body text, optional text input fields and buttons whose actions run with the originating tab. Use `{{field_id}}` in actions to substitute input values. Open it via ui_open_dialog or an ActionSpec open_dialog button.",
+            input_schema: obj(
+                json!({
+                    "id": {"type": "string", "description": "Dialog id (letters, digits, _ -). Auto-generated when omitted."},
+                    "title": {"type": "string", "description": "Dialog title (max 120 chars)."},
+                    "body": {"type": "string", "description": "Optional body text (max 4000 chars)."},
+                    "fields": {
+                        "type": "array",
+                        "description": "Optional text input fields (max 8).",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "label"],
+                            "properties": {
+                                "id": {"type": "string", "description": "Field id used in {{id}} placeholders."},
+                                "label": {"type": "string"},
+                                "default": {"type": "string", "default": ""},
+                                "placeholder": {"type": "string"}
+                            }
+                        }
+                    },
+                    "buttons": {
+                        "type": "array",
+                        "description": "Buttons (1-8).",
+                        "items": {
+                            "type": "object",
+                            "required": ["label", "action"],
+                            "properties": {
+                                "label": {"type": "string"},
+                                "tone": tone_schema(),
+                                "close": {"type": "boolean", "default": true, "description": "Close the dialog before running the action."},
+                                "action": action_schema()
+                            }
+                        }
+                    }
+                }),
+                &["title", "buttons"],
+            ),
+            read_only: false,
+            destructive: false,
+        },
+        ToolDef {
+            name: "ui_remove_dialog",
+            title: "Remove custom dialog",
+            description: "Remove a registered custom dialog by id.",
+            input_schema: obj(
+                json!({
+                    "dialog_id": {"type": "string"}
+                }),
+                &["dialog_id"],
+            ),
+            read_only: false,
+            destructive: true,
+        },
+        ToolDef {
+            name: "ui_open_dialog",
+            title: "Open custom dialog",
+            description: "Open a registered custom dialog as a modal overlay.",
+            input_schema: obj(
+                json!({
+                    "dialog_id": {"type": "string"}
+                }),
+                &["dialog_id"],
             ),
             read_only: false,
             destructive: false,
@@ -870,6 +948,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                                     {"type": "array", "items": {"type": "string"}, "maxItems": 2}
                                 ]
                             },
+                            "icon_only": {"type": "boolean", "default": false, "description": "Render only the plain icon glyph/art (hide the text label); label is still required as metadata."},
                             "description": {"type": "string", "description": "Optional short description shown in the Project overview toolbar editor."},
                             "tone": {"type": "string", "enum": ["neutral", "accent", "success", "warning", "danger", "info", "muted"]},
                             "action": action_schema()
@@ -961,6 +1040,9 @@ mod tests {
             "toolbar_get",
             "toolbar_upsert_button",
             "toolbar_remove_button",
+            "ui_register_dialog",
+            "ui_remove_dialog",
+            "ui_open_dialog",
         ] {
             assert!(names.contains(expected), "missing tool {expected}");
         }

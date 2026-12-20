@@ -38,6 +38,8 @@ struct ToolbarButtonInput {
     id: Option<String>,
     label: String,
     icon: Option<IconInput>,
+    #[serde(default)]
+    icon_only: bool,
     description: Option<String>,
     tone: Option<String>,
     action: ActionSpec,
@@ -121,6 +123,28 @@ struct UiSetPanelTitleArgs {
     tab: Option<String>,
     side: Side,
     title: String,
+}
+
+#[derive(Deserialize)]
+struct UiRegisterDialogArgs {
+    #[serde(default)]
+    id: Option<String>,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    fields: Vec<konsol_core::CustomDialogField>,
+    buttons: Vec<konsol_core::CustomDialogButton>,
+}
+
+#[derive(Deserialize)]
+struct UiRemoveDialogArgs {
+    dialog_id: String,
+}
+
+#[derive(Deserialize)]
+struct UiOpenDialogArgs {
+    dialog_id: String,
 }
 
 #[derive(Deserialize)]
@@ -510,6 +534,46 @@ pub async fn call_tool(
                     tab: a.tab.or_else(|| caller.tab_id.clone()),
                     side: a.side,
                     title: a.title,
+                },
+            )
+            .await
+        }
+        "ui_register_dialog" => {
+            let a: UiRegisterDialogArgs = parse(args)?;
+            let mut dialog = konsol_core::CustomDialog {
+                id: a.id.unwrap_or_default(),
+                title: a.title,
+                body: a.body,
+                fields: a.fields,
+                buttons: a.buttons,
+            };
+            if dialog.id.trim().is_empty() {
+                dialog.id = caller
+                    .tab_id
+                    .clone()
+                    .map(|t| format!("dlg-{t}"))
+                    .unwrap_or_else(|| "dlg-1".to_string());
+            }
+            run_as(bus, caller, AppCommand::UiRegisterDialog { dialog }).await
+        }
+        "ui_remove_dialog" => {
+            let a: UiRemoveDialogArgs = parse(args)?;
+            run_as(
+                bus,
+                caller,
+                AppCommand::UiRemoveDialog {
+                    dialog_id: a.dialog_id,
+                },
+            )
+            .await
+        }
+        "ui_open_dialog" => {
+            let a: UiOpenDialogArgs = parse(args)?;
+            run_as(
+                bus,
+                caller,
+                AppCommand::UiOpenDialog {
+                    dialog_id: a.dialog_id,
                 },
             )
             .await
@@ -1077,6 +1141,7 @@ pub async fn call_tool(
                 icon,
                 description: a.button.description,
                 tone,
+                icon_only: a.button.icon_only,
                 action: a.button.action,
             };
             button.validate().map_err(RpcError::InvalidParams)?;

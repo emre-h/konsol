@@ -259,6 +259,7 @@ pub struct ToolbarButtonView<'a> {
     pub icon: &'a [String],
     pub description: Option<&'a str>,
     pub tone: Tone,
+    pub icon_only: bool,
 }
 
 /// View model for the customizable Action Ribbon between the top tab bar and
@@ -518,6 +519,7 @@ pub enum OverlayModel<'a> {
         editing_port: bool,
         mcp_active_url: Option<&'a str>,
         auto_mode: bool,
+        show_system_stats: bool,
         selected: usize,
         plugins_installed: usize,
         plugins_total: usize,
@@ -549,12 +551,22 @@ pub enum OverlayModel<'a> {
         command: &'a str,
         command_cursor: usize,
         tone: Tone,
+        icon_only: bool,
         active_field: usize,
         error: Option<&'a str>,
     },
     ToolbarScopePicker {
         selected: usize,
         items: Vec<ToolbarScopeOption>,
+    },
+    TaskManager(TaskManagerView),
+    ToolbarInfo,
+    CustomDialog {
+        title: String,
+        body: String,
+        fields: Vec<DialogFieldView>,
+        buttons: Vec<DialogButtonView>,
+        error: Option<&'a str>,
     },
     RemoteEditor {
         is_edit: bool,
@@ -580,6 +592,37 @@ pub enum OverlayModel<'a> {
     },
 }
 
+pub struct DialogFieldView {
+    pub label: String,
+    pub value: String,
+    pub cursor: usize,
+    pub focused: bool,
+}
+
+pub struct DialogButtonView {
+    pub label: String,
+    pub tone: Tone,
+    pub focused: bool,
+}
+
+/// One row in the Deployed Tasks manager overlay.
+pub struct TaskManagerRow {
+    pub task_id: String,
+    pub title: String,
+    pub status: String,
+    pub status_tone: Tone,
+    pub cpu: String,
+    pub ram: String,
+    pub pid: Option<u32>,
+}
+
+/// View model for the top-bar Deployed Tasks / system monitor overlay.
+pub struct TaskManagerView {
+    pub rows: Vec<TaskManagerRow>,
+    pub selected: usize,
+    pub stats_line: String,
+}
+
 pub struct ScreenModel<'a> {
     pub theme: &'a Theme,
     pub brand: &'a str,
@@ -603,6 +646,8 @@ pub struct ScreenModel<'a> {
     pub selection: Option<TextSelection>,
     pub plugins_installed: usize,
     pub plugins_total: usize,
+    /// Number of live/deployed tasks shown in the top-bar Deployed Tasks chip.
+    pub deployed_tasks: usize,
 }
 
 /// Interaction regions captured while rendering. The app stores these to
@@ -613,6 +658,8 @@ pub struct UiHits {
     pub plus: Option<Rect>,
     pub settings: Option<Rect>,
     pub plugins: Option<Rect>,
+    /// Top-bar clickable "Deployed tasks: N" chip.
+    pub deployed_tasks: Option<Rect>,
     /// Clickable buttons inside the customizable Action Ribbon.
     pub toolbar_hits: Vec<(Rect, String)>,
     /// Top-bar toggle button that collapses/expands the left menu.

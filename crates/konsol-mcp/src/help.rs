@@ -309,6 +309,61 @@ toolbar_upsert_button {
 }
 ```
 
+### Icon-only buttons
+
+Set `"icon_only": true` to render just the plain icon glyph/art (the `label` is
+kept as metadata) and use `"kind": "open_dialog"` to open a registered dialog:
+
+```json
+toolbar_upsert_button {
+  "scope": "global",
+  "button": {
+    "id": "open-deploy",
+    "label": "Deploy",
+    "icon": "▶",
+    "icon_only": true,
+    "action": { "kind": "open_dialog", "dialog_id": "deploy-dialog" }
+  }
+}
+```
+
+## Agent-defined Custom Dialogs
+
+Register a modal dialog with optional text fields and action buttons, then open
+it from the toolbar, a sidebar button, or directly. `{{field_id}}` placeholders
+in button actions are replaced with the current field values.
+
+```json
+ui_register_dialog {
+  "id": "deploy-dialog",
+  "title": "Deploy Service",
+  "body": "Choose an environment and confirm.",
+  "fields": [
+    { "id": "env", "label": "Environment", "default": "staging" }
+  ],
+  "buttons": [
+    {
+      "label": "Deploy",
+      "tone": "success",
+      "action": {
+        "kind": "run_command",
+        "title": "Deploy {{env}}",
+        "command": "deploy-scripts/deploy.sh {{env}}",
+        "activate": true
+      }
+    }
+  ]
+}
+
+ui_open_dialog { "dialog_id": "deploy-dialog" }
+ui_remove_dialog { "dialog_id": "deploy-dialog" }
+```
+
+Dialogs are persisted in state, accept up to 8 fields and 8 buttons, and run
+button actions with the dialog's originating tab as context. In the dialog use
+`Tab`/`Up`/`Down` to move between fields and buttons, type to edit fields,
+`Enter` to activate a button, and `Esc` to close.
+
 ## Tips
 
 - Prefer explicit ids for buttons you will invoke later (`"id": "deploy"`).
