@@ -254,6 +254,11 @@ pub struct CallerIdentity {
     pub task_id: Option<String>,
     pub tab_id: Option<String>,
     pub token: Option<String>,
+    /// True only for authenticated human/operator callers (CLI bridge, UI or
+    /// internal app commands). MCP HTTP requests set this only after validating
+    /// the session operator token, so an unscoped agent request cannot escalate
+    /// to admin by stripping its per-task query string.
+    pub operator: bool,
 }
 
 /// Envelope carrying a command, caller identity and the channel for its reply.

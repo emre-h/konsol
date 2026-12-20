@@ -403,6 +403,10 @@ pub struct InstanceInfo {
     pub cwd: String,
     pub version: String,
     pub started_at: String,
+    /// Session operator token used by the local CLI bridge for unscoped MCP
+    /// requests. Never injected into agent environments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_token: Option<String>,
 }
 
 impl InstanceInfo {

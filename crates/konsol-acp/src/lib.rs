@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
-use konsol_core::PermissionOption;
+use konsol_core::{PermissionOption, PermissionPolicy, TaskScope};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -89,6 +89,10 @@ pub struct AcpSpawnRequest {
     /// Optional previous ACP session id to resume via `session/load`.
     pub resume_session_id: Option<String>,
     pub client_version: String,
+    /// Effective task permission policy used to gate legacy `fs/write_text_file`.
+    pub permission_policy: PermissionPolicy,
+    /// Optional task file scope (readonly/writable patterns).
+    pub scope: Option<TaskScope>,
 }
 
 /// Reply sent back to an ACP agent's `session/request_permission` call.
@@ -195,6 +199,8 @@ struct AcpInner {
     alive: AtomicBool,
     busy: AtomicBool,
     exit_code: Mutex<Option<i32>>,
+    permission_policy: Mutex<PermissionPolicy>,
+    scope: Mutex<Option<TaskScope>>,
     events: UnboundedSender<AcpEvent>,
 }
 
@@ -270,6 +276,8 @@ impl AcpHandle {
             alive: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             exit_code: Mutex::new(None),
+            permission_policy: Mutex::new(req.permission_policy),
+            scope: Mutex::new(req.scope.clone()),
             events,
         });
 
@@ -336,6 +344,17 @@ impl AcpHandle {
 
     pub fn is_busy(&self) -> bool {
         self.inner.busy.load(Ordering::SeqCst)
+    }
+
+    /// Update the effective permission policy / scope used by client-side ACP
+    /// filesystem methods (called once the owning task record exists).
+    pub fn set_fs_policy(&self, policy: PermissionPolicy, scope: Option<TaskScope>) {
+        if let Ok(mut p) = self.inner.permission_policy.lock() {
+            *p = policy;
+        }
+        if let Ok(mut s) = self.inner.scope.lock() {
+            *s = scope;
+        }
     }
 
     pub fn exit_code(&self) -> Option<i32> {
@@ -953,8 +972,23 @@ impl AcpHandle {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| (-32602, "missing content".to_string()))?;
+                let policy = self
+                    .inner
+                    .permission_policy
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(PermissionPolicy::ReadOnly);
+                let scope = self.inner.scope.lock().ok().and_then(|g| g.clone());
                 let resolved = resolve_scoped_path(&self.inner.cwd, raw_path)
                     .map_err(|e| (-32000, e.to_string()))?;
+                enforce_fs_write_policy(
+                    policy,
+                    scope.as_ref(),
+                    &self.inner.cwd,
+                    &resolved,
+                    raw_path,
+                )
+                .map_err(|e| (-32000, e))?;
                 if let Some(parent) = resolved.parent() {
                     tokio::fs::create_dir_all(parent)
                         .await
@@ -1027,6 +1061,73 @@ fn extract_tool_detail(obj: &Value) -> Option<String> {
 }
 
 /// Resolve `raw_path` relative to `cwd` and refuse path traversal outside `cwd`.
+/// Lexical scope-pattern match against a path relative to the workspace root.
+/// Supports entries like `src/**`, `crates/api`, or exact relative paths.
+pub fn scope_pattern_matches(pattern: &str, rel: &str) -> bool {
+    let raw = pattern.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let pat = raw
+        .trim_start_matches("./")
+        .trim_end_matches("/**")
+        .trim_end_matches('/');
+    if pat.is_empty() {
+        return true;
+    }
+    rel == pat || rel.starts_with(&format!("{pat}/"))
+}
+
+/// Policy gate for ACP legacy `fs/write_text_file`. ReadOnly and AskUser
+/// reject direct writes (the agent must ask the user through a permission
+/// request), and AutoInWorktree/AutoAll remain bounded by the task scope.
+pub fn enforce_fs_write_policy(
+    policy: PermissionPolicy,
+    scope: Option<&TaskScope>,
+    cwd: &Path,
+    resolved: &Path,
+    raw_path: &str,
+) -> std::result::Result<(), String> {
+    if matches!(
+        policy,
+        PermissionPolicy::ReadOnly | PermissionPolicy::AskUser
+    ) {
+        return Err(
+            "fs/write_text_file rejected by task permission policy (requires user approval or read-only)"
+                .to_string(),
+        );
+    }
+    let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let rel = resolved
+        .strip_prefix(&root)
+        .unwrap_or(resolved)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Some(scope) = scope {
+        if !scope.readonly.is_empty()
+            && scope
+                .readonly
+                .iter()
+                .any(|pat| scope_pattern_matches(pat, &rel))
+        {
+            return Err(format!(
+                "fs/write_text_file rejected: '{raw_path}' is outside the task's writable scope"
+            ));
+        }
+        if !scope.writable.is_empty()
+            && !scope
+                .writable
+                .iter()
+                .any(|pat| scope_pattern_matches(pat, &rel))
+        {
+            return Err(format!(
+                "fs/write_text_file rejected: '{raw_path}' is outside the task's writable scope"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve_scoped_path(cwd: &Path, raw_path: &str) -> Result<PathBuf> {
     let candidate = Path::new(raw_path);
     let joined = if candidate.is_absolute() {
@@ -1216,6 +1317,8 @@ for line in sys.stdin:
                 }],
                 resume_session_id: None,
                 client_version: "0.2.0-test".into(),
+                permission_policy: PermissionPolicy::AutoInWorktree,
+                scope: None,
             },
             tx,
         )
@@ -1279,5 +1382,69 @@ for line in sys.stdin:
         assert_eq!(got_message, "perm=selected");
         assert!(got_done);
         handle.kill();
+    }
+    #[test]
+    fn fs_write_policy_and_scope_patterns_enforce_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let resolved = resolve_scoped_path(root, "src/main.rs").unwrap();
+        assert!(
+            enforce_fs_write_policy(
+                PermissionPolicy::ReadOnly,
+                None,
+                root,
+                &resolved,
+                "src/main.rs"
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_fs_write_policy(
+                PermissionPolicy::AskUser,
+                None,
+                root,
+                &resolved,
+                "src/main.rs"
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_fs_write_policy(
+                PermissionPolicy::AutoInWorktree,
+                None,
+                root,
+                &resolved,
+                "src/main.rs"
+            )
+            .is_ok()
+        );
+        let scope = TaskScope {
+            readonly: vec!["docs/**".into()],
+            writable: vec!["src/**".into()],
+        };
+        assert!(
+            enforce_fs_write_policy(
+                PermissionPolicy::AutoInWorktree,
+                Some(&scope),
+                root,
+                &resolved,
+                "src/main.rs"
+            )
+            .is_ok()
+        );
+        let outside = resolve_scoped_path(root, "tests/t.rs").unwrap();
+        assert!(
+            enforce_fs_write_policy(
+                PermissionPolicy::AutoAll,
+                Some(&scope),
+                root,
+                &outside,
+                "tests/t.rs"
+            )
+            .is_err()
+        );
+        assert!(resolve_scoped_path(root, "src/../../etc/passwd").is_err());
+        assert!(scope_pattern_matches("src/**", "src/a/b.rs"));
+        assert!(!scope_pattern_matches("src/**", "srcx/a.rs"));
     }
 }

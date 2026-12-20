@@ -131,13 +131,15 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Some(Command::McpBridge { url }) => {
+            let info = InstanceInfo::read().ok();
+            let operator_token = info.as_ref().and_then(|i| i.operator_token.clone());
             let url = match url {
                 Some(url) => url.clone(),
-                None => InstanceInfo::read()?.url.ok_or_else(|| {
+                None => info.and_then(|i| i.url).ok_or_else(|| {
                     anyhow!("no MCP endpoint in the running instance; is konsol running?")
                 })?,
             };
-            bridge::run_stdio_bridge(url).await
+            bridge::run_stdio_bridge_with_operator_token(url, operator_token).await
         }
         Some(Command::Config { cmd }) => run_config(cmd.as_ref()),
         Some(Command::State { cmd }) => run_state(cmd.as_ref()),
@@ -211,6 +213,29 @@ fn command_on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
         .unwrap_or(false)
+}
+
+/// Generate an unguessable per-session operator token for unscoped MCP clients
+/// (CLI bridge / human tools). Falls back to a time+pid hash if /dev/urandom is
+/// unavailable.
+fn generate_operator_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h: u64 = 0xcbf29ce484222325 ^ nanos as u64;
+    for b in format!("operator:{nanos}:{}", std::process::id()).bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}{:016x}", nanos as u64 ^ 0x9e3779b97f4a7c15)
 }
 
 fn run_doctor() -> Result<()> {
@@ -392,10 +417,12 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let (acp_tx, mut acp_rx) = unbounded_channel::<AcpEvent>();
     let (signal_tx, mut signal_rx) = unbounded_channel::<AppSignal>();
 
+    let operator_token = generate_operator_token();
     let mut running_server = None;
     let mut mcp_error: Option<String> = None;
     if cfg.mcp.enabled {
-        let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"));
+        let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"))
+            .with_operator_token(Some(operator_token.clone()));
         match serve(mcp_state, &cfg.mcp.host, cfg.mcp.port).await {
             Ok(server) => {
                 tracing::info!("MCP server listening on {}", server.url);
@@ -416,6 +443,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
         cwd: cwd.to_string_lossy().into_owned(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         started_at: chrono::Local::now().to_rfc3339(),
+        operator_token: Some(operator_token.clone()),
     };
     if let Err(err) = instance.write() {
         tracing::warn!("could not write instance file: {err:#}");
@@ -489,7 +517,8 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 old.stop().await;
             }
             if enabled {
-                let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"));
+                let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"))
+                    .with_operator_token(Some(operator_token.clone()));
                 match serve(mcp_state, &host, port).await {
                     Ok(server) => {
                         tracing::info!("MCP server restarted on {}", server.url);

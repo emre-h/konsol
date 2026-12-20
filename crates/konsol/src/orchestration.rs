@@ -160,10 +160,7 @@ impl App {
         }
         orch.mode = mode;
         let name = orch.name.clone();
-        let has_lead = orch
-            .agents
-            .iter()
-            .any(|a| matches!(a.assignment, AgentAssignment::Lead));
+        let has_lead = orch.agents.iter().any(|a| a.assignment.is_lead_like());
         self.orch_scroll.insert(orch_id.to_string(), 0);
         self.log_activity(
             "orchestration",
@@ -255,17 +252,10 @@ impl App {
                 queue.push_back((tid.to_string(), 0));
             }
         }
-        for t in &self.tasks {
-            if let Some(binding) = t
-                .orchestration_id
-                .as_deref()
-                .and_then(OrchestrationBinding::parse)
-                && binding.orch_id == orch.id
-                && seen.insert(t.id.clone())
-            {
-                queue.push_back((t.id.clone(), 0));
-            }
-        }
+        // Only current roster tasks and their descendants (delegate_task
+        // children/grandchildren) belong to the room. Historical tasks from a
+        // relaunched/removed roster member keep their old orchestration binding
+        // but must not reappear as ghost delegated tasks.
         while let Some((tid, depth)) = queue.pop_front() {
             out.push((tid.clone(), depth));
             for child in &self.tasks {
@@ -1121,7 +1111,7 @@ impl App {
             let Some(lead_id) = orch
                 .agents
                 .iter()
-                .find(|a| matches!(a.assignment, AgentAssignment::Lead))
+                .find(|a| a.assignment.is_lead_like())
                 .map(|a| a.id.clone())
             else {
                 self.toast(
@@ -2051,18 +2041,6 @@ impl App {
                 queue.push_back((t.id.as_str(), 0));
             }
         }
-        for t in &self.tasks {
-            if let Some(binding) = t
-                .orchestration_id
-                .as_deref()
-                .and_then(OrchestrationBinding::parse)
-                && binding.orch_id == orch.id
-                && seen.insert(t.id.as_str())
-            {
-                room_depth.insert(t.id.as_str(), 0);
-                queue.push_back((t.id.as_str(), 0));
-            }
-        }
         while let Some((tid, depth)) = queue.pop_front() {
             room_task_ids.push(tid);
             for child in &self.tasks {
@@ -2194,6 +2172,8 @@ impl App {
                 note: t.note.as_deref(),
             });
         }
+
+        stats.total_agents = orch.agents.len() + delegated.len();
 
         let comms_filter = self
             .orch_comms_filter

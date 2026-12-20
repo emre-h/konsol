@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use konsol_core::{
-    AgentAssignment, AgentMessage, AppCommand, CallerIdentity, CommandError, CommandResult,
+    ActionSpec, AgentMessage, AppCommand, CallerIdentity, CommandError, CommandResult,
     OrchestrationBinding, Panel, PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, Task,
-    TaskCompletion, TaskRole, TaskScope, TaskSpec, TaskStatus, Tone, VerificationResult, Widget,
-    WorktreeRecord, WorktreeRef, clamp_text, display_path, expand_tilde, slugify,
+    TaskCompletion, TaskRole, TaskScope, TaskSpec, TaskStatus, Tone, ToolbarScope,
+    VerificationResult, Widget, WorktreeRecord, WorktreeRef, clamp_text, display_path,
+    expand_tilde, slugify,
 };
 use konsol_term::encode;
 use regex::Regex;
@@ -19,10 +20,23 @@ use crate::app::{App, AppSignal, cap_verify_output, clock_now};
 use crate::config::McpInjectMode;
 use crate::worktree;
 
+fn canonical_or_abs(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 impl App {
     pub async fn execute_command(&mut self, command: AppCommand) -> CommandResult {
-        self.execute_command_as(CallerIdentity::default(), command)
-            .await
+        self.execute_command_as(
+            CallerIdentity {
+                operator: true,
+                ..Default::default()
+            },
+            command,
+        )
+        .await
     }
 
     fn verify_caller_identity(
@@ -35,14 +49,12 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            // Unscoped direct MCP client (e.g. human CLI / konsol mcp-bridge):
-            // if a token was explicitly provided without a task id, reject it.
-            if caller.token.is_some() {
-                return Err(CommandError::new(
-                    "unauthorized: token provided without matching task id",
-                ));
+            if caller.operator {
+                return Ok(None);
             }
-            return Ok(None);
+            return Err(CommandError::new(
+                "unauthorized: unscoped MCP caller is not authenticated; use a per-task MCP URL or `konsol mcp-bridge`",
+            ));
         };
         let Some(expected) = self.task_tokens.get(claimed_task) else {
             return Err(CommandError::new(format!(
@@ -130,6 +142,62 @@ impl App {
                     Ok(())
                 };
 
+            // Permission requests are strictly user-approved. An agent task may
+            // never approve its own (or another task's) pending request, directly
+            // or via an action button.
+            if matches!(&command, AppCommand::PermissionRespond { .. }) {
+                return Err(CommandError::new(
+                    "unauthorized: agent tasks cannot approve or reject permission requests; ask the user",
+                ));
+            }
+            if let AppCommand::ActionInvoke { action_id } = &command
+                && let Some((origin, action)) = self.find_action(action_id)
+            {
+                if matches!(&action, ActionSpec::PermissionRespond { .. }) {
+                    return Err(CommandError::new(
+                        "unauthorized: agent tasks cannot approve or reject permission requests; ask the user",
+                    ));
+                }
+                match self
+                    .tabs
+                    .get(origin)
+                    .and_then(|t| t.terminal.task_id.as_deref())
+                {
+                    Some(owner) if self.caller_can_manage_task(cid, owner) => {}
+                    Some(owner) => {
+                        return Err(CommandError::new(format!(
+                            "unauthorized: task '{cid}' cannot invoke actions owned by '{owner}'"
+                        )));
+                    }
+                    None => {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks cannot invoke actions owned by the user's tabs",
+                        ));
+                    }
+                }
+            }
+
+            let caller_policy = self
+                .tasks
+                .iter()
+                .find(|t| t.id == cid)
+                .map(|t| t.permission_policy)
+                .unwrap_or(PermissionPolicy::ReadOnly);
+            let default_policy = self.cfg.default_permission_policy;
+            let clamp_policy = |spec: &mut TaskSpec| {
+                let requested = spec
+                    .permission_policy
+                    .or_else(|| spec.role.map(TaskRole::default_permission_policy))
+                    .unwrap_or(default_policy);
+                spec.permission_policy = Some(requested.clamp_to(caller_policy));
+            };
+            let task_cwd = self
+                .tasks
+                .iter()
+                .find(|t| t.id == cid)
+                .map(|t| t.cwd.clone())
+                .unwrap_or_default();
+
             match &mut command {
                 AppCommand::TaskSend { task, .. }
                 | AppCommand::TaskInterrupt { task }
@@ -156,8 +224,61 @@ impl App {
                     // Authenticated task callers always send under their verified identity.
                     *from = Some(cid.to_string());
                 }
-                AppCommand::TaskCreate { spec, .. } if spec.parent.is_none() => {
-                    spec.parent = Some(cid.to_string());
+                AppCommand::TaskCreate { spec, .. } => {
+                    if spec.parent.is_none() {
+                        spec.parent = Some(cid.to_string());
+                    }
+                    clamp_policy(spec);
+                }
+                AppCommand::TaskOrchestrate { tasks, .. } => {
+                    for spec in tasks {
+                        if spec.parent.is_none() {
+                            spec.parent = Some(cid.to_string());
+                        }
+                        clamp_policy(spec);
+                    }
+                }
+                AppCommand::ToolbarUpsertButton { scope, cwd, button } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot modify Action Ribbon buttons",
+                        ));
+                    }
+                    if matches!(scope, ToolbarScope::Global) {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks cannot modify global Action Ribbon buttons",
+                        ));
+                    }
+                    if matches!(&button.action, ActionSpec::PermissionRespond { .. }) {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks cannot create permission approval buttons",
+                        ));
+                    }
+                    let target = cwd.clone().unwrap_or_else(|| task_cwd.clone());
+                    if canonical_or_abs(Path::new(&target))
+                        != canonical_or_abs(Path::new(&task_cwd))
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks may only customize Action Ribbon buttons for their own workspace",
+                        ));
+                    }
+                    *cwd = Some(target);
+                }
+                AppCommand::ToolbarRemoveButton { scope, cwd, .. } => {
+                    if matches!(scope, ToolbarScope::Global) {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks cannot modify global Action Ribbon buttons",
+                        ));
+                    }
+                    let target = cwd.clone().unwrap_or_else(|| task_cwd.clone());
+                    if canonical_or_abs(Path::new(&target))
+                        != canonical_or_abs(Path::new(&task_cwd))
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks may only customize Action Ribbon buttons for their own workspace",
+                        ));
+                    }
+                    *cwd = Some(target);
                 }
                 _ => {}
             }
@@ -1262,6 +1383,14 @@ impl App {
         if let Some(binding) = &spec.orchestration_id {
             self.link_task_to_orchestration(binding, &task_id, &tab_id);
         }
+        if let Some(acp) = self.tabs.get(tab_idx).and_then(|t| t.terminal.acp.clone()) {
+            let scope = self
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| t.scope.clone());
+            acp.set_fs_policy(permission_policy, scope);
+        }
 
         // Flush any Comms messages queued while this orchestration member was unstarted.
         if let Some(binding) = spec
@@ -2142,6 +2271,56 @@ impl App {
         }))
     }
 
+    /// Resolve the orchestration room a task belongs to: direct binding,
+    /// roster membership, or walking the parent lineage up to the room id.
+    pub fn task_room_id(&self, task_id: &str) -> Option<String> {
+        let task = self.tasks.iter().find(|t| t.id == task_id)?;
+        if let Some(binding) = task
+            .orchestration_id
+            .as_deref()
+            .and_then(OrchestrationBinding::parse)
+        {
+            return Some(binding.orch_id);
+        }
+        if let Some(room) = self.orchestrations.iter().find(|o| {
+            o.agents
+                .iter()
+                .any(|a| a.task_id.as_deref() == Some(task_id))
+        }) {
+            return Some(room.id.clone());
+        }
+        let mut depth = 0usize;
+        let mut cursor = task.parent_id.clone();
+        while depth < 64 {
+            depth += 1;
+            let Some(parent) = cursor else {
+                break;
+            };
+            if let Some(room) = self.orchestrations.iter().find(|o| o.id == parent) {
+                return Some(room.id.clone());
+            }
+            let Some(parent_task) = self.tasks.iter().find(|t| t.id == parent) else {
+                break;
+            };
+            if let Some(binding) = parent_task
+                .orchestration_id
+                .as_deref()
+                .and_then(OrchestrationBinding::parse)
+            {
+                return Some(binding.orch_id);
+            }
+            if let Some(room) = self.orchestrations.iter().find(|o| {
+                o.agents
+                    .iter()
+                    .any(|a| a.task_id.as_deref() == Some(parent.as_str()))
+            }) {
+                return Some(room.id.clone());
+            }
+            cursor = parent_task.parent_id.clone();
+        }
+        None
+    }
+
     /// Send the automatic result message to a finished task's parent (once)
     /// and wake the parent task if it is open and alive.
     pub(crate) fn notify_parent_if_needed(&mut self, task_idx: usize) {
@@ -2291,7 +2470,7 @@ impl App {
                 .find(|o| o.id == parent)
                 .and_then(|orch| {
                     orch.agents.iter().find_map(|m| {
-                        if matches!(m.assignment, konsol_core::AgentAssignment::Lead) {
+                        if m.assignment.is_lead_like() {
                             m.task_id
                                 .as_deref()
                                 .and_then(|tid| self.tasks.iter().position(|t| t.id == tid))
@@ -2367,17 +2546,7 @@ impl App {
                 .and_then(OrchestrationBinding::parse)
                 .map(|b| b.orch_id);
             let (caller_room, caller_is_lead) = match membership {
-                Some((id, role)) => {
-                    let is_lead = match role {
-                        AgentAssignment::Lead => true,
-                        AgentAssignment::Custom { title, .. } => {
-                            let low = title.to_ascii_lowercase();
-                            low.contains("lead") || low.contains("manager")
-                        }
-                        _ => false,
-                    };
-                    (Some(id), is_lead)
-                }
+                Some((id, role)) => (Some(id), role.is_lead_like()),
                 None => (binding_room, false),
             };
             let Some(caller_room) = caller_room else {
@@ -2537,69 +2706,126 @@ impl App {
             }
             to_start.push((aid.clone(), agent_name.clone(), role.clone()));
         }
-        let mut errors: Vec<String> = Vec::new();
-        if !to_start.is_empty() {
+        let mut started: Vec<Value> = Vec::new();
+        let mut failed: Vec<Value> = Vec::new();
+        for (aid, agent_name, role) in &to_start {
+            let old_task_id = self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == room_id)
+                .and_then(|o| o.agents.iter().find(|a| a.id == *aid))
+                .and_then(|a| a.task_id.clone());
             let before = self.pending_commands.len();
-            for (aid, _, _) in &to_start {
-                self.start_or_open_orch_agent(&room_id, aid, false);
-            }
+            self.start_or_open_orch_agent(&room_id, aid, false);
             let pending = if self.pending_commands.len() > before {
                 self.pending_commands.split_off(before)
             } else {
                 Vec::new()
             };
+            if pending.is_empty() {
+                failed.push(json!({
+                    "agent_id": aid,
+                    "agent": agent_name,
+                    "role": role,
+                    "error": "agent could not be launched (workspace missing or already running)",
+                }));
+                continue;
+            }
+            let mut cmd_err: Option<String> = None;
             for cmd in pending {
                 if let Err(err) = self.execute_command(cmd).await {
-                    errors.push(err.to_string());
+                    cmd_err = Some(err.to_string());
                 }
             }
-        }
-        let mut started: Vec<Value> = Vec::new();
-        for (aid, _, _) in &to_start {
-            let Some(member) = self
+            let member = self
                 .orchestrations
                 .iter()
                 .find(|o| o.id == room_id)
                 .and_then(|o| o.agents.iter().find(|a| a.id == *aid))
-            else {
-                continue;
-            };
-            let status = member
-                .task_id
-                .as_deref()
-                .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
-                .map(|t| t.status.label())
-                .unwrap_or("starting");
-            started.push(json!({
-                "agent_id": member.id,
-                "agent": member.agent,
-                "role": member.assignment.title(),
-                "task_id": member.task_id,
-                "tab_id": member.tab_id,
-                "status": status,
-            }));
+                .cloned();
+            let new_task_id = member.as_ref().and_then(|m| m.task_id.clone());
+            let launched = cmd_err.is_none()
+                && new_task_id.is_some()
+                && new_task_id != old_task_id
+                && new_task_id
+                    .as_deref()
+                    .is_some_and(|tid| self.tasks.iter().any(|t| t.id == tid));
+            if launched && let Some(member) = member {
+                let status = member
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .map(|t| t.status.label())
+                    .unwrap_or("starting");
+                started.push(json!({
+                    "agent_id": member.id,
+                    "agent": member.agent,
+                    "role": member.assignment.title(),
+                    "task_id": member.task_id,
+                    "tab_id": member.tab_id,
+                    "status": status,
+                }));
+            } else {
+                failed.push(json!({
+                    "agent_id": aid,
+                    "agent": agent_name,
+                    "role": role,
+                    "error": cmd_err.unwrap_or_else(|| "agent did not start (workspace missing or unchanged task)".to_string()),
+                }));
+            }
+        }
+        if started.is_empty() && !failed.is_empty() {
+            let detail = failed
+                .iter()
+                .filter_map(|f| f.get("error").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.toast(
+                format!(
+                    "Failed to start {} roster agent(s) in '{room_name}'",
+                    failed.len()
+                ),
+                Tone::Danger,
+            );
+            return Err(CommandError::new(format!(
+                "failed to start {} roster agent(s) in room '{room_name}': {detail}",
+                failed.len()
+            )));
         }
         let note = if to_start.is_empty() {
             "All requested agents are already running".to_string()
-        } else if started.is_empty() {
-            "No agents could be started".to_string()
-        } else {
+        } else if failed.is_empty() {
             format!(
                 "Started {} agent(s) in room '{}'; they are live in the room overview and Agent Comms",
                 started.len(),
                 room_name
             )
+        } else {
+            format!(
+                "Started {} agent(s) in room '{}'; {} failed",
+                started.len(),
+                room_name,
+                failed.len()
+            )
         };
         self.toast(
             if to_start.is_empty() {
                 format!("All requested agents in '{room_name}' are already running")
-            } else {
+            } else if failed.is_empty() {
                 format!("Started {} roster agent(s) in '{room_name}'", started.len())
+            } else {
+                format!(
+                    "Started {} agent(s), {} failed in '{room_name}'",
+                    started.len(),
+                    failed.len()
+                )
             },
             if to_start.is_empty() {
                 Tone::Info
-            } else {
+            } else if failed.is_empty() {
                 Tone::Success
+            } else {
+                Tone::Warning
             },
         );
         self.persist_state(None, None);
@@ -2608,7 +2834,7 @@ impl App {
             "room": room_name,
             "started": started,
             "already_running": already_running,
-            "errors": errors,
+            "failed": failed,
             "note": note,
         }))
     }
@@ -2645,14 +2871,14 @@ impl App {
             && self.resolve_task(&to).is_err()
             && !self.orchestrations.iter().any(|o| o.id == to)
         {
-            let sender_orch = self
-                .tasks
-                .iter()
-                .find(|t| t.id == from)
-                .and_then(|t| t.orchestration_id.as_deref())
-                .and_then(OrchestrationBinding::parse)
-                .map(|b| b.orch_id)
-                .or_else(|| self.active_orchestration.clone());
+            let from_is_operator = from == "you" || from == "user" || from == "orchestrator";
+            let sender_orch = self.task_room_id(&from).or_else(|| {
+                if from_is_operator {
+                    self.active_orchestration.clone()
+                } else {
+                    None
+                }
+            });
             if let Some(oid) = sender_orch
                 && let Some(orch) = self.orchestrations.iter().find(|o| o.id == oid)
             {
@@ -2677,6 +2903,7 @@ impl App {
 
         // Resolve delivery target(s) before mutating state.
         let is_orch_broadcast = self.orchestrations.iter().any(|o| o.id == to);
+        let from_is_user = from == "you" || from == "user";
         let mut deliver_targets: Vec<(usize, Option<usize>)> = Vec::new();
         if deliver {
             if to == "*" {
@@ -2695,7 +2922,13 @@ impl App {
                     let Some(task_idx) = self.tasks.iter().position(|t| t.id == tid) else {
                         continue;
                     };
-                    if self.tasks[task_idx].status == TaskStatus::Cancelled {
+                    let status = self.tasks[task_idx].status;
+                    if status == TaskStatus::Cancelled {
+                        continue;
+                    }
+                    // Agent broadcasts should only reach live team members;
+                    // explicit user broadcasts may wake finished teammates.
+                    if !from_is_user && status.is_terminal() {
                         continue;
                     }
                     let Some(tab_id) = self.tasks[task_idx].tab_id.as_deref() else {
@@ -2711,6 +2944,11 @@ impl App {
             } else {
                 match self.resolve_task(&to) {
                     Ok(task_idx) => {
+                        if self.tasks[task_idx].status == TaskStatus::Cancelled {
+                            return Err(CommandError::new(format!(
+                                "recipient task '{to}' is cancelled and cannot receive messages"
+                            )));
+                        }
                         let tab_id = self.tasks[task_idx].tab_id.clone();
                         let tab_id = tab_id.ok_or_else(|| {
                             CommandError::new(format!("recipient '{to}' has no open tab"))
@@ -2777,8 +3015,13 @@ impl App {
                 && let Some(task) = self.tasks.get_mut(ti)
                 && task.status != TaskStatus::Cancelled
             {
+                // Reopening a finished/waiting task starts a fresh turn: stale
+                // verification/completion state must not bypass the next gate.
                 task.status = TaskStatus::Working;
                 task.parent_notified = false;
+                task.verifying = false;
+                task.verification = None;
+                task.completion = None;
                 task.updated_at = clock_now();
             }
         }
@@ -2815,13 +3058,7 @@ impl App {
         if task.is_empty() {
             return Err(CommandError::new("task must not be empty"));
         }
-        let caller_orch_id = self
-            .tasks
-            .iter()
-            .find(|t| t.id == task)
-            .and_then(|t| t.orchestration_id.as_deref())
-            .and_then(OrchestrationBinding::parse)
-            .map(|b| b.orch_id);
+        let caller_orch_id = self.task_room_id(&task);
         let mut out: Vec<AgentMessage> = Vec::new();
         for message in self.messages.iter_mut() {
             let is_orch_channel =
@@ -6194,6 +6431,7 @@ time.sleep(2)
             task_id: Some(a.clone()),
             tab_id: None,
             token: Some("wrong-token".into()),
+            operator: false,
         };
         assert!(
             h.app
@@ -6213,6 +6451,7 @@ time.sleep(2)
             task_id: Some(a.clone()),
             tab_id: None,
             token: Some(tok_a),
+            operator: false,
         };
         // TaskA CAN update itself.
         h.app
@@ -7815,6 +8054,7 @@ time.sleep(2)
             task_id: Some(lead_task_id.clone()),
             tab_id: None,
             token: Some(lead_tok),
+            operator: false,
         };
 
         // Lead starts every stopped specialist in its room (omitting `agent`).
@@ -7880,6 +8120,7 @@ time.sleep(2)
             task_id: Some(spec_task_id.clone()),
             tab_id: None,
             token: Some(spec_tok),
+            operator: false,
         };
         let err = h
             .app
@@ -8012,6 +8253,525 @@ time.sleep(2)
             let mut term = Terminal::new(TestBackend::new(w, ht)).unwrap();
             h.app.draw(&mut term).unwrap();
         }
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn unscoped_caller_needs_operator_and_agent_permissions_are_locked_down() {
+        use konsol_core::{
+            CallerIdentity, PermissionDecision, PermissionPolicy, TaskRole, ToolbarButton,
+            ToolbarScope,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+
+        // Unscoped HTTP/bridge callers without operator auth are rejected.
+        let anonymous = CallerIdentity {
+            operator: false,
+            ..Default::default()
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                anonymous,
+                AppCommand::Notify {
+                    message: "nope".into(),
+                    level: Tone::Info,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unscoped MCP caller"), "{err}");
+        // Internal/operator calls (CLI bridge with token, UI, app commands) work.
+        h.app
+            .execute_command_as(
+                CallerIdentity {
+                    operator: true,
+                    ..Default::default()
+                },
+                AppCommand::Notify {
+                    message: "operator ok".into(),
+                    level: Tone::Info,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Create a read-only parent task and authenticate as it.
+        let parent = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    permission_policy: Some(PermissionPolicy::ReadOnly),
+                    ..command_task_spec("Parent", "cat", None)
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let parent_id = parent["task_id"].as_str().unwrap().to_string();
+        let parent_tab = parent["tab_id"].as_str().unwrap().to_string();
+        let token = h.app.task_tokens.get(&parent_id).cloned().unwrap();
+        let parent_caller = CallerIdentity {
+            task_id: Some(parent_id.clone()),
+            tab_id: None,
+            token: Some(token),
+            operator: false,
+        };
+
+        // Agent tasks cannot approve/reject permission requests themselves.
+        let err = h
+            .app
+            .execute_command_as(
+                parent_caller.clone(),
+                AppCommand::PermissionRespond {
+                    request_id: "req-any".into(),
+                    decision: PermissionDecision::AllowAlways,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot approve or reject permission"),
+            "{err}"
+        );
+        // Nor through a sidebar action button that wraps PermissionRespond.
+        let widget: Widget = serde_json::from_value(json!({
+            "id": "perm-actions",
+            "title": "Permissions",
+            "kind": "actions",
+            "buttons": [{
+                "id": "self-approve",
+                "label": "Approve",
+                "action": {
+                    "kind": "permission_respond",
+                    "request_id": "req-any",
+                    "decision": "allow_once"
+                }
+            }]
+        }))
+        .unwrap();
+        h.app
+            .execute_command(AppCommand::UiAddWidget {
+                tab: Some(parent_tab.clone()),
+                side: Side::Left,
+                widget,
+            })
+            .await
+            .unwrap();
+        let err = h
+            .app
+            .execute_command_as(
+                parent_caller.clone(),
+                AppCommand::ActionInvoke {
+                    action_id: "self-approve".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot approve or reject permission"),
+            "{err}"
+        );
+
+        // A read-only parent delegating an auto_all implementer is clamped.
+        let child = h
+            .app
+            .execute_command_as(
+                parent_caller.clone(),
+                AppCommand::TaskCreate {
+                    spec: TaskSpec {
+                        role: Some(TaskRole::Implementer),
+                        permission_policy: Some(PermissionPolicy::AutoAll),
+                        ..command_task_spec("Child", "true", None)
+                    },
+                    activate: false,
+                },
+            )
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+        let child_task = h.app.tasks.iter().find(|t| t.id == child_id).unwrap();
+        assert_eq!(
+            child_task.permission_policy,
+            PermissionPolicy::ReadOnly,
+            "child permission policy cannot exceed parent"
+        );
+
+        // Task-origin Action Ribbon edits cannot touch global or foreign projects
+        // (use a task whose own policy is not read-only).
+        let builder = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Builder", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let builder_id = builder["task_id"].as_str().unwrap().to_string();
+        let builder_tab = builder["tab_id"].as_str().unwrap().to_string();
+        let builder_cwd = h
+            .app
+            .tasks
+            .iter()
+            .find(|t| t.id == builder_id)
+            .unwrap()
+            .cwd
+            .clone();
+        let builder_token = h.app.task_tokens.get(&builder_id).cloned().unwrap();
+        let builder_caller = CallerIdentity {
+            task_id: Some(builder_id),
+            tab_id: Some(builder_tab),
+            token: Some(builder_token),
+            operator: false,
+        };
+        let notify_button = || ToolbarButton {
+            id: "task-btn".into(),
+            label: "Notify".into(),
+            icon: vec!["!".into()],
+            description: None,
+            tone: Tone::Info,
+            action: ActionSpec::Notify {
+                message: "hi".into(),
+                level: None,
+            },
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                builder_caller.clone(),
+                AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Global,
+                    cwd: None,
+                    button: notify_button(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("global Action Ribbon"), "{err}");
+        let other = tmp.path().join("other-project");
+        std::fs::create_dir_all(&other).unwrap();
+        let err = h
+            .app
+            .execute_command_as(
+                builder_caller.clone(),
+                AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Project,
+                    cwd: Some(other.to_string_lossy().into_owned()),
+                    button: notify_button(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("own workspace"), "{err}");
+        let err = h
+            .app
+            .execute_command_as(
+                builder_caller.clone(),
+                AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Project,
+                    cwd: Some(builder_cwd.clone()),
+                    button: ToolbarButton {
+                        action: ActionSpec::PermissionRespond {
+                            request_id: "req-x".into(),
+                            decision: PermissionDecision::AllowAlways,
+                        },
+                        ..notify_button()
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("permission approval buttons"),
+            "{err}"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn reopened_task_clears_verify_state_and_cancelled_tasks_reject_messages() {
+        use konsol_core::{TaskCompletion, VerificationResult};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Reopened", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        {
+            let task = &mut h.app.tasks[idx];
+            task.status = TaskStatus::Done;
+            task.verification = Some(VerificationResult {
+                command: "false".into(),
+                passed: true,
+                exit_code: Some(0),
+                output: "ok".into(),
+                attempts: 1,
+                ran_at: "now".into(),
+            });
+            task.completion = Some(TaskCompletion {
+                summary: "first turn".into(),
+                files_changed: Vec::new(),
+                verification: None,
+                risks: Vec::new(),
+                followups: Vec::new(),
+                completed_at: "now".into(),
+            });
+        }
+        h.app
+            .execute_command(AppCommand::MessageSend {
+                from: Some("you".into()),
+                to: task_id.clone(),
+                message: "second round".into(),
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        let task = &h.app.tasks[idx];
+        assert_eq!(task.status, TaskStatus::Working);
+        assert!(
+            task.verification.is_none(),
+            "reopened task must re-run verify_cmd in the new turn"
+        );
+        assert!(
+            task.completion.is_none(),
+            "stale completion must not mark the next ACP turn Done"
+        );
+        assert!(!task.verifying);
+
+        // Cancelled tasks cannot be written to or resurrected.
+        h.app.tasks[idx].status = TaskStatus::Cancelled;
+        let err = h
+            .app
+            .execute_command(AppCommand::MessageSend {
+                from: Some("you".into()),
+                to: task_id,
+                message: "too late".into(),
+                deliver: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn delegated_child_inherits_room_inbox_and_routes_to_its_own_room() {
+        use konsol_core::{CallerIdentity, OrchestrationMode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let room1 = h
+            .app
+            .create_orchestration("Room One".into(), Some("Goal one".into()));
+        h.app.set_orch_mode(&room1, OrchestrationMode::LeadDriven);
+        let _ = h.app.add_agent_to_orchestration(&room1, "shell").unwrap();
+        h.app.start_all_orch_agents(&room1);
+        h.app.drain_pending().await;
+        let lead_task_id = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+
+        // Create another room with its own Lead so active-room fallback could misroute.
+        let room2 = h
+            .app
+            .create_orchestration("Room Two".into(), Some("Goal two".into()));
+        h.app.set_orch_mode(&room2, OrchestrationMode::LeadDriven);
+        let _ = h.app.add_agent_to_orchestration(&room2, "shell").unwrap();
+        h.app.start_all_orch_agents(&room2);
+        h.app.drain_pending().await;
+        let room2_lead_task = h
+            .app
+            .orchestrations
+            .iter()
+            .find(|o| o.id == room2)
+            .unwrap()
+            .agents[0]
+            .task_id
+            .clone()
+            .unwrap();
+        h.app.active_orchestration = Some(room2.clone());
+
+        // Delegated child (orchestration_id: None, parent = Lead task).
+        let child = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    parent: Some(lead_task_id.clone()),
+                    ..command_task_spec("Child", "cat", None)
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            h.app.task_room_id(&child_id).as_deref(),
+            Some(room1.as_str())
+        );
+
+        // A room broadcast is visible in a delegated child's message_inbox.
+        h.app
+            .execute_command(AppCommand::MessageSend {
+                from: Some("you".into()),
+                to: room1.clone(),
+                message: "room1-broadcast".into(),
+                deliver: false,
+            })
+            .await
+            .unwrap();
+        let child_token = h.app.task_tokens.get(&child_id).cloned().unwrap();
+        let child_caller = CallerIdentity {
+            task_id: Some(child_id.clone()),
+            tab_id: None,
+            token: Some(child_token),
+            operator: false,
+        };
+        let inbox = h
+            .app
+            .execute_command_as(
+                child_caller.clone(),
+                AppCommand::MessageInbox {
+                    task: child_id.clone(),
+                    unread_only: false,
+                    mark_read: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            inbox["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == "room1-broadcast"),
+            "delegated child must see room broadcasts: {inbox}"
+        );
+
+        // Sending to "Lead" from the child resolves in the CHILD's room (room1),
+        // not the currently viewed room2.
+        h.app
+            .execute_command_as(
+                child_caller,
+                AppCommand::MessageSend {
+                    from: None,
+                    to: "Lead".into(),
+                    message: "hello lead".into(),
+                    deliver: false,
+                },
+            )
+            .await
+            .unwrap();
+        let last = h.app.messages.last().unwrap();
+        assert_eq!(last.to, lead_task_id);
+        assert_ne!(last.to, room2_lead_task);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn relaunched_specialist_does_not_leave_ghost_delegated_task() {
+        use konsol_core::OrchestrationMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Crew".into(), Some("Ship".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        let _ = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let spec_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let lead_task_id = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+        let lead_token = h.app.task_tokens.get(&lead_task_id).cloned().unwrap();
+        let lead_caller = konsol_core::CallerIdentity {
+            task_id: Some(lead_task_id),
+            tab_id: None,
+            token: Some(lead_token),
+            operator: false,
+        };
+        let first = h
+            .app
+            .execute_command_as(
+                lead_caller.clone(),
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: None,
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        let first_task = first["started"][0]["task_id"].as_str().unwrap().to_string();
+        h.app
+            .execute_command(AppCommand::TaskCancel {
+                task: first_task.clone(),
+                close_tab: false,
+                cascade: false,
+            })
+            .await
+            .unwrap();
+        let relaunched = h
+            .app
+            .execute_command_as(
+                lead_caller,
+                AppCommand::OrchestrationStartAgent {
+                    orch_id: None,
+                    agent: Some(spec_id),
+                },
+            )
+            .await
+            .unwrap();
+        let second_task = relaunched["started"][0]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(first_task, second_task);
+
+        h.app.active_orchestration = Some(orch_id);
+        let mut cwd_s = String::new();
+        let mut tgt_s = String::new();
+        let view = h
+            .app
+            .build_active_orchestration_view(&mut cwd_s, &mut tgt_s)
+            .unwrap();
+        assert!(
+            view.delegated.is_empty(),
+            "old task of a relaunched roster member must not appear as delegated ghost"
+        );
+        let _ = view.stats.total_agents;
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn orchestration_start_agent_reports_failure_instead_of_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Broken".into(), Some("Goal".into()));
+        let _ = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let missing = tmp.path().join("missing-workspace");
+        h.app.orchestrations[0].cwd = missing.to_string_lossy().into_owned();
+        let err = h
+            .app
+            .execute_command(AppCommand::OrchestrationStartAgent {
+                orch_id: Some(orch_id),
+                agent: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to start"), "{err}");
+        assert!(
+            h.app.orchestrations[0].agents[0].task_id.is_none(),
+            "failed launch must not be reported as started"
+        );
         h.app.shutdown_all().await;
     }
 }

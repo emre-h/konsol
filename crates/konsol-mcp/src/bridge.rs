@@ -137,7 +137,35 @@ async fn write_line(stdout: &mut tokio::io::Stdout, text: &str) -> Result<()> {
 /// Read newline-delimited JSON-RPC messages from stdin, forward them to the
 /// Konsol MCP endpoint, and write responses to stdout.
 pub async fn run_stdio_bridge(url: String) -> Result<()> {
-    let endpoint = parse_http_url(&url)?;
+    run_stdio_bridge_with_operator_token(url, None).await
+}
+
+/// Same as [`run_stdio_bridge`], but authenticates unscoped operator requests
+/// with the running Konsol instance's operator token when the URL is not
+/// already a per-task/per-tab URL (which carries its own task token).
+pub async fn run_stdio_bridge_with_operator_token(
+    url: String,
+    operator_token: Option<String>,
+) -> Result<()> {
+    let mut endpoint = parse_http_url(&url)?;
+    if let Some(token) = operator_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        && !endpoint.path.contains("task=")
+        && !endpoint.path.contains("token=")
+    {
+        let sep = if endpoint.path.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        endpoint.path = format!("{}{sep}token={token}", endpoint.path);
+    }
+    run_stdio_bridge_endpoint(endpoint).await
+}
+
+async fn run_stdio_bridge_endpoint(endpoint: Endpoint) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();

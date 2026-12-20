@@ -1418,6 +1418,8 @@ impl App {
                     mcp_servers,
                     resume_session_id: launch.resume_session_id.clone(),
                     client_version: env!("CARGO_PKG_VERSION").to_string(),
+                    permission_policy: self.cfg.default_permission_policy,
+                    scope: None,
                 },
                 self.acp_tx.clone(),
             )
@@ -1496,15 +1498,17 @@ impl App {
                     McpInjectMode::OpenCodeEnv => {
                         // Already injected above via `build_opencode_config_content` (includes model/effort + mcp).
                     }
-                    McpInjectMode::AntigravityConfig =>
-                    {
+                    McpInjectMode::AntigravityConfig => {
                         #[cfg(not(test))]
                         if let Some(home) = dirs::home_dir() {
                             let agy_mcp =
                                 home.join(".gemini").join("config").join("mcp_config.json");
-                            let base_url = self.mcp_url.as_deref().unwrap_or(url.as_str());
-                            let _ =
-                                crate::models::upsert_antigravity_mcp_config(&agy_mcp, base_url);
+                            // Write the per-task/per-tab URL (with task+token) so
+                            // Antigravity agents keep verified caller identity.
+                            let _ = crate::models::upsert_antigravity_mcp_config(
+                                &agy_mcp,
+                                url.as_str(),
+                            );
                         }
                     }
                     McpInjectMode::EnvOnly | McpInjectMode::None => {}
@@ -3030,30 +3034,33 @@ impl App {
             low.contains("git push") || low.contains("rm -rf /") || low.contains("sudo ")
         });
         let path_in_bounds = path.as_deref().is_none_or(|p| {
-            let candidate = if Path::new(p).is_absolute() {
-                PathBuf::from(p)
-            } else {
-                worktree_root.join(p)
-            };
-            let inside_root = konsol_acp::resolve_scoped_path(&worktree_root, p).is_ok()
-                || candidate.starts_with(&worktree_root);
-            if !inside_root {
+            let Ok(resolved) = konsol_acp::resolve_scoped_path(&worktree_root, p) else {
                 return false;
-            }
+            };
+            let root = worktree_root
+                .canonicalize()
+                .unwrap_or_else(|_| worktree_root.clone());
+            let rel = resolved
+                .strip_prefix(&root)
+                .unwrap_or(&resolved)
+                .to_string_lossy()
+                .replace('\\', "/");
             if let Some(sc) = &scope {
                 if !sc.readonly.is_empty()
                     && sc
                         .readonly
                         .iter()
-                        .any(|ro| p.starts_with(ro.trim_end_matches("/**")))
+                        .any(|ro| konsol_acp::scope_pattern_matches(ro, &rel))
                 {
                     return false;
                 }
-                if !sc.writable.is_empty() {
-                    return sc
+                if !sc.writable.is_empty()
+                    && !sc
                         .writable
                         .iter()
-                        .any(|w| p.starts_with(w.trim_end_matches("/**")) || p == w);
+                        .any(|w| konsol_acp::scope_pattern_matches(w, &rel))
+                {
+                    return false;
                 }
             }
             true

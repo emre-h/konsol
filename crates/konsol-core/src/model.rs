@@ -772,6 +772,22 @@ impl AgentAssignment {
         }
     }
 
+    /// True for the built-in Lead / Manager role and custom roles whose title
+    /// is explicitly Lead/Manager (case-insensitive).
+    pub fn is_lead_like(&self) -> bool {
+        match self {
+            Self::Lead => true,
+            Self::Custom { title, .. } => {
+                let low = title.trim().to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "lead" | "manager" | "lead/manager" | "lead / manager" | "lead-manager"
+                )
+            }
+            _ => false,
+        }
+    }
+
     pub fn tone(&self) -> Tone {
         match self {
             Self::Lead => Tone::Warning,
@@ -1233,6 +1249,26 @@ impl PermissionPolicy {
             Self::AutoAll => "auto_all",
             Self::AskUser => "ask_user",
             Self::ReadOnly => "read_only",
+        }
+    }
+
+    /// Privilege ordering (higher = more permissive). Children spawned by a
+    /// task may never exceed their parent's effective policy.
+    pub fn privilege_rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::AskUser => 1,
+            Self::AutoInWorktree => 2,
+            Self::AutoAll => 3,
+        }
+    }
+
+    /// Clamp this requested policy to a ceiling policy.
+    pub fn clamp_to(self, ceiling: Self) -> Self {
+        if self.privilege_rank() > ceiling.privilege_rank() {
+            ceiling
+        } else {
+            self
         }
     }
 }

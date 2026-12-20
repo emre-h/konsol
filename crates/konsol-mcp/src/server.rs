@@ -32,6 +32,9 @@ pub struct McpState {
     pub server_name: String,
     pub version: String,
     pub instructions: String,
+    /// Session operator token for unscoped human/bridge MCP clients. `None`
+    /// keeps legacy tokenless behavior (used by tests).
+    pub operator_token: Option<String>,
 }
 
 impl McpState {
@@ -40,8 +43,16 @@ impl McpState {
             bus,
             server_name: "konsol".to_string(),
             version: version.into(),
+            operator_token: None,
             instructions: "Konsol is a hybrid ACP+PTY terminal workspace with MCP-customisable sidebars. Call konsol_get_state first. Use ui_* tools to add widgets and action buttons to the left/right sidebars, action_invoke to press them, terminal_* and tab_* to drive terminals, and task_create/task_orchestrate/delegate_task/task_complete/task_verify/task_wait/worktree_*/worktree_merge/git_diff/permission_* to orchestrate structured coding-agent tasks (with roles, scopes, DAG depends_on, verification gates, ACP permissions and git worktrees). When connected via Konsol's per-task MCP URL (/mcp?task=<id>), your task/tab identity is resolved automatically. Read the konsol://help resource for the full guide.".to_string(),
         }
+    }
+
+    /// Require unscoped MCP HTTP callers to present this session's operator
+    /// token (issued by `konsol mcp-bridge` / stored in `instance.json`).
+    pub fn with_operator_token(mut self, token: Option<String>) -> Self {
+        self.operator_token = token.filter(|t| !t.trim().is_empty());
+        self
     }
 }
 
@@ -55,7 +66,11 @@ struct CallerQuery {
     token: Option<String>,
 }
 
-fn extract_caller(query: &CallerQuery, headers: &HeaderMap) -> CallerContext {
+fn extract_caller(
+    query: &CallerQuery,
+    headers: &HeaderMap,
+    operator_token: Option<&str>,
+) -> CallerContext {
     let header_str = |name: &str| {
         headers
             .get(name)
@@ -85,10 +100,19 @@ fn extract_caller(query: &CallerQuery, headers: &HeaderMap) -> CallerContext {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| header_str("x-konsol-token"));
+    let operator = if task_id.is_some() {
+        false
+    } else if let Some(expected) = operator_token {
+        token.as_deref() == Some(expected)
+    } else {
+        // Legacy / unit-test mode: no operator token configured.
+        token.is_none()
+    };
     CallerContext {
         task_id,
         tab_id,
         token,
+        operator,
     }
 }
 
@@ -143,7 +167,12 @@ async fn handle_hook_event(
     if !origin_allowed(&headers) {
         return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
     }
-    let caller = extract_caller(&query, &headers);
+    let mut caller = extract_caller(&query, &headers, state.operator_token.as_deref());
+    // Hook endpoint is provider-only; unscoped hook events are harmless status
+    // updates, so allow legacy hook callers without an operator token.
+    if caller.task_id.is_none() && caller.token.is_none() {
+        caller.operator = true;
+    }
     let payload: Value = if body.is_empty() {
         json!({})
     } else {
@@ -214,7 +243,7 @@ async fn handle_post(
     if !origin_allowed(&headers) {
         return (StatusCode::FORBIDDEN, "forbidden origin").into_response();
     }
-    let caller = extract_caller(&query, &headers);
+    let caller = extract_caller(&query, &headers, state.operator_token.as_deref());
     let value: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -292,7 +321,7 @@ async fn handle_request(
                 .ok_or_else(|| {
                     RpcError::InvalidParams("resources/read requires params.uri".into())
                 })?;
-            read_resource(&state.bus, uri).await
+            read_resource(&state.bus, uri, caller).await
         }
         "prompts/list" => Ok(prompts_list()),
         "prompts/get" => Err(RpcError::InvalidParams("unknown prompt".into())),
@@ -303,11 +332,15 @@ async fn handle_request(
     }
 }
 
-async fn read_resource(bus: &CommandBus, uri: &str) -> Result<Value, RpcError> {
+async fn read_resource(
+    bus: &CommandBus,
+    uri: &str,
+    caller: &CallerContext,
+) -> Result<Value, RpcError> {
     match uri {
         "konsol://state" => {
             let value = bus
-                .call(AppCommand::Snapshot)
+                .call_as(caller.clone(), AppCommand::Snapshot)
                 .await
                 .map_err(|e| RpcError::Internal(e.to_string()))?;
             let text = serde_json::to_string_pretty(&value).unwrap_or_default();
@@ -700,5 +733,54 @@ mod tests {
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["task"], "task-7");
         assert_eq!(body["event"], "Stop");
+    }
+    #[test]
+    fn operator_token_required_for_unscoped_mcp_callers() {
+        let headers = HeaderMap::new();
+        let anonymous = extract_caller(&CallerQuery::default(), &headers, Some("secret-token"));
+        assert!(
+            !anonymous.operator,
+            "unscoped request without token is not admin"
+        );
+        assert_eq!(anonymous.token, None);
+
+        let operator = extract_caller(
+            &CallerQuery {
+                token: Some("secret-token".into()),
+                ..Default::default()
+            },
+            &headers,
+            Some("secret-token"),
+        );
+        assert!(operator.operator);
+
+        let wrong = extract_caller(
+            &CallerQuery {
+                token: Some("wrong".into()),
+                ..Default::default()
+            },
+            &headers,
+            Some("secret-token"),
+        );
+        assert!(!wrong.operator);
+        assert_eq!(wrong.token.as_deref(), Some("wrong"));
+
+        // A per-task token never grants operator privileges even if it equals
+        // the operator token string; task identity always wins.
+        let task = extract_caller(
+            &CallerQuery {
+                task: Some("task-1".into()),
+                token: Some("secret-token".into()),
+                ..Default::default()
+            },
+            &headers,
+            Some("secret-token"),
+        );
+        assert!(!task.operator);
+        assert_eq!(task.task_id.as_deref(), Some("task-1"));
+
+        // Legacy/test mode without a configured operator token.
+        let legacy = extract_caller(&CallerQuery::default(), &headers, None);
+        assert!(legacy.operator);
     }
 }
