@@ -1,7 +1,7 @@
 //! View-model passed from the application to the pure renderer.
 
 use konsol_core::{
-    ActivityEvent, AgentColor, Focus, OrchestrationMode, Side, Task, TaskStatus, Tone,
+    ActivityEvent, AgentColor, Focus, OrchestrationMode, RemoteKind, Side, Task, TaskStatus, Tone,
     ToolbarScope, TranscriptEntry, Widget,
 };
 use konsol_term::TerminalHandle;
@@ -77,6 +77,13 @@ pub struct NavProject<'a> {
     pub orchestrations: Vec<NavOrch<'a>>,
 }
 
+/// One saved Remote SSH/SFTP connection shown under `Remote` in the left nav.
+pub struct NavRemote<'a> {
+    pub remote_id: &'a str,
+    pub name: &'a str,
+    pub kind: RemoteKind,
+}
+
 /// Fixed navigation shown at the top of the left panel: user shells and the
 /// projects/orchestrations tree with "+ New shell", "+ New", and "≡ List".
 #[derive(Default)]
@@ -86,6 +93,7 @@ pub struct NavModel<'a> {
     pub total_projects: usize,
     pub orchestrations: Vec<NavOrch<'a>>,
     pub tasks: Vec<NavTask<'a>>,
+    pub remotes: Vec<NavRemote<'a>>,
 }
 
 pub struct PanelModel<'a> {
@@ -540,6 +548,20 @@ pub enum OverlayModel<'a> {
     ToolbarScopePicker {
         selected: usize,
         items: Vec<ToolbarScopeOption>,
+    },
+    RemoteEditor {
+        is_edit: bool,
+        kind: RemoteKind,
+        name: &'a str,
+        name_cursor: usize,
+        host: &'a str,
+        host_cursor: usize,
+        user: &'a str,
+        user_cursor: usize,
+        port: &'a str,
+        port_cursor: usize,
+        active_field: usize,
+        error: Option<&'a str>,
     },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.

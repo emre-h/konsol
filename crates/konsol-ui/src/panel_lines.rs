@@ -680,6 +680,73 @@ fn render_nav(
         "≡ List".to_string()
     };
     action_row(out, &list_label, "@list-projects", theme.muted);
+
+    // ---- Remote (independent of Projects and Shells) ----
+    out.lines.push(Line::default());
+    header(out, "Remote");
+    for kind in [konsol_core::RemoteKind::Ssh, konsol_core::RemoteKind::Sftp] {
+        out.lines.push(plain_line(
+            format!("  {}", kind.label()),
+            Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+        ));
+        for remote in nav.remotes.iter().filter(|r| r.kind == kind) {
+            let pseudo = format!("@remote:{}", remote.remote_id);
+            let is_sel = selected == Some(pseudo.as_str());
+            let idx = out.lines.len() as u16;
+            let marker = if is_sel { "▸" } else { "●" };
+            let prefix = format!("    {marker} ");
+            let gap = usize::from(has_close);
+            let room = content_w.saturating_sub(str_width(&prefix) + gap).max(1);
+            let title = ellipsize(remote.name, room);
+            let used = str_width(&prefix) + str_width(&title);
+            let sel_style = Style::new()
+                .bg(theme.selection_bg)
+                .fg(theme.selection_fg)
+                .add_modifier(Modifier::BOLD);
+            let mut spans = vec![
+                Span::styled(
+                    prefix,
+                    if is_sel {
+                        sel_style
+                    } else {
+                        Style::new().fg(theme.info).add_modifier(Modifier::BOLD)
+                    },
+                ),
+                Span::styled(
+                    title,
+                    if is_sel {
+                        sel_style
+                    } else {
+                        Style::new().fg(theme.text)
+                    },
+                ),
+            ];
+            if is_sel || has_close {
+                let pad = content_w.saturating_sub(used);
+                if pad > 0 {
+                    spans.push(Span::styled(
+                        " ".repeat(pad),
+                        if is_sel {
+                            Style::new().bg(theme.selection_bg)
+                        } else {
+                            Style::default()
+                        },
+                    ));
+                }
+            }
+            if has_close {
+                spans.push(Span::styled("× ", close_style(is_sel, false)));
+                out.record_close(idx, format!("@remote:{}", remote.remote_id));
+            }
+            out.lines.push(Line::from(spans));
+            out.record(idx, pseudo);
+        }
+        let (label, id) = match kind {
+            konsol_core::RemoteKind::Ssh => ("+ New SSH", "@new-remote-ssh"),
+            konsol_core::RemoteKind::Sftp => ("+ New SFTP", "@new-remote-sftp"),
+        };
+        action_row(out, label, id, theme.accent);
+    }
 }
 
 fn render_body(
@@ -1410,6 +1477,7 @@ mod tests {
             projects: Vec::new(),
             total_projects: 0,
             orchestrations: Vec::new(),
+            remotes: Vec::new(),
             tasks: vec![
                 NavTask {
                     task_id: "task-1",
@@ -1488,6 +1556,8 @@ mod tests {
                 "@task:task-2",
                 "@new-project",
                 "@list-projects",
+                "@new-remote-ssh",
+                "@new-remote-sftp",
                 "act-1",
             ]
         );
@@ -1574,5 +1644,76 @@ mod tests {
             .join("\n");
         assert!(text.contains("Fix login"));
         assert!(text.contains("working"));
+    }
+    #[test]
+    fn nav_renders_remote_ssh_and_sftp_sections_with_saved_connections() {
+        use crate::model::{NavModel, NavRemote};
+        use konsol_core::RemoteKind;
+
+        let nav = NavModel {
+            remotes: vec![
+                NavRemote {
+                    remote_id: "remote-1",
+                    name: "prod-web",
+                    kind: RemoteKind::Ssh,
+                },
+                NavRemote {
+                    remote_id: "remote-2",
+                    name: "files",
+                    kind: RemoteKind::Sftp,
+                },
+            ],
+            ..Default::default()
+        };
+        let theme = Theme::dark();
+        let built = build_panel_with_nav(Some(&nav), &[], 28, &sample_data(), None, &theme);
+        let all: String = built
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            "▍ Remote",
+            "  SSH",
+            "prod-web",
+            "+ New SSH",
+            "  SFTP",
+            "files",
+            "+ New SFTP",
+        ] {
+            assert!(all.contains(needle), "nav missing {needle:?}:\n{all}");
+        }
+        assert!(
+            built.action_order.iter().any(|a| a == "@remote:remote-1"),
+            "SSH row clickable"
+        );
+        assert!(
+            built.action_order.iter().any(|a| a == "@remote:remote-2"),
+            "SFTP row clickable"
+        );
+        let ssh_pos = all.find("prod-web").unwrap();
+        let ssh_header = all.find("  SSH").unwrap();
+        let sftp_header = all.find("  SFTP").unwrap();
+        let files_pos = all.find("files").unwrap();
+        assert!(ssh_header < ssh_pos && ssh_pos < sftp_header);
+        assert!(sftp_header < files_pos);
+        assert!(
+            built
+                .close_positions
+                .iter()
+                .any(|(_, id)| id == "@remote:remote-1")
+        );
+        assert!(
+            built
+                .close_positions
+                .iter()
+                .any(|(_, id)| id == "@remote:remote-2")
+        );
     }
 }

@@ -892,6 +892,79 @@ pub struct Project {
     pub toolbar: Vec<ToolbarButton>,
 }
 
+/// Transport type for a saved Remote connection in the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteKind {
+    #[default]
+    Ssh,
+    Sftp,
+}
+
+impl RemoteKind {
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "ssh" => Some(Self::Ssh),
+            "sftp" => Some(Self::Sftp),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Sftp => "sftp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH",
+            Self::Sftp => "SFTP",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ssh => Self::Sftp,
+            Self::Sftp => Self::Ssh,
+        }
+    }
+}
+
+/// A saved Remote SSH/SFTP connection shown under Remote in the left sidebar.
+/// Persisted under `~/.konsol/remotes/<id>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteConnection {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: RemoteKind,
+    pub host: String,
+    #[serde(default = "default_remote_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+fn default_remote_port() -> u16 {
+    22
+}
+
+impl RemoteConnection {
+    pub fn destination(&self) -> String {
+        match self
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(user) => format!("{user}@{}", self.host.trim()),
+            None => self.host.trim().to_string(),
+        }
+    }
+}
+
 /// Named accent presets for Konsol's UI chrome (borders, focus, highlights).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeAccentPreset {

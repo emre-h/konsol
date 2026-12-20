@@ -12,16 +12,16 @@ use konsol_core::{
     ActionSpec, ActivityEvent, AgentAssignment, AgentColor, AgentMessage, AppCommand, Button,
     CallerIdentity, CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision,
     PermissionOption, PermissionPolicy, PermissionRequestRecord, PermissionStatus, Project,
-    RuntimeKind, Side, TabSpec, Task, TaskSpec, TaskStatus, ThemeAccentPreset, Tone, ToolbarButton,
-    ToolbarScope, TranscriptEntry, TranscriptKind, VerificationResult, Widget, WidgetBody,
-    WorktreeRecord, clamp_text, display_path, expand_tilde,
+    RemoteConnection, RemoteKind, RuntimeKind, Side, TabSpec, Task, TaskSpec, TaskStatus,
+    ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope, TranscriptEntry, TranscriptKind,
+    VerificationResult, Widget, WidgetBody, WorktreeRecord, clamp_text, display_path, expand_tilde,
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
 use konsol_ui::model::{
     AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, FolderEntryView, NavModel,
-    NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel,
-    PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
+    NavRemote, NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData,
+    PanelModel, PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
     ToolbarScopeOption, UiHits,
 };
 use ratatui::Frame;
@@ -350,6 +350,21 @@ pub enum Overlay {
         original_action: Option<ActionSpec>,
         error: Option<String>,
     },
+    RemoteEditor {
+        editing_id: Option<String>,
+        kind: RemoteKind,
+        name: String,
+        name_cursor: usize,
+        host: String,
+        host_cursor: usize,
+        user: String,
+        user_cursor: usize,
+        port: String,
+        port_cursor: usize,
+        /// 0 = Kind, 1 = Name, 2 = Host, 3 = User, 4 = Port.
+        active_field: usize,
+        error: Option<String>,
+    },
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
@@ -490,6 +505,14 @@ enum OverlayAction {
         tone: Tone,
         original_action: Option<ActionSpec>,
     },
+    SaveRemote {
+        editing_id: Option<String>,
+        kind: RemoteKind,
+        name: String,
+        host: String,
+        user: String,
+        port: String,
+    },
     ConfirmQuit,
 }
 
@@ -520,6 +543,7 @@ pub struct App {
     pub orchestrations: Vec<Orchestration>,
     pub active_orchestration: Option<String>,
     pub projects: Vec<Project>,
+    pub remotes: Vec<RemoteConnection>,
     pub active_project: Option<String>,
     pub project_scroll: HashMap<String, usize>,
     pub global_toolbar: Vec<ToolbarButton>,
@@ -616,6 +640,7 @@ impl App {
             orchestrations: Vec::new(),
             active_orchestration: None,
             projects: Vec::new(),
+            remotes: Vec::new(),
             active_project: None,
             project_scroll: HashMap::new(),
             global_toolbar: Vec::new(),
@@ -696,6 +721,7 @@ impl App {
                 }
                 self.orchestrations = state.orchestrations;
                 self.projects = state.projects;
+                self.remotes = state.remotes;
                 self.global_toolbar = state.global_toolbar;
                 self.reconcile_orchestrations();
                 self.sync_projects_from_orchestrations();
@@ -771,6 +797,7 @@ impl App {
             permissions: self.permissions.clone(),
             orchestrations: self.orchestrations.clone(),
             projects: self.projects.clone(),
+            remotes: self.remotes.clone(),
             global_toolbar: self.global_toolbar.clone(),
         };
         if let Err(err) = store.save_snapshot_only(&snap) {
@@ -2379,7 +2406,19 @@ impl App {
             self.select_project(project_id);
             return true;
         }
+        if let Some(remote_id) = id.strip_prefix("@remote:") {
+            self.open_remote_shell(remote_id);
+            return true;
+        }
         match id {
+            "@new-remote-ssh" => {
+                self.open_remote_editor(RemoteKind::Ssh, None);
+                true
+            }
+            "@new-remote-sftp" => {
+                self.open_remote_editor(RemoteKind::Sftp, None);
+                true
+            }
             "@new-shell" => {
                 self.new_shell_tab();
                 true
@@ -4692,6 +4731,34 @@ impl App {
                 *error = None;
                 return;
             }
+            Some(Overlay::RemoteEditor {
+                name,
+                name_cursor,
+                host,
+                host_cursor,
+                user,
+                user_cursor,
+                port,
+                port_cursor,
+                active_field,
+                error,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                match *active_field {
+                    1 => text_input::insert_str(name, name_cursor, &cleaned, 60),
+                    2 => text_input::insert_str(host, host_cursor, &cleaned, 120),
+                    3 => text_input::insert_str(user, user_cursor, &cleaned, 60),
+                    4 => {
+                        let digits: String =
+                            cleaned.chars().filter(|c| c.is_ascii_digit()).collect();
+                        text_input::insert_str(port, port_cursor, &digits, 5);
+                    }
+                    _ => {}
+                }
+                *error = None;
+                return;
+            }
             Some(_) => return,
             None => {}
         }
@@ -5874,6 +5941,108 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::RemoteEditor {
+                editing_id,
+                kind,
+                name,
+                name_cursor,
+                host,
+                host_cursor,
+                user,
+                user_cursor,
+                port,
+                port_cursor,
+                active_field,
+                error,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc => keep_open = false,
+                    KeyCode::Tab | KeyCode::Down => {
+                        *active_field = (*active_field + 1) % 5;
+                        *error = None;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        *active_field = if *active_field == 0 {
+                            4
+                        } else {
+                            *active_field - 1
+                        };
+                        *error = None;
+                    }
+                    KeyCode::Char(' ') if *active_field == 0 => {
+                        *kind = kind.next();
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        let port_ok = port.trim().is_empty()
+                            || matches!(port.trim().parse::<u16>(), Ok(p) if p > 0);
+                        if name.trim().is_empty() {
+                            *error = Some("Name must not be empty".to_string());
+                            *active_field = 1;
+                        } else if host.trim().is_empty() {
+                            *error = Some("Host must not be empty".to_string());
+                            *active_field = 2;
+                        } else if !port_ok {
+                            *error = Some("Port must be a number between 1 and 65535".to_string());
+                            *active_field = 4;
+                        } else {
+                            action = Some(OverlayAction::SaveRemote {
+                                editing_id: editing_id.clone(),
+                                kind: *kind,
+                                name: name.clone(),
+                                host: host.clone(),
+                                user: user.clone(),
+                                port: port.clone(),
+                            });
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        match *active_field {
+                            1 => text_input::backspace(name, name_cursor),
+                            2 => text_input::backspace(host, host_cursor),
+                            3 => text_input::backspace(user, user_cursor),
+                            4 => text_input::backspace(port, port_cursor),
+                            _ => {}
+                        }
+                        *error = None;
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete => match *active_field {
+                        1 => {
+                            text_input::apply_nav(key.code, name, name_cursor);
+                        }
+                        2 => {
+                            text_input::apply_nav(key.code, host, host_cursor);
+                        }
+                        3 => {
+                            text_input::apply_nav(key.code, user, user_cursor);
+                        }
+                        4 => {
+                            text_input::apply_nav(key.code, port, port_cursor);
+                        }
+                        _ => {}
+                    },
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        match *active_field {
+                            0 => {}
+                            1 => text_input::insert_char(name, name_cursor, c, 60),
+                            2 => text_input::insert_char(host, host_cursor, c, 120),
+                            3 => text_input::insert_char(user, user_cursor, c, 60),
+                            4 if c.is_ascii_digit() => {
+                                text_input::insert_char(port, port_cursor, c, 5);
+                            }
+                            _ => {}
+                        }
+                        *error = None;
+                    }
+                    _ => {}
+                }
+            }
             Overlay::ToolbarEditor {
                 editing_id,
                 scope,
@@ -6193,6 +6362,19 @@ impl App {
                     tone,
                     original_action,
                 ) {
+                    self.toast(err, Tone::Danger);
+                }
+            }
+            Some(OverlayAction::SaveRemote {
+                editing_id,
+                kind,
+                name,
+                host,
+                user,
+                port,
+            }) => {
+                self.overlay = None;
+                if let Err(err) = self.save_remote(editing_id, kind, name, host, user, port) {
                     self.toast(err, Tone::Danger);
                 }
             }
@@ -6521,6 +6703,13 @@ impl App {
                         self.open_rename_project(project_id);
                         return;
                     }
+                    if let Some(remote_id) = action_id.strip_prefix("@remote:")
+                        && let Some(remote) = self.remotes.iter().find(|r| r.id == remote_id)
+                    {
+                        let kind = remote.kind;
+                        self.open_remote_editor(kind, Some(remote_id));
+                        return;
+                    }
                 }
                 if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
                     self.focus = Focus::Center;
@@ -6562,6 +6751,10 @@ impl App {
                     }
                     if let Some(task_id) = target.strip_prefix("@task:") {
                         self.request_delete_legacy_task(task_id);
+                        return;
+                    }
+                    if let Some(remote_id) = target.strip_prefix("@remote:") {
+                        self.remove_remote(remote_id);
                         return;
                     }
                     if let Some(proj_id) = target.strip_prefix("@hide-project:") {
@@ -7328,6 +7521,61 @@ impl App {
                 self.overlay = None;
                 self.apply_toolbar_scope(pid);
             }
+        } else if token == "@remote-ed:save" {
+            let data = match &self.overlay {
+                Some(Overlay::RemoteEditor {
+                    editing_id,
+                    kind,
+                    name,
+                    host,
+                    user,
+                    port,
+                    ..
+                }) => Some((
+                    editing_id.clone(),
+                    *kind,
+                    name.clone(),
+                    host.clone(),
+                    user.clone(),
+                    port.clone(),
+                )),
+                _ => None,
+            };
+            if let Some((editing_id, kind, name, host, user, port)) = data {
+                self.overlay = None;
+                if let Err(err) = self.save_remote(
+                    editing_id.clone(),
+                    kind,
+                    name.clone(),
+                    host.clone(),
+                    user.clone(),
+                    port.clone(),
+                ) {
+                    self.overlay = Some(Overlay::RemoteEditor {
+                        editing_id,
+                        kind,
+                        name_cursor: name.chars().count(),
+                        name,
+                        host_cursor: host.chars().count(),
+                        host,
+                        user_cursor: user.chars().count(),
+                        user,
+                        port_cursor: port.chars().count(),
+                        port,
+                        active_field: 1,
+                        error: Some(err),
+                    });
+                }
+            }
+        } else if token == "@remote-ed:cancel" {
+            self.overlay = None;
+        } else if let Some(idx) = token
+            .strip_prefix("@remote-ed:field:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if let Some(Overlay::RemoteEditor { active_field, .. }) = self.overlay.as_mut() {
+                *active_field = idx.min(4);
+            }
         } else if token == "@tbed:save"
             && let Some(Overlay::ToolbarEditor {
                 editing_id,
@@ -7694,6 +7942,21 @@ impl App {
                 "kind": "toolbar_scope_picker",
                 "selected": selected,
             }),
+            Some(Overlay::RemoteEditor {
+                kind,
+                name,
+                host,
+                port,
+                error,
+                ..
+            }) => json!({
+                "kind": "remote_editor",
+                "connection_kind": kind.as_str(),
+                "name": name,
+                "host": host,
+                "port": port,
+                "error": error,
+            }),
             Some(Overlay::ToolbarEditor { scope, label, .. }) => json!({
                 "kind": "toolbar_editor",
                 "scope": scope.as_str(),
@@ -7711,6 +7974,7 @@ impl App {
             "active_orchestration": self.active_orchestration,
             "active_project": self.active_project,
             "projects": self.projects,
+            "remotes": self.remotes,
             "global_toolbar": self.global_toolbar,
             "focus": match self.focus { Focus::Left => "left", Focus::Center => "center", Focus::Right => "right" },
             "zoom": self.zoom,
@@ -7805,6 +8069,15 @@ impl App {
                 .collect(),
             projects: nav_projects,
             total_projects: self.projects.len(),
+            remotes: self
+                .remotes
+                .iter()
+                .map(|remote| NavRemote {
+                    remote_id: remote.id.as_str(),
+                    name: remote.name.as_str(),
+                    kind: remote.kind,
+                })
+                .collect(),
             orchestrations: nav_orphan_orchs,
             tasks: self
                 .task_tree_order()
@@ -8533,6 +8806,33 @@ impl App {
                         .collect(),
                 })
             }
+            Some(Overlay::RemoteEditor {
+                editing_id,
+                kind,
+                name,
+                name_cursor,
+                host,
+                host_cursor,
+                user,
+                user_cursor,
+                port,
+                port_cursor,
+                active_field,
+                error,
+            }) => Some(OverlayModel::RemoteEditor {
+                is_edit: editing_id.is_some(),
+                kind: *kind,
+                name: name.as_str(),
+                name_cursor: *name_cursor,
+                host: host.as_str(),
+                host_cursor: *host_cursor,
+                user: user.as_str(),
+                user_cursor: *user_cursor,
+                port: port.as_str(),
+                port_cursor: *port_cursor,
+                active_field: *active_field,
+                error: error.as_deref(),
+            }),
             Some(Overlay::ToolbarEditor {
                 editing_id,
                 original_action: _,
@@ -8649,6 +8949,9 @@ impl App {
                 }
                 Some(Overlay::ToolbarScopePicker { .. }) => {
                     "↑↓ choose scope · Enter switch General/project · Esc cancel"
+                }
+                Some(Overlay::RemoteEditor { .. }) => {
+                    "Tab/Up/Down switch field · Space toggle SSH/SFTP · Enter save · Esc cancel"
                 }
                 Some(Overlay::ToolbarEditor { .. }) => {
                     "Tab switch field · Space toggle Scope/Tone · Enter save · Esc cancel"

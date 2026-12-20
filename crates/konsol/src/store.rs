@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use konsol_core::{
     ActivityEvent, AgentMessage, Orchestration, PermissionRequestRecord, PermissionStatus, Project,
-    Task, TaskStatus, ToolbarButton, WorktreeRecord,
+    RemoteConnection, Task, TaskStatus, ToolbarButton, WorktreeRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +39,8 @@ pub struct PersistedState {
     pub projects: Vec<Project>,
     #[serde(default)]
     pub global_toolbar: Vec<ToolbarButton>,
+    #[serde(default)]
+    pub remotes: Vec<RemoteConnection>,
 }
 
 impl PersistedState {
@@ -54,6 +56,7 @@ pub struct StateStore {
     events_path: PathBuf,
     orchestrations_dir: PathBuf,
     projects_dir: PathBuf,
+    remotes_dir: PathBuf,
     global_toolbar_path: PathBuf,
 }
 
@@ -65,6 +68,7 @@ impl StateStore {
             events_path: dir.join("events.jsonl"),
             orchestrations_dir: dir.join("orchestrations"),
             projects_dir: dir.join("projects"),
+            remotes_dir: dir.join("remotes"),
             global_toolbar_path: dir.join("toolbar.json"),
         }
     }
@@ -79,6 +83,7 @@ impl StateStore {
             events_path: state_dir.join("events.jsonl"),
             orchestrations_dir: orchestrations_dir.to_path_buf(),
             projects_dir: base.join("projects"),
+            remotes_dir: base.join("remotes"),
             global_toolbar_path: base.join("toolbar.json"),
         }
     }
@@ -246,6 +251,78 @@ impl StateStore {
         Ok(out)
     }
 
+    fn remote_file(&self, remote_id: &str) -> PathBuf {
+        let safe: String = remote_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.remotes_dir.join(format!("{safe}.json"))
+    }
+
+    /// Atomically save a single Remote connection to `<remotes_dir>/<id>.json`.
+    pub fn save_remote(&self, remote: &RemoteConnection) -> Result<()> {
+        fs::create_dir_all(&self.remotes_dir)
+            .with_context(|| format!("cannot create remotes dir {}", self.remotes_dir.display()))?;
+        let path = self.remote_file(&remote.id);
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(remote)?;
+        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn delete_remote(&self, remote_id: &str) -> Result<()> {
+        let path = self.remote_file(remote_id);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Load all saved Remote connections from `<remotes_dir>/*.json`.
+    pub fn load_remotes(&self) -> Result<Vec<RemoteConnection>> {
+        if !self.remotes_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.remotes_dir)
+            .with_context(|| format!("cannot read remotes dir {}", self.remotes_dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            match serde_json::from_str::<RemoteConnection>(&text) {
+                Ok(remote) => out.push(remote),
+                Err(err) => {
+                    tracing::warn!("ignoring invalid remote file {}: {err}", path.display());
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            let an =
+                a.id.strip_prefix("remote-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+            let bn =
+                b.id.strip_prefix("remote-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+            an.cmp(&bn).then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
     /// Atomically save the universal Action Ribbon buttons to `<konsol_home>/toolbar.json`.
     pub fn save_global_toolbar(&self, buttons: &[ToolbarButton]) -> Result<()> {
         if let Some(parent) = self.global_toolbar_path.parent() {
@@ -322,6 +399,7 @@ impl StateStore {
     pub fn load_snapshot(&self) -> Result<Option<PersistedState>> {
         let dir_orchs = self.load_orchestrations().unwrap_or_default();
         let dir_projects = self.load_projects().unwrap_or_default();
+        let dir_remotes = self.load_remotes().unwrap_or_default();
         let dir_global_tb = self.load_global_toolbar().unwrap_or(None);
         let has_dir_global_tb = dir_global_tb.is_some();
         let mut state = if self.snapshot_path.exists() {
@@ -330,7 +408,11 @@ impl StateStore {
             serde_json::from_str::<PersistedState>(&text).with_context(|| {
                 format!("invalid state snapshot {}", self.snapshot_path.display())
             })?
-        } else if !dir_orchs.is_empty() || !dir_projects.is_empty() || has_dir_global_tb {
+        } else if !dir_orchs.is_empty()
+            || !dir_projects.is_empty()
+            || !dir_remotes.is_empty()
+            || has_dir_global_tb
+        {
             PersistedState {
                 version: PersistedState::CURRENT_VERSION,
                 saved_at: String::new(),
@@ -343,6 +425,7 @@ impl StateStore {
                 orchestrations: Vec::new(),
                 projects: Vec::new(),
                 global_toolbar: Vec::new(),
+                remotes: Vec::new(),
             }
         } else {
             return Ok(None);
@@ -431,6 +514,38 @@ impl StateStore {
             }
         }
         state.projects = merged_projects;
+
+        // Merge saved Remote connections from universal ~/.konsol/remotes/*.json
+        let mut merged_remotes = dir_remotes;
+        for legacy in std::mem::take(&mut state.remotes) {
+            if !merged_remotes.iter().any(|r| r.id == legacy.id) {
+                merged_remotes.push(legacy);
+            }
+        }
+        merged_remotes.sort_by(|a, b| {
+            let an =
+                a.id.strip_prefix("remote-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+            let bn =
+                b.id.strip_prefix("remote-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+            an.cmp(&bn).then_with(|| a.id.cmp(&b.id))
+        });
+        for remote in &merged_remotes {
+            if let Some(n) = remote
+                .id
+                .strip_prefix("remote-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let entry = state.counters.entry("remote".to_string()).or_insert(0);
+                if n > *entry {
+                    *entry = n;
+                }
+            }
+        }
+        state.remotes = merged_remotes;
         if let Some(buttons) = dir_global_tb {
             state.global_toolbar = buttons;
         }
@@ -506,6 +621,7 @@ mod tests {
             orchestrations: Vec::new(),
             projects: Vec::new(),
             global_toolbar: Vec::new(),
+            remotes: Vec::new(),
         };
         store.save_snapshot(&state).unwrap();
         store
@@ -595,6 +711,7 @@ mod tests {
             orchestrations: Vec::new(),
             projects: Vec::new(),
             global_toolbar: vec![button],
+            remotes: Vec::new(),
         };
         store.save_snapshot_only(&state).unwrap();
         // User removed every global button: toolbar.json exists and is empty [].

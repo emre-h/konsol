@@ -4350,6 +4350,95 @@ fn render_overlay(
             ));
             ("Action Bar Scope", 88, lines)
         }
+        OverlayModel::RemoteEditor {
+            is_edit,
+            kind,
+            name,
+            name_cursor,
+            host,
+            host_cursor,
+            user,
+            user_cursor,
+            port,
+            port_cursor,
+            active_field,
+            error,
+        } => {
+            let field_lbl = |idx: usize| {
+                if *active_field == idx {
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.muted)
+                }
+            };
+            let field_value =
+                |idx: usize, value: &str, cursor: usize, lines: &mut Vec<Line<'static>>| {
+                    if *active_field == idx {
+                        lines.push(dialog_input_line(value, cursor, theme));
+                    } else {
+                        lines.push(plain_line(
+                            format!("  {value}"),
+                            Style::new().fg(theme.text),
+                        ));
+                    }
+                };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Type (Space): ", field_lbl(0)),
+                    Span::styled(
+                        format!(" {} ", kind.label()),
+                        Style::new()
+                            .bg(theme.surface_alt)
+                            .fg(theme.info)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::default(),
+                plain_line("Name:", field_lbl(1)),
+            ];
+            field_value(1, name, *name_cursor, &mut lines);
+            lines.push(Line::default());
+            lines.push(plain_line("Host (hostname or IP):", field_lbl(2)));
+            field_value(2, host, *host_cursor, &mut lines);
+            lines.push(Line::default());
+            lines.push(plain_line("User (optional):", field_lbl(3)));
+            field_value(3, user, *user_cursor, &mut lines);
+            lines.push(Line::default());
+            lines.push(plain_line("Port (default 22):", field_lbl(4)));
+            field_value(4, port, *port_cursor, &mut lines);
+            if let Some(err) = error {
+                lines.push(plain_line(
+                    format!("Error: {err}"),
+                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                ));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "  Save  ",
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                Span::styled(
+                    " Cancel ",
+                    Style::new().bg(theme.surface_alt).fg(theme.muted),
+                ),
+            ]));
+            lines.push(plain_line(
+                "Tab / Up/Down switch field · Space toggle SSH/SFTP · Enter save · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            let title = match (*is_edit, kind) {
+                (false, konsol_core::RemoteKind::Ssh) => "New SSH Connection",
+                (false, konsol_core::RemoteKind::Sftp) => "New SFTP Connection",
+                (true, konsol_core::RemoteKind::Ssh) => "Edit SSH Connection",
+                (true, konsol_core::RemoteKind::Sftp) => "Edit SFTP Connection",
+            };
+            (title, 66, lines)
+        }
         OverlayModel::ToolbarEditor {
             is_edit,
             scope,
@@ -4914,6 +5003,38 @@ fn render_overlay(
                         format!("@tbscope:{idx}"),
                     ));
                 }
+            }
+        }
+        OverlayModel::RemoteEditor {
+            error,
+            active_field,
+            ..
+        } => {
+            for (field, row) in [(0u8, 0u16), (1, 3), (2, 6), (3, 9), (4, 12)] {
+                if row < padded.height {
+                    let marker = if *active_field == field as usize {
+                        "▸ "
+                    } else {
+                        "  "
+                    };
+                    let _ = marker;
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@remote-ed:field:{field}"),
+                    ));
+                }
+            }
+            let err_rows = usize::from(error.is_some());
+            let btn_row = (14 + err_rows) as u16;
+            if btn_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + btn_row, 8, 1),
+                    "@remote-ed:save".into(),
+                ));
+                overlay_hits.push((
+                    Rect::new(padded.x + 11, padded.y + btn_row, 8, 1),
+                    "@remote-ed:cancel".into(),
+                ));
             }
         }
         OverlayModel::ToolbarEditor { error, .. } => {

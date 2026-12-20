@@ -8,6 +8,7 @@ mod models;
 mod orchestration;
 mod plugins;
 mod projects;
+mod remotes;
 mod store;
 mod text_input;
 mod worktree;

@@ -11301,4 +11301,124 @@ for line in sys.stdin:
         assert!(orch.run_history.is_empty());
         h.app.shutdown_all().await;
     }
+    #[tokio::test]
+    async fn remote_sidebar_editor_persists_and_opens_shell_tab() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use konsol_core::RemoteKind;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(tmp.path());
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store.clone());
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let left_actions = &h.app.hits.action_order[0];
+        assert!(left_actions.iter().any(|a| a == "@new-remote-ssh"));
+        assert!(left_actions.iter().any(|a| a == "@new-remote-sftp"));
+
+        // Open New SSH from the sidebar action and fill the modal with keys.
+        h.app.activate_ui_action("@new-remote-ssh");
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::RemoteEditor {
+                kind: RemoteKind::Ssh,
+                ref name,
+                active_field: 1,
+                ..
+            }) if name.is_empty()
+        ));
+        let type_text = |app: &mut crate::app::App, text: &str| {
+            for ch in text.chars() {
+                app.handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )));
+            }
+        };
+        let key = |app: &mut crate::app::App, code: KeyCode| {
+            app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        type_text(&mut h.app, "prod-web");
+        key(&mut h.app, KeyCode::Tab); // Host
+        type_text(&mut h.app, "example.com");
+        key(&mut h.app, KeyCode::Tab); // User
+        type_text(&mut h.app, "deploy");
+        key(&mut h.app, KeyCode::Tab); // Port
+        key(&mut h.app, KeyCode::Backspace);
+        key(&mut h.app, KeyCode::Backspace);
+        type_text(&mut h.app, "2222");
+        key(&mut h.app, KeyCode::Enter);
+        assert!(h.app.overlay.is_none(), "Enter saves the SSH connection");
+        let saved = h.app.remotes.clone();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "prod-web");
+        assert_eq!(saved[0].kind, RemoteKind::Ssh);
+        assert_eq!(saved[0].host, "example.com");
+        assert_eq!(saved[0].user.as_deref(), Some("deploy"));
+        assert_eq!(saved[0].port, 2222);
+        let stored = store.load_remotes().unwrap();
+        assert_eq!(stored, saved);
+        let snap = store.load_snapshot().unwrap().unwrap();
+        assert_eq!(snap.remotes, saved);
+
+        // Add an SFTP connection.
+        h.app
+            .save_remote(
+                None,
+                RemoteKind::Sftp,
+                "files".into(),
+                "sftp.example.com".into(),
+                "".into(),
+                "22".into(),
+            )
+            .unwrap();
+        assert_eq!(h.app.remotes.len(), 2);
+        assert_eq!(h.app.remotes[1].kind, RemoteKind::Sftp);
+        assert_eq!(
+            crate::remotes::remote_command(&h.app.remotes[0]),
+            (
+                "ssh".to_string(),
+                vec!["-p".into(), "2222".into(), "deploy@example.com".into()]
+            )
+        );
+        assert_eq!(
+            crate::remotes::remote_command(&h.app.remotes[1]),
+            ("sftp".to_string(), vec!["sftp.example.com".into()])
+        );
+
+        // Sidebar groups saved connections under SSH / SFTP and exposes
+        // clickable rows + removal controls.
+        h.app.draw(&mut terminal).unwrap();
+        let actions = &h.app.hits.action_order[0];
+        assert!(actions.iter().any(|a| a == "@remote:remote-1"));
+        assert!(actions.iter().any(|a| a == "@remote:remote-2"));
+        assert!(
+            h.app
+                .hits
+                .close_tab_rects
+                .iter()
+                .any(|(_, t)| t == "@remote:remote-1")
+        );
+
+        // Opening a saved SSH connection creates an interactive tab titled
+        // after the connection and runs ssh with the saved args.
+        if h.app.program_available("ssh") {
+            h.app.open_remote_shell("remote-1");
+            let tab = h
+                .app
+                .tabs
+                .iter()
+                .find(|t| t.title == "prod-web")
+                .expect("remote ssh tab opened");
+            assert_eq!(tab.terminal.program_label, "ssh");
+        }
+        // Removing the connection persists deletion.
+        h.app.remove_remote("remote-2");
+        assert_eq!(h.app.remotes.len(), 1);
+        assert_eq!(store.load_remotes().unwrap().len(), 1);
+        assert_eq!(store.load_snapshot().unwrap().unwrap().remotes.len(), 1);
+        h.app.shutdown_all().await;
+    }
 }
