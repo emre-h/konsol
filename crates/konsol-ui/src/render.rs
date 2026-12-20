@@ -1574,23 +1574,33 @@ fn render_orchestration_screen(
             Some("@orch:start-next".into()),
         ));
         for (i, goal) in orch.backlog.iter().take(3).enumerate() {
+            let edit_hit = format!("@orch:backlog-edit:{i}");
+            let del_hit = format!("@orch:backlog-del:{i}");
+            let main_text = format!(
+                "  {}. {}",
+                i + 1,
+                ellipsize(goal, content_w.saturating_sub(10))
+            );
             rows.push((
-                vec![HitSpan {
-                    text: format!(
-                        "  {}. {}",
-                        i + 1,
-                        ellipsize(goal, content_w.saturating_sub(8))
-                    ),
-                    style: Style::new().fg(theme.muted),
-                    hit_id: Some("@orch:start-next".into()),
-                }],
-                Some("@orch:start-next".into()),
+                vec![
+                    HitSpan {
+                        text: main_text,
+                        style: Style::new().fg(theme.muted),
+                        hit_id: Some(edit_hit),
+                    },
+                    HitSpan {
+                        text: "  ×".into(),
+                        style: Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
+                        hit_id: Some(del_hit),
+                    },
+                ],
+                None,
             ));
         }
         if orch.backlog.len() > 3 {
             rows.push((
                 vec![HitSpan {
-                    text: format!("  … +{} more queued", orch.backlog.len() - 3),
+                    text: format!("  ... +{} more queued", orch.backlog.len() - 3),
                     style: Style::new().fg(theme.dim),
                     hit_id: Some("@orch:start-next".into()),
                 }],
@@ -1730,6 +1740,60 @@ fn render_orchestration_screen(
     if cm_active {
         render_orchestration_comms_tab(buf, area, orch, rows, center_hits, theme);
         return;
+    }
+
+    // Compact completion strip with quick actions for the finished run.
+    if orch.run_completed {
+        let button_style = Style::new()
+            .bg(theme.surface_alt)
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD);
+        let mut banner = vec![
+            HitSpan {
+                text: format!(" Run #{} complete ", orch.run_number.max(1)),
+                style: Style::new()
+                    .bg(theme.surface_alt)
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+                hit_id: None,
+            },
+            HitSpan {
+                text: "   ".into(),
+                style: Style::default(),
+                hit_id: None,
+            },
+            HitSpan {
+                text: "[ Follow-up ]".into(),
+                style: button_style,
+                hit_id: Some("@orch:followup".into()),
+            },
+            HitSpan {
+                text: "  ".into(),
+                style: Style::default(),
+                hit_id: None,
+            },
+        ];
+        if !orch.backlog.is_empty() {
+            banner.push(HitSpan {
+                text: "[ Start Next ]".into(),
+                style: Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD),
+                hit_id: Some("@orch:start-next".into()),
+            });
+        } else {
+            banner.push(HitSpan {
+                text: "[ + Next Goal ]".into(),
+                style: Style::new()
+                    .bg(theme.surface_alt)
+                    .fg(theme.info)
+                    .add_modifier(Modifier::BOLD),
+                hit_id: Some("@orch:next-goal".into()),
+            });
+        }
+        rows.push((banner, None));
+        rows.push(empty_row());
     }
 
     // --- Row 6: Action Bar (Primary CTA + Batch controls left, secondary counters right) ---
@@ -2781,6 +2845,15 @@ fn render_orchestration_comms_tab(
     }
 }
 
+/// Up to 5 wrapped summary lines shown in the Next Goal mode chooser.
+fn orch_summary_preview_lines(summary: &str) -> Vec<String> {
+    let mut lines: Vec<String> = wrap_plain(summary.trim(), 68).into_iter().take(5).collect();
+    if lines.is_empty() {
+        lines.push("(no previous results yet)".to_string());
+    }
+    lines
+}
+
 fn render_overlay(
     frame: &mut Frame,
     overlay: &OverlayModel<'_>,
@@ -3383,10 +3456,16 @@ fn render_overlay(
             orch_name,
             value,
             cursor,
+            is_edit,
         } => {
+            let heading = if *is_edit {
+                "Edit queued goal for "
+            } else {
+                "Queue next goal for "
+            };
             let lines = vec![
                 Line::from(vec![
-                    Span::styled("Queue next goal for ", Style::new().fg(theme.muted)),
+                    Span::styled(heading, Style::new().fg(theme.muted)),
                     Span::styled(
                         (*orch_name).to_string(),
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
@@ -3416,7 +3495,15 @@ fn render_overlay(
                     Style::new().fg(theme.dim),
                 ),
             ];
-            ("Add Next Goal", 76, lines)
+            (
+                if *is_edit {
+                    "Edit Queued Goal"
+                } else {
+                    "Add Next Goal"
+                },
+                76,
+                lines,
+            )
         }
         OverlayModel::OrchNextGoal {
             orch_name,
@@ -3433,12 +3520,7 @@ fn render_overlay(
                 ("Keep Lead", "send next goal as follow-up to the live team"),
                 ("Cancel", "stay on the current goal"),
             ];
-            let first_summary = summary.lines().next().unwrap_or("").trim();
-            let summary_text = if first_summary.is_empty() {
-                "(no previous results yet)".to_string()
-            } else {
-                ellipsize(first_summary, 68)
-            };
+            let summary_lines = orch_summary_preview_lines(summary);
             let mut lines = vec![
                 Line::from(vec![
                     Span::styled("Start next goal for ", Style::new().fg(theme.muted)),
@@ -3460,12 +3542,12 @@ fn render_overlay(
                     ),
                 ]),
                 Line::default(),
-                Line::from(vec![
-                    Span::styled("Summary: ", Style::new().fg(theme.muted)),
-                    Span::styled(summary_text, Style::new().fg(theme.dim)),
-                ]),
-                Line::default(),
+                plain_line("Previous run summary:", Style::new().fg(theme.muted)),
             ];
+            for line in summary_lines {
+                lines.push(plain_line(line, Style::new().fg(theme.dim)));
+            }
+            lines.push(Line::default());
             for (i, (label, desc)) in opts.iter().enumerate() {
                 let is_sel = i == *selected;
                 let marker = if is_sel { "▸ " } else { "  " };
@@ -4598,9 +4680,10 @@ fn render_overlay(
                 }
             }
         }
-        OverlayModel::OrchNextGoal { .. } => {
+        OverlayModel::OrchNextGoal { summary, .. } => {
+            let summary_rows = orch_summary_preview_lines(summary).len() as u16;
             for i in 0..3u16 {
-                let row = 6 + i;
+                let row = 6 + summary_rows + i;
                 if row < padded.height {
                     overlay_hits.push((
                         Rect::new(padded.x, padded.y + row, padded.width, 1),

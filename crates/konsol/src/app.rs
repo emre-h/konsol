@@ -283,6 +283,7 @@ pub enum Overlay {
         orch_id: String,
         value: String,
         cursor: usize,
+        edit_index: Option<usize>,
     },
     OrchNextGoal {
         orch_id: String,
@@ -458,6 +459,7 @@ enum OverlayAction {
     AddOrchGoal {
         orch_id: String,
         goal: String,
+        edit_index: Option<usize>,
     },
     StartNextOrchGoal {
         orch_id: String,
@@ -3331,38 +3333,9 @@ impl App {
             });
 
         let destructive_cmd = permission_command_is_critical(detail.as_deref());
-        let path_in_bounds = path.as_deref().is_none_or(|p| {
-            let Ok(resolved) = konsol_acp::resolve_scoped_path(&worktree_root, p) else {
-                return false;
-            };
-            let root = worktree_root
-                .canonicalize()
-                .unwrap_or_else(|_| worktree_root.clone());
-            let rel = resolved
-                .strip_prefix(&root)
-                .unwrap_or(&resolved)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if let Some(sc) = &scope {
-                if !sc.readonly.is_empty()
-                    && sc
-                        .readonly
-                        .iter()
-                        .any(|ro| konsol_acp::scope_pattern_matches(ro, &rel))
-                {
-                    return false;
-                }
-                if !sc.writable.is_empty()
-                    && !sc
-                        .writable
-                        .iter()
-                        .any(|w| konsol_acp::scope_pattern_matches(w, &rel))
-                {
-                    return false;
-                }
-            }
-            true
-        });
+        let path_in_bounds = path
+            .as_deref()
+            .is_none_or(|p| permission_path_in_bounds(&worktree_root, p, scope.as_ref()));
 
         enum PolicyVerdict {
             Allow,
@@ -3371,14 +3344,19 @@ impl App {
         }
 
         let safe_in_bounds = path_in_bounds && !destructive_cmd;
-        let verdict = if remembered_always {
+        let verdict = if base_policy == PermissionPolicy::ReadOnly {
+            // ReadOnly is evaluated first and can never be bypassed by any
+            // remembered Always Allow rule.
+            if is_read_only_op {
+                PolicyVerdict::Allow
+            } else {
+                PolicyVerdict::Reject
+            }
+        } else if remembered_always && safe_in_bounds {
+            // Coarse kind:tool rules apply only to safe, in-bounds requests;
+            // critical commands and out-of-scope paths always ask again.
             PolicyVerdict::Allow
-        } else if self.cfg.auto_mode
-            && !matches!(
-                base_policy,
-                PermissionPolicy::ReadOnly | PermissionPolicy::AutoAll
-            )
-        {
+        } else if self.cfg.auto_mode && base_policy != PermissionPolicy::AutoAll {
             // Auto mode approves ordinary work automatically, including safe
             // commands like `rm -rf /tmp/...`. Critical operations (home/root
             // deletion, git push, sudo, production deploys) and out-of-scope
@@ -3542,6 +3520,43 @@ impl App {
         }
     }
 
+    /// Whether a pending request is eligible for a persistent coarse
+    /// Always Allow rule: never ReadOnly, never critical commands, and path
+    /// requests must be inside the task/worktree scope.
+    fn permission_always_allow_allowed(&self, p: &PermissionRequestRecord) -> bool {
+        let task = p
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.tasks.iter().find(|t| t.id == tid));
+        let base_policy = task
+            .map(|t| t.permission_policy)
+            .unwrap_or(self.cfg.default_permission_policy);
+        if base_policy == PermissionPolicy::ReadOnly {
+            return false;
+        }
+        if permission_command_is_critical(p.detail.as_deref()) {
+            return false;
+        }
+        if let Some(raw_path) = p.path.as_deref() {
+            let root = task
+                .and_then(|t| t.worktree.as_ref())
+                .map(|w| PathBuf::from(&w.path))
+                .or_else(|| task.map(|t| PathBuf::from(&t.cwd)))
+                .or_else(|| {
+                    self.tabs
+                        .iter()
+                        .find(|tb| tb.id == p.tab_id)
+                        .map(|tb| tb.workspace.clone())
+                })
+                .unwrap_or_else(|| self.cwd.clone());
+            let scope = task.and_then(|t| t.scope.clone());
+            if !permission_path_in_bounds(&root, raw_path, scope.as_ref()) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn resolve_permission(
         &mut self,
         request_id: &str,
@@ -3559,24 +3574,41 @@ impl App {
                 "permission request '{request_id}' is already resolved"
             )));
         }
-        let (tab_id, task_id, always_key, title) = {
+        let (tab_id, task_id, always_key, title, always_rule_allowed) = {
             let p = &self.permissions[idx];
             (
                 p.tab_id.clone(),
                 p.task_id.clone(),
                 format!("{}:{}", p.kind, p.tool_name),
                 p.title.clone(),
+                self.permission_always_allow_allowed(p),
             )
         };
         if let Some((options, reply)) = self.permission_waiters.remove(request_id) {
+            let can_persist_always =
+                decision == PermissionDecision::AllowAlways && always_rule_allowed;
             let outcome = match decision {
                 PermissionDecision::AllowOnce => pick_allow_option(&options, false),
-                PermissionDecision::AllowAlways => pick_allow_option(&options, true),
+                // For critical/out-of-bounds requests never select the ACP
+                // agent's allow_always option; approve only this turn.
+                PermissionDecision::AllowAlways if can_persist_always => {
+                    pick_allow_option(&options, true)
+                }
+                PermissionDecision::AllowAlways => {
+                    let has_one_shot = options
+                        .iter()
+                        .any(|o| o.kind.starts_with("allow") && !o.kind.contains("always"));
+                    if has_one_shot {
+                        pick_allow_option(&options, false)
+                    } else {
+                        pick_reject_option(&options)
+                    }
+                }
                 PermissionDecision::Reject => pick_reject_option(&options),
             };
             let _ = reply.send(outcome);
         }
-        if decision == PermissionDecision::AllowAlways {
+        if decision == PermissionDecision::AllowAlways && always_rule_allowed {
             if let Some(tid) = &task_id {
                 self.allowed_always
                     .entry(tid.clone())
@@ -3587,6 +3619,11 @@ impl App {
                 self.cfg.always_allow_rules.push(always_key);
                 self.persist_config();
             }
+        } else if decision == PermissionDecision::AllowAlways {
+            self.toast(
+                "Critical or out-of-bounds request approved once; Always Allow rule was not saved",
+                Tone::Warning,
+            );
         }
         let new_status = match decision {
             PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => {
@@ -3664,11 +3701,15 @@ impl App {
         if pending.is_empty() {
             return;
         }
+        let always_allowed: Vec<(PermissionRequestRecord, bool)> = pending
+            .iter()
+            .map(|p| (p.clone(), self.permission_always_allow_allowed(p)))
+            .collect();
         let mut buttons = Vec::new();
-        for p in pending.iter().take(5) {
+        for (p, allow_always) in always_allowed.into_iter().take(5) {
             buttons.push(Button {
                 id: Some(format!("perm-allow-{}", p.id)),
-                label: format!("✓ Allow: {}", clamp_text(&p.title, 28)),
+                label: format!("Allow: {}", clamp_text(&p.title, 28)),
                 description: p.path.clone().or_else(|| p.detail.clone()),
                 tone: Some(Tone::Success),
                 action: ActionSpec::PermissionRespond {
@@ -3676,23 +3717,25 @@ impl App {
                     decision: PermissionDecision::AllowOnce,
                 },
             });
-            buttons.push(Button {
-                id: Some(format!("perm-always-{}", p.id)),
-                label: format!("✓✓ Always Allow: {}", clamp_text(&p.title, 22)),
-                description: p
-                    .detail
-                    .clone()
-                    .or_else(|| p.path.clone())
-                    .or_else(|| Some("Save rule for this tool".to_string())),
-                tone: Some(Tone::Success),
-                action: ActionSpec::PermissionRespond {
-                    request_id: p.id.clone(),
-                    decision: PermissionDecision::AllowAlways,
-                },
-            });
+            if allow_always {
+                buttons.push(Button {
+                    id: Some(format!("perm-always-{}", p.id)),
+                    label: format!("Always Allow: {}", clamp_text(&p.title, 22)),
+                    description: p
+                        .detail
+                        .clone()
+                        .or_else(|| p.path.clone())
+                        .or_else(|| Some("Save rule for safe in-bounds calls".to_string())),
+                    tone: Some(Tone::Success),
+                    action: ActionSpec::PermissionRespond {
+                        request_id: p.id.clone(),
+                        decision: PermissionDecision::AllowAlways,
+                    },
+                });
+            }
             buttons.push(Button {
                 id: Some(format!("perm-reject-{}", p.id)),
-                label: format!("✗ Reject: {}", clamp_text(&p.title, 26)),
+                label: format!("Reject: {}", clamp_text(&p.title, 26)),
                 description: None,
                 tone: Some(Tone::Danger),
                 action: ActionSpec::PermissionRespond {
@@ -5323,6 +5366,7 @@ impl App {
                 orch_id,
                 value,
                 cursor,
+                edit_index,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -5336,6 +5380,7 @@ impl App {
                             action = Some(OverlayAction::AddOrchGoal {
                                 orch_id: orch_id.clone(),
                                 goal,
+                                edit_index: *edit_index,
                             });
                         }
                     }
@@ -6045,9 +6090,13 @@ impl App {
                     self.persist_state(None, None);
                 }
             }
-            Some(OverlayAction::AddOrchGoal { orch_id, goal }) => {
+            Some(OverlayAction::AddOrchGoal {
+                orch_id,
+                goal,
+                edit_index,
+            }) => {
                 self.overlay = None;
-                self.add_orch_backlog_goal(&orch_id, &goal);
+                self.save_orch_backlog_goal(&orch_id, &goal, edit_index);
             }
             Some(OverlayAction::StartNextOrchGoal { orch_id, keep_lead }) => {
                 self.overlay = None;
@@ -6836,6 +6885,13 @@ impl App {
                     *selected = (*selected + 1).min(max_idx);
                 }
             }
+            Overlay::OrchNextGoal { selected, .. } => {
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(2);
+                }
+            }
             Overlay::NewThread(state) if state.step == NewThreadStep::Agent => {
                 let max_idx = state.agents.len().saturating_sub(1);
                 if up {
@@ -7231,8 +7287,14 @@ impl App {
                 self.select_project(&pid);
             }
         } else if token == "@orch-goal:save" {
-            if let Some(Overlay::OrchAddGoal { orch_id, value, .. }) = self.overlay.take() {
-                self.add_orch_backlog_goal(&orch_id, &value);
+            if let Some(Overlay::OrchAddGoal {
+                orch_id,
+                value,
+                edit_index,
+                ..
+            }) = self.overlay.take()
+            {
+                self.save_orch_backlog_goal(&orch_id, &value, edit_index);
             }
         } else if token == "@orch-goal:cancel" {
             self.overlay = None;
@@ -7561,10 +7623,16 @@ impl App {
                 "orch_id": orch_id,
                 "value": value,
             }),
-            Some(Overlay::OrchAddGoal { orch_id, value, .. }) => json!({
+            Some(Overlay::OrchAddGoal {
+                orch_id,
+                value,
+                edit_index,
+                ..
+            }) => json!({
                 "kind": "orch_add_goal",
                 "orch_id": orch_id,
                 "value": value,
+                "edit_index": edit_index,
             }),
             Some(Overlay::OrchNextGoal { orch_id, selected }) => json!({
                 "kind": "orch_next_goal",
@@ -8184,7 +8252,7 @@ impl App {
             _ => String::new(),
         };
         let orch_next_summary_owned: String = match &self.overlay {
-            Some(Overlay::OrchNextGoal { orch_id, .. }) => self.orchestration_run_summary(orch_id),
+            Some(Overlay::OrchNextGoal { orch_id, .. }) => self.orchestration_next_summary(orch_id),
             _ => String::new(),
         };
         let overlay_model = match &self.overlay {
@@ -8308,10 +8376,16 @@ impl App {
                 value: value.as_str(),
                 cursor: *cursor,
             }),
-            Some(Overlay::OrchAddGoal { value, cursor, .. }) => Some(OverlayModel::OrchAddGoal {
+            Some(Overlay::OrchAddGoal {
+                value,
+                cursor,
+                edit_index,
+                ..
+            }) => Some(OverlayModel::OrchAddGoal {
                 orch_name: overlay_label_owned.as_str(),
                 value: value.as_str(),
                 cursor: *cursor,
+                is_edit: edit_index.is_some(),
             }),
             Some(Overlay::OrchNextGoal {
                 orch_id, selected, ..
@@ -8725,10 +8799,94 @@ impl App {
     }
 }
 
+/// Check whether a requested path stays inside the task's worktree/workspace
+/// and satisfies its TaskScope readonly/writable patterns.
+pub(crate) fn permission_path_in_bounds(
+    worktree_root: &Path,
+    raw_path: &str,
+    scope: Option<&konsol_core::TaskScope>,
+) -> bool {
+    let Ok(resolved) = konsol_acp::resolve_scoped_path(worktree_root, raw_path) else {
+        return false;
+    };
+    let root = worktree_root
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_root.to_path_buf());
+    let rel = resolved
+        .strip_prefix(&root)
+        .unwrap_or(&resolved)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Some(sc) = scope {
+        if !sc.readonly.is_empty()
+            && sc
+                .readonly
+                .iter()
+                .any(|ro| konsol_acp::scope_pattern_matches(ro, &rel))
+        {
+            return false;
+        }
+        if !sc.writable.is_empty()
+            && !sc
+                .writable
+                .iter()
+                .any(|w| konsol_acp::scope_pattern_matches(w, &rel))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Quote-aware shell-ish tokenizer preserving separators as standalone tokens.
+fn shell_command_tokens(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in cmd.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '`' | '\n') {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            if !ch.is_whitespace() {
+                tokens.push(ch.to_string());
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 /// Heuristic classifier for operations that must not be silently auto-approved
 /// in Auto mode. Normal work (including `rm -rf /tmp/foo`) stays automatic;
 /// home/root/system deletion, `sudo`, `git push`, and production/publish/deploy
-/// commands require an explicit Allow / Always Allow decision.
+/// commands require an explicit Allow decision.
 pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
     let Some(cmd) = detail else {
         return false;
@@ -8740,19 +8898,46 @@ pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
     if low.contains("--no-preserve-root") {
         return true;
     }
-    let tokens: Vec<String> = low
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n'))
-        .map(|t| {
-            t.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'))
-                .to_string()
-        })
-        .filter(|t| !t.is_empty())
+    let tokens: Vec<String> = shell_command_tokens(cmd)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
         .collect();
     if tokens.iter().any(|t| t == "sudo" || t.ends_with("/sudo")) {
         return true;
     }
-    if low.contains("git push") {
-        return true;
+    let is_sep = |t: &str| matches!(t, ";" | "&" | "|" | "(" | ")" | "`");
+    // Token-aware git subcommand detection: catches `git -C repo push` and
+    // `git --no-pager push` while ignoring quoted arguments inside echo.
+    for i in 0..tokens.len() {
+        let t = tokens[i].as_str();
+        let is_git =
+            (t == "git" || t.ends_with("/git")) && (i == 0 || is_sep(tokens[i - 1].as_str()));
+        if !is_git {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < tokens.len() && !is_sep(tokens[j].as_str()) {
+            let tok = tokens[j].as_str();
+            if tok == "push" {
+                return true;
+            }
+            if matches!(
+                tok,
+                "-c" | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--super-prefix"
+                    | "--config-env"
+            ) {
+                j += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            break;
+        }
     }
     const CRITICAL_COMMANDS: &[&str] = &[
         "npm publish",

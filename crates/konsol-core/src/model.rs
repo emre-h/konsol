@@ -1163,6 +1163,18 @@ fn default_orch_run_number() -> u32 {
     1
 }
 
+/// Persisted summary of one completed/advanced run of a persistent-team room.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrchestrationRunRecord {
+    pub run_number: u32,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default)]
+    pub finished_at: String,
+}
+
 /// A dedicated multi-agent Orchestration workspace (room/mission) with its own
 /// dashboard screen, live statistics, and configurable agent roster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1178,6 +1190,10 @@ pub struct Orchestration {
     /// Queued next goals (Backlog/Queue) for this room.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backlog: Vec<String>,
+    /// Persisted run history (latest 20), including previous-run summaries
+    /// used as handoff continuity for Fresh next-run launches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_history: Vec<OrchestrationRunRecord>,
     pub cwd: String,
     pub created_at: String,
     #[serde(default)]

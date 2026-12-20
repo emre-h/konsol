@@ -220,6 +220,7 @@ pub struct OrchestrationView<'a> {
     pub goal: Option<&'a str>,
     pub run_number: u32,
     pub backlog: Vec<&'a str>,
+    pub run_completed: bool,
     pub cwd: &'a str,
     pub in_git_repo: bool,
     pub mode: OrchestrationMode,
@@ -457,6 +458,7 @@ pub enum OverlayModel<'a> {
         orch_name: &'a str,
         value: &'a str,
         cursor: usize,
+        is_edit: bool,
     },
     OrchNextGoal {
         orch_name: &'a str,

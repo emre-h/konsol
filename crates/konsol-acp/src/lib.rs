@@ -1074,40 +1074,97 @@ fn extract_tool_detail(obj: &Value) -> Option<String> {
     None
 }
 
-/// Resolve `raw_path` relative to `cwd` and refuse path traversal outside `cwd`.
-/// Glob match supporting `*` (any chars except `/`), `**` (any chars
-/// including `/`), and `?` (one non-slash char).
+#[derive(Clone, Copy)]
+enum GlobToken {
+    Literal(char),
+    /// `?` or a single non-slash character.
+    AnyChar,
+    /// `*`: zero or more non-slash characters.
+    Star,
+    /// `**`: zero or more arbitrary characters including `/`.
+    DoubleStar,
+    /// `**/`: zero or more path segments (including zero directories).
+    DirGlob,
+}
+
+/// Iterative O(P * T) glob match supporting `*`, `**`, `**/`, and `?`.
+/// `**/` matches zero or more path segments so `**/.env` matches both root
+/// `.env` and nested `a/b/.env`.
 fn glob_match(pattern: &str, text: &str) -> bool {
-    fn helper(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        if p[0] == '*' {
-            if p.len() > 1 && p[1] == '*' {
-                let rest = &p[2..];
-                // `**` may match zero or more characters (including `/`).
-                if helper(rest, t) {
-                    return true;
+    let pchars: Vec<char> = pattern.chars().collect();
+    let mut tokens: Vec<GlobToken> = Vec::new();
+    let mut i = 0;
+    while i < pchars.len() {
+        match pchars[i] {
+            '*' => {
+                if i + 1 < pchars.len() && pchars[i + 1] == '*' {
+                    let mut j = i + 1;
+                    while j + 1 < pchars.len() && pchars[j + 1] == '*' {
+                        j += 1;
+                    }
+                    if j + 1 < pchars.len() && pchars[j + 1] == '/' {
+                        tokens.push(GlobToken::DirGlob);
+                        i = j + 2;
+                    } else {
+                        tokens.push(GlobToken::DoubleStar);
+                        i = j + 1;
+                    }
+                } else {
+                    tokens.push(GlobToken::Star);
+                    i += 1;
                 }
-                return !t.is_empty() && helper(p, &t[1..]);
             }
-            // Single `*`: zero or more non-slash chars.
-            if helper(&p[1..], t) {
-                return true;
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                i += 1;
             }
-            return !t.is_empty() && t[0] != '/' && helper(p, &t[1..]);
+            c => {
+                tokens.push(GlobToken::Literal(c));
+                i += 1;
+            }
         }
-        if t.is_empty() {
-            return false;
-        }
-        if p[0] == '?' {
-            return t[0] != '/' && helper(&p[1..], &t[1..]);
-        }
-        p[0] == t[0] && helper(&p[1..], &t[1..])
     }
-    let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    helper(&p, &t)
+    let n = t.len();
+    let mut prev = vec![false; n + 1];
+    prev[0] = true;
+    for tok in tokens {
+        let mut cur = vec![false; n + 1];
+        match tok {
+            GlobToken::Literal(c) => {
+                for j in 1..=n {
+                    cur[j] = prev[j - 1] && t[j - 1] == c;
+                }
+            }
+            GlobToken::AnyChar => {
+                for j in 1..=n {
+                    cur[j] = prev[j - 1] && t[j - 1] != '/';
+                }
+            }
+            GlobToken::Star => {
+                cur[0] = prev[0];
+                for j in 1..=n {
+                    cur[j] = prev[j] || (cur[j - 1] && t[j - 1] != '/');
+                }
+            }
+            GlobToken::DoubleStar => {
+                cur[0] = prev[0];
+                for j in 1..=n {
+                    cur[j] = prev[j] || cur[j - 1];
+                }
+            }
+            GlobToken::DirGlob => {
+                cur[0] = prev[0];
+                let mut any_start = prev[0];
+                for j in 1..=n {
+                    any_start |= prev[j];
+                    cur[j] = prev[j] || (t[j - 1] == '/' && any_start);
+                }
+            }
+        }
+        prev = cur;
+    }
+    prev[n]
 }
 
 /// Lexical scope-pattern match against a path relative to the workspace root.
@@ -1520,5 +1577,15 @@ for line in sys.stdin:
         assert!(!scope_pattern_matches("*.env", "config/prod.env.local"));
         assert!(scope_pattern_matches("src/*.rs", "src/lib.rs"));
         assert!(!scope_pattern_matches("src/*.rs", "src/nested/lib.rs"));
+        assert!(scope_pattern_matches("**/.env", ".env"));
+        assert!(scope_pattern_matches("**/.env", "a/b/.env"));
+        assert!(scope_pattern_matches("**/*.env", ".env"));
+        assert!(scope_pattern_matches("**/*.env", "a/b/prod.env"));
+        assert!(!scope_pattern_matches("**/.env", "a/b/.env.local"));
+        let pathological = "**/**/**/**/**/**/**/**/**/**x";
+        assert!(!scope_pattern_matches(
+            pathological,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
     }
 }

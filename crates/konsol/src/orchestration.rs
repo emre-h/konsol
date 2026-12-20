@@ -8,8 +8,8 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
     AgentAssignment, AgentColor, AgentMessage, AppCommand, EffortLevel, Focus, Orchestration,
-    OrchestrationAgent, OrchestrationBinding, OrchestrationMode, RuntimeKind, SendMode, TaskSpec,
-    TaskStatus, Tone, clamp_text, display_path,
+    OrchestrationAgent, OrchestrationBinding, OrchestrationMode, OrchestrationRunRecord,
+    RuntimeKind, SendMode, TaskSpec, TaskStatus, Tone, clamp_text, display_path,
 };
 use konsol_ui::model::{
     CommsAgentSummary, CommsFilter, CommsMessageView, DelegatedTaskView, NavOrch, NavOrchAgent,
@@ -44,6 +44,7 @@ impl App {
             goal: goal.filter(|g| !g.trim().is_empty()),
             run_number: 1,
             backlog: Vec::new(),
+            run_history: Vec::new(),
             cwd: cwd_str.clone(),
             created_at: clock_now(),
             created_epoch_secs: chrono::Utc::now().timestamp(),
@@ -986,7 +987,14 @@ impl App {
             .orch_previous_summary
             .get(orch_id)
             .cloned()
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.orchestrations[oidx]
+                    .run_history
+                    .last()
+                    .map(|r| r.summary.clone())
+                    .filter(|s| !s.trim().is_empty())
+            });
         let orch_cwd = self.orchestrations[oidx].cwd.clone();
         if !Path::new(&orch_cwd).is_dir() {
             self.toast(
@@ -1376,37 +1384,154 @@ impl App {
             orch_id: orch_id.to_string(),
             value: String::new(),
             cursor: 0,
+            edit_index: None,
         });
     }
 
-    /// Append a goal to the room's Backlog/Queue (persisted).
-    pub fn add_orch_backlog_goal(&mut self, orch_id: &str, goal: &str) {
+    /// Open the edit input for a queued Backlog goal.
+    pub fn open_orch_edit_backlog_goal(&mut self, orch_id: &str, index: usize) {
+        let Some(value) = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .and_then(|o| o.backlog.get(index).cloned())
+        else {
+            return;
+        };
+        let cursor = value.chars().count();
+        self.overlay = Some(Overlay::OrchAddGoal {
+            orch_id: orch_id.to_string(),
+            value,
+            cursor,
+            edit_index: Some(index),
+        });
+    }
+
+    /// Append or edit a goal in the room's Backlog/Queue (persisted).
+    pub fn save_orch_backlog_goal(&mut self, orch_id: &str, goal: &str, edit_index: Option<usize>) {
         let trimmed = goal.trim();
         if trimmed.is_empty() {
             return;
         }
-        let (orch_name, count) = {
+        let (orch_name, count, edited) = {
             let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
                 return;
             };
-            orch.backlog.push(trimmed.to_string());
-            (orch.name.clone(), orch.backlog.len())
+            let edited = if let Some(i) = edit_index
+                && i < orch.backlog.len()
+            {
+                orch.backlog[i] = trimmed.to_string();
+                true
+            } else {
+                orch.backlog.push(trimmed.to_string());
+                false
+            };
+            (orch.name.clone(), orch.backlog.len(), edited)
         };
-        self.log_activity(
-            "orchestration",
-            format!("Queued next goal for '{orch_name}' ({count} in backlog)"),
-            Tone::Info,
-            None,
-            None,
+        let msg = if edited {
+            format!("Updated queued goal for '{orch_name}'")
+        } else {
+            format!("Queued next goal for '{orch_name}' ({count} in backlog)")
+        };
+        self.log_activity("orchestration", msg.clone(), Tone::Info, None, None);
+        self.toast(msg, Tone::Success);
+        self.persist_state_now(
+            Some(if edited {
+                "orch_goal_edited"
+            } else {
+                "orch_goal_queued"
+            }),
+            Some(json!({"orch_id": orch_id, "goal": trimmed, "edit_index": edit_index})),
         );
+    }
+
+    /// Append a goal to the room's Backlog/Queue (persisted).
+    #[allow(dead_code)]
+    pub fn add_orch_backlog_goal(&mut self, orch_id: &str, goal: &str) {
+        self.save_orch_backlog_goal(orch_id, goal, None);
+    }
+
+    /// Remove a queued Backlog goal by index (persisted).
+    pub fn remove_orch_backlog_goal(&mut self, orch_id: &str, index: usize) -> bool {
+        let removed = {
+            let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+                return false;
+            };
+            if index >= orch.backlog.len() {
+                return false;
+            }
+            orch.backlog.remove(index)
+        };
         self.toast(
-            format!("Added next goal to backlog ({count} queued)"),
-            Tone::Success,
+            format!("Removed queued goal: {}", clamp_text(&removed, 60)),
+            Tone::Info,
         );
         self.persist_state_now(
-            Some("orch_goal_queued"),
-            Some(json!({"orch_id": orch_id, "goal": trimmed})),
+            Some("orch_goal_removed"),
+            Some(json!({"orch_id": orch_id, "goal": removed})),
         );
+        true
+    }
+
+    /// Summary to show in Next Goal: current run results or latest persisted run history.
+    pub fn orchestration_next_summary(&self, orch_id: &str) -> String {
+        let current = self.orchestration_run_summary(orch_id);
+        if !current.trim().is_empty() {
+            return current;
+        }
+        self.orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .and_then(|o| o.run_history.last())
+            .map(|r| r.summary.clone())
+            .unwrap_or_default()
+    }
+
+    /// Open the Lead's live tab or the Comms composer to continue the same Run.
+    pub fn follow_up_orch_run(&mut self, orch_id: &str) {
+        let members: Vec<(String, Option<String>, bool)> = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| {
+                o.agents
+                    .iter()
+                    .map(|a| (a.id.clone(), a.tab_id.clone(), a.assignment.is_lead_like()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let live_tab_ids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.terminal.is_alive())
+            .map(|t| t.id.clone())
+            .collect();
+        let live = |tab_id: &Option<String>| {
+            tab_id
+                .as_deref()
+                .is_some_and(|tid| live_tab_ids.iter().any(|id| id == tid))
+        };
+        let target = members
+            .iter()
+            .find(|(_, tab, is_lead)| *is_lead && live(tab))
+            .or_else(|| members.iter().find(|(_, tab, _)| live(tab)))
+            .map(|(id, _, _)| id.clone());
+        if let Some(agent_id) = target {
+            self.start_or_open_orch_agent(orch_id, &agent_id, true);
+            return;
+        }
+        // No live agent tab: open Agent Comms composer for the same Run.
+        self.orch_tab
+            .insert(orch_id.to_string(), OrchestrationTab::Comms);
+        self.orch_comms_composing.insert(orch_id.to_string(), true);
+        let len = self
+            .orch_comms_input
+            .get(orch_id)
+            .map(|b| b.chars().count())
+            .unwrap_or(0);
+        self.orch_comms_cursor.insert(orch_id.to_string(), len);
+        self.orch_scroll.insert(orch_id.to_string(), 0);
+        self.needs_draw = true;
     }
 
     /// Build a compact handoff summary of previous run results for the next goal.
@@ -1479,13 +1604,67 @@ impl App {
             );
             return;
         }
+        // Validate launchability before consuming a queued goal or bumping run.
+        if self.orchestrations[idx].agents.is_empty() {
+            self.toast(
+                "Room has no agents — add an agent before starting the next goal",
+                Tone::Warning,
+            );
+            return;
+        }
+        if self.orchestrations[idx].mode == OrchestrationMode::LeadDriven
+            && !self.orchestrations[idx]
+                .agents
+                .iter()
+                .any(|a| a.assignment.is_lead_like())
+        {
+            self.toast(
+                "Lead-driven mode needs a Lead agent before starting the next goal",
+                Tone::Warning,
+            );
+            return;
+        }
+        let prev_run = self.orchestrations[idx].run_number.max(1);
+        let prev_goal = self.orchestrations[idx].goal.clone().unwrap_or_default();
+        let mut summary = self.orchestration_run_summary(orch_id);
+        if summary.trim().is_empty() {
+            summary = self.orchestrations[idx]
+                .run_history
+                .iter()
+                .rev()
+                .find(|r| r.run_number == prev_run)
+                .map(|r| r.summary.clone())
+                .unwrap_or_default();
+        }
+        {
+            let orch = &mut self.orchestrations[idx];
+            if let Some(rec) = orch
+                .run_history
+                .iter_mut()
+                .find(|r| r.run_number == prev_run)
+            {
+                rec.goal = prev_goal.clone();
+                rec.summary = summary.clone();
+                rec.finished_at = clock_now();
+            } else {
+                orch.run_history.push(OrchestrationRunRecord {
+                    run_number: prev_run,
+                    goal: prev_goal.clone(),
+                    summary: summary.clone(),
+                    finished_at: clock_now(),
+                });
+            }
+            if orch.run_history.len() > 20 {
+                let drop_n = orch.run_history.len() - 20;
+                orch.run_history.drain(0..drop_n);
+            }
+        }
         let next_goal = self.orchestrations[idx].backlog.remove(0);
         self.orchestrations[idx].run_number =
             self.orchestrations[idx].run_number.saturating_add(1).max(1);
         let run = self.orchestrations[idx].run_number;
-        let previous_goal = self.orchestrations[idx].goal.clone();
+        let previous_goal = Some(prev_goal);
         self.orchestrations[idx].goal = Some(next_goal.clone());
-        let summary = self.orchestration_run_summary(orch_id);
 
         if keep_lead {
             let lead_task = self.orchestrations[idx]
@@ -1565,13 +1744,40 @@ impl App {
                 );
             }
         } else {
-            // Fresh context: cancel room tasks, close roster tabs, then relaunch
-            // the same roster with the previous-run summary injected.
+            // Fresh context: close ALL tabs owned by the room task closure
+            // (including delegated children/grandchildren), cancel remaining
+            // tasks, then relaunch the same roster with the previous summary.
             let room_tasks: Vec<String> = self
                 .room_task_closure(orch_id)
                 .into_iter()
                 .map(|(tid, _)| tid)
                 .collect();
+            let mut tab_ids: Vec<String> = Vec::new();
+            for tid in &room_tasks {
+                if let Some(tab_id) = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == *tid)
+                    .and_then(|t| t.tab_id.clone())
+                    && !tab_ids.contains(&tab_id)
+                {
+                    tab_ids.push(tab_id);
+                }
+            }
+            if let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) {
+                for member in &orch.agents {
+                    if let Some(tab_id) = &member.tab_id
+                        && !tab_ids.contains(tab_id)
+                    {
+                        tab_ids.push(tab_id.clone());
+                    }
+                }
+            }
+            for tid in tab_ids {
+                if let Some(ti) = self.tabs.iter().position(|t| t.id == tid) {
+                    let _ = self.close_tab(ti);
+                }
+            }
             for tid in room_tasks {
                 if self
                     .tasks
@@ -1583,16 +1789,6 @@ impl App {
                         close_tab: false,
                         cascade: true,
                     });
-                }
-            }
-            let tab_ids: Vec<String> = self.orchestrations[idx]
-                .agents
-                .iter()
-                .filter_map(|a| a.tab_id.clone())
-                .collect();
-            for tid in tab_ids {
-                if let Some(ti) = self.tabs.iter().position(|t| t.id == tid) {
-                    let _ = self.close_tab(ti);
                 }
             }
             if let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) {
@@ -2165,12 +2361,27 @@ impl App {
                 self.open_orch_start_next_dialog(&orch_id);
                 true
             }
+            "@orch:followup" => {
+                self.follow_up_orch_run(&orch_id);
+                true
+            }
             "@orch:shell" => {
                 self.open_orch_shell(&orch_id);
                 true
             }
             _ => {
                 if let Some(idx) = token
+                    .strip_prefix("@orch:backlog-edit:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.open_orch_edit_backlog_goal(&orch_id, idx);
+                    true
+                } else if let Some(idx) = token
+                    .strip_prefix("@orch:backlog-del:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.remove_orch_backlog_goal(&orch_id, idx)
+                } else if let Some(idx) = token
                     .strip_prefix("@orch:comms:target:")
                     .and_then(|s| s.parse::<usize>().ok())
                 {
@@ -2643,12 +2854,20 @@ impl App {
             })
             .count();
 
+        let run_completed = !room_task_ids.is_empty()
+            && room_task_ids.iter().all(|tid| {
+                self.tasks
+                    .iter()
+                    .find(|t| t.id == *tid)
+                    .is_some_and(|t| t.status.is_terminal())
+            });
         Some(OrchestrationView {
             id: orch.id.as_str(),
             name: orch.name.as_str(),
             goal: orch.goal.as_deref(),
             run_number: orch.run_number.max(1),
             backlog: orch.backlog.iter().map(String::as_str).collect(),
+            run_completed,
             cwd: cwd_storage.as_str(),
             in_git_repo,
             mode: orch.mode,

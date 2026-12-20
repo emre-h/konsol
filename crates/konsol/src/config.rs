@@ -432,12 +432,26 @@ impl InstanceInfo {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, serde_json::to_string_pretty(self)?)?;
+        let data = serde_json::to_string_pretty(self)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            // instance.json carries the operator token; keep it owner-only.
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Open with owner-only mode in one step, then fchmod the open
+            // handle so even a pre-existing wider file is tightened without a
+            // path-based TOCTOU window.
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(data.as_bytes())?;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(path, data)?;
         }
         Ok(())
     }

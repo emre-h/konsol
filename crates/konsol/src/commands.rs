@@ -216,7 +216,9 @@ impl App {
                 .map(|t| t.cwd.clone())
                 .unwrap_or_default();
 
-            let check_readonly_child = |app: &App, spec: &TaskSpec| -> Result<(), CommandError> {
+            let check_readonly_child = |app: &App,
+                                        spec: &mut TaskSpec|
+             -> Result<(), CommandError> {
                 if caller_policy != PermissionPolicy::ReadOnly {
                     return Ok(());
                 }
@@ -238,17 +240,22 @@ impl App {
                     .agent
                     .clone()
                     .unwrap_or_else(|| app.cfg.default_agent.clone());
-                let has_acp = app
+                let acp_cmd = app
                     .cfg
                     .agents
                     .get(&agent_name)
                     .and_then(|a| a.acp_command.as_deref())
-                    .is_some_and(|c| !c.trim().is_empty());
-                if spec.runtime != Some(RuntimeKind::Acp) && !has_acp {
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty());
+                let acp_available = acp_cmd.is_some_and(|c| app.program_available(c));
+                if !acp_available {
                     return Err(CommandError::new(
-                        "unauthorized: read-only tasks cannot spawn PTY children; use an ACP-capable agent",
+                        "unauthorized: read-only tasks require an installed ACP adapter; refusing PTY fallback",
                     ));
                 }
+                // Force ACP so RuntimeKind::Auto cannot silently fall back
+                // to an unrestricted PTY process.
+                spec.runtime = Some(RuntimeKind::Acp);
                 Ok(())
             };
 
@@ -345,11 +352,44 @@ impl App {
                 AppCommand::TabClose { tab } => {
                     ensure_tab_access(self, Some(tab.as_str()))?;
                 }
-                AppCommand::TabCreate { .. } => {
+                AppCommand::TabCreate { spec, .. } => {
                     if caller_policy == PermissionPolicy::ReadOnly {
                         return Err(CommandError::new(
                             "unauthorized: read-only tasks cannot open tabs",
                         ));
+                    }
+                    if !caller.operator {
+                        if spec
+                            .command
+                            .as_deref()
+                            .is_some_and(|c| crate::app::permission_command_is_critical(Some(c)))
+                        {
+                            return Err(CommandError::new(
+                                "unauthorized: agent tasks cannot run critical commands via tab_create",
+                            ));
+                        }
+                        let root = self
+                            .tasks
+                            .iter()
+                            .find(|t| t.id == cid)
+                            .and_then(|t| {
+                                t.worktree
+                                    .as_ref()
+                                    .map(|w| PathBuf::from(&w.path))
+                                    .or_else(|| Some(PathBuf::from(&t.cwd)))
+                            })
+                            .unwrap_or_else(|| PathBuf::from(&task_cwd));
+                        let target = match spec.cwd.as_deref() {
+                            Some(raw) => konsol_acp::resolve_scoped_path(&root, raw).map_err(
+                                |_| {
+                                    CommandError::new(
+                                        "unauthorized: agent tasks may only open tabs inside their workspace/worktree",
+                                    )
+                                },
+                            )?,
+                            None => std::fs::canonicalize(&root).unwrap_or(root.clone()),
+                        };
+                        spec.cwd = Some(target.to_string_lossy().into_owned());
                     }
                 }
                 AppCommand::MessageSend { from, .. } => {
@@ -10285,6 +10325,7 @@ for line in sys.stdin:
             })
             .await
             .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
         let tab_id = created["tab_id"].as_str().unwrap().to_string();
         let tag = h
             .app
@@ -10301,6 +10342,11 @@ for line in sys.stdin:
                     option_id: "allow_once".into(),
                     name: "Allow".into(),
                     kind: "allow_once".into(),
+                },
+                PermissionOption {
+                    option_id: "allow_always".into(),
+                    name: "Always".into(),
+                    kind: "allow_always".into(),
                 },
                 PermissionOption {
                     option_id: "reject".into(),
@@ -10358,8 +10404,19 @@ for line in sys.stdin:
             PermissionStatus::Pending,
             "git push/production changes must ask instead of auto-approving"
         );
-        // Always Allow persists a rule and auto-approves subsequent calls.
-        let pending_id = h
+        assert!(crate::app::permission_command_is_critical(Some(
+            "git -C repo push origin main"
+        )));
+        assert!(crate::app::permission_command_is_critical(Some(
+            "git --no-pager push"
+        )));
+        assert!(!crate::app::permission_command_is_critical(Some(
+            "echo \"don't git push\""
+        )));
+
+        // Always Allow on a critical request approves only once and does not
+        // persist a coarse kind:tool rule.
+        let critical_id = h
             .app
             .permissions
             .iter()
@@ -10369,7 +10426,49 @@ for line in sys.stdin:
             .id
             .clone();
         h.app
-            .resolve_permission(&pending_id, konsol_core::PermissionDecision::AllowAlways)
+            .resolve_permission(&critical_id, konsol_core::PermissionDecision::AllowAlways)
+            .unwrap();
+        assert!(
+            h.app.cfg.always_allow_rules.is_empty(),
+            "critical Always Allow must never persist a rule"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("git push origin main")),
+            PermissionStatus::Pending,
+            "critical command still asks after a critical AllowAlways click"
+        );
+        // Always Allow on an out-of-bounds request also does not persist.
+        let escape_id = h
+            .app
+            .permissions
+            .iter()
+            .find(|p| p.path.as_deref() == Some("../escape.txt"))
+            .unwrap()
+            .id
+            .clone();
+        h.app
+            .resolve_permission(&escape_id, konsol_core::PermissionDecision::AllowAlways)
+            .unwrap();
+        assert!(h.app.cfg.always_allow_rules.is_empty());
+
+        // Safe in-bounds request with Auto mode off can persist Always Allow and
+        // then auto-approve safe repeats, but never critical/out-of-bounds calls.
+        h.app.cfg.auto_mode = false;
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("write project file")),
+            PermissionStatus::Pending
+        );
+        let safe_id = h
+            .app
+            .permissions
+            .iter()
+            .rev()
+            .find(|p| p.status == PermissionStatus::Pending)
+            .unwrap()
+            .id
+            .clone();
+        h.app
+            .resolve_permission(&safe_id, konsol_core::PermissionDecision::AllowAlways)
             .unwrap();
         assert!(
             h.app
@@ -10379,9 +10478,30 @@ for line in sys.stdin:
                 .any(|r| r == "edit:shell")
         );
         assert_eq!(
-            send(&mut h.app, Some("safe.txt"), Some("git push origin main")),
+            send(&mut h.app, Some("safe.txt"), Some("write project file")),
             PermissionStatus::AutoApproved,
-            "an explicit Always Allow rule bypasses the critical prompt"
+            "safe Always Allow rule applies to safe in-bounds repeats"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("git push origin main")),
+            PermissionStatus::Pending,
+            "safe Always Allow rule must not auto-approve critical commands"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("../escape.txt"), Some("write outside")),
+            PermissionStatus::Pending,
+            "safe Always Allow rule must not auto-approve out-of-bounds paths"
+        );
+
+        // ReadOnly tasks are evaluated first: even a remembered rule and
+        // critical approval can never auto-approve writes/execs.
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        h.app.tasks[idx].permission_policy = PermissionPolicy::ReadOnly;
+        h.app.cfg.auto_mode = true;
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("write project file")),
+            PermissionStatus::Rejected,
+            "ReadOnly must never be bypassed by an Always Allow rule"
         );
         h.app.shutdown_all().await;
     }
@@ -10882,17 +11002,19 @@ for line in sys.stdin:
     #[tokio::test]
     async fn orchestration_persistent_team_next_goal_backlog_and_modes() {
         use konsol_core::{AgentAssignment, OrchestrationMode, TaskCompletion, VerificationResult};
+        use konsol_ui::model::OrchestrationTab;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
         let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(&tmp.path().join(".state"));
         let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store.clone());
         let orch_id = h
             .app
             .create_orchestration("Team".into(), Some("Goal one".into()));
         h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
         h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
-        // Bind the roster member to a live task so Keep Lead can follow up.
         let created = h
             .app
             .execute_command(AppCommand::TaskCreate {
@@ -10912,7 +11034,7 @@ for line in sys.stdin:
                 .unwrap();
             orch.agents[0].assignment = AgentAssignment::Lead;
             orch.agents[0].task_id = Some(lead_task.clone());
-            orch.agents[0].tab_id = Some(lead_tab);
+            orch.agents[0].tab_id = Some(lead_tab.clone());
         }
         {
             let idx = h.app.resolve_task(&lead_task).unwrap();
@@ -10937,17 +11059,9 @@ for line in sys.stdin:
         }
         h.app.add_orch_backlog_goal(&orch_id, "Goal two");
         h.app.add_orch_backlog_goal(&orch_id, "Goal three");
-        let orch = h
-            .app
-            .orchestrations
-            .iter()
-            .find(|o| o.id == orch_id)
-            .unwrap();
-        assert_eq!(orch.backlog, vec!["Goal two", "Goal three"]);
-        assert_eq!(orch.run_number, 1);
+        h.app.add_orch_backlog_goal(&orch_id, "Goal four");
 
-        // Overview renders Run badge, queued backlog and action controls.
-        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(150, 42)).unwrap();
         h.app.active_orchestration = Some(orch_id.clone());
         h.app.draw(&mut terminal).unwrap();
         let toks: Vec<&str> = h
@@ -10959,25 +11073,84 @@ for line in sys.stdin:
             .collect();
         assert!(toks.contains(&"@orch:next-goal"));
         assert!(toks.contains(&"@orch:start-next"));
+        assert!(
+            toks.contains(&"@orch:followup"),
+            "completed run banner exposes Follow-up quick action"
+        );
+        assert!(toks.contains(&"@orch:backlog-edit:1"));
+        assert!(toks.contains(&"@orch:backlog-del:2"));
         let buf = terminal.backend().buffer();
-        let row_text = |y: u16| -> String {
-            (0..buf.area.width)
-                .map(|x| buf[(x, y)].symbol().to_string())
-                .collect()
-        };
         let all: String = (0..buf.area.height)
-            .map(row_text)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all.contains("Run #1"));
         assert!(all.contains("Goal two"));
+        assert!(all.contains("Run #1 complete"));
 
-        // Clicking Start Next opens mode chooser; Keep Lead sends a follow-up
-        // to the live Lead and advances Run #2 with the queued goal.
+        // Edit queued goal #2, delete queued goal #3.
+        assert!(h.app.handle_orchestration_click("@orch:backlog-edit:1"));
+        match h.app.overlay.as_mut() {
+            Some(Overlay::OrchAddGoal {
+                value,
+                cursor,
+                edit_index,
+                ..
+            }) => {
+                assert_eq!(*edit_index, Some(1));
+                assert_eq!(value.as_str(), "Goal three");
+                *value = "Goal three revised".into();
+                *cursor = value.chars().count();
+            }
+            other => panic!("expected edit backlog overlay, got {other:?}"),
+        }
+        h.app.handle_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ));
+        assert!(h.app.handle_orchestration_click("@orch:backlog-del:2"));
+        let orch = h
+            .app
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .unwrap();
+        assert_eq!(orch.backlog, vec!["Goal two", "Goal three revised"]);
+        assert_eq!(orch.run_number, 1);
+
+        // Start Next + Keep Lead sends follow-up, persists run history and
+        // advances to Run #2.
         h.app.open_orch_start_next_dialog(&orch_id);
         assert!(matches!(
             h.app.overlay,
             Some(Overlay::OrchNextGoal { selected: 0, .. })
+        ));
+        // Mouse scroll moves the mode selection.
+        h.app.handle_event(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollDown,
+                column: 10,
+                row: 10,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::OrchNextGoal { selected: 1, .. })
+        ));
+        h.app.handle_event(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollUp,
+                column: 10,
+                row: 10,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
         ));
         h.app.draw(&mut terminal).unwrap();
         let opt_keep = h
@@ -11004,7 +11177,12 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(orch.run_number, 2);
         assert_eq!(orch.goal.as_deref(), Some("Goal two"));
-        assert_eq!(orch.backlog, vec!["Goal three"]);
+        assert_eq!(orch.backlog, vec!["Goal three revised"]);
+        assert_eq!(orch.run_history.len(), 1);
+        assert_eq!(orch.run_history[0].run_number, 1);
+        assert_eq!(orch.run_history[0].goal, "Goal one");
+        assert!(orch.run_history[0].summary.contains("Shipped v1"));
+        assert!(!orch.run_history[0].finished_at.is_empty());
         let send_cmd = h
             .app
             .pending_commands
@@ -11025,8 +11203,37 @@ for line in sys.stdin:
             "next goal follow-up clears stale completion state"
         );
 
-        // Fresh team + summary advances Run #3, clears the roster links and
-        // relaunches with the previous summary injected into prompts.
+        // Persisted run_history roundtrips through the store snapshot.
+        let snap = store
+            .load_snapshot()
+            .unwrap()
+            .expect("state snapshot persisted");
+        let saved = snap
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .expect("orchestration persisted");
+        assert_eq!(saved.run_number, 2);
+        assert_eq!(saved.run_history.len(), 1);
+        assert!(saved.run_history[0].summary.contains("Shipped v1"));
+
+        // Create a delegated child tab from Run #2; Fresh must close it too.
+        let child = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    parent: Some(lead_task.clone()),
+                    ..command_task_spec("Delegated Child", "cat", None)
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let child_tab = child["tab_id"].as_str().unwrap().to_string();
+        assert!(h.app.tabs.iter().any(|t| t.id == child_tab));
+
+        // Fresh team + summary advances Run #3, closes ALL room tabs, clears
+        // roster links and relaunches with the previous summary injected.
         h.app.open_orch_start_next_dialog(&orch_id);
         h.app.handle_event(crossterm::event::Event::Key(
             crossterm::event::KeyEvent::new(
@@ -11041,9 +11248,19 @@ for line in sys.stdin:
             .find(|o| o.id == orch_id)
             .unwrap();
         assert_eq!(orch.run_number, 3);
-        assert_eq!(orch.goal.as_deref(), Some("Goal three"));
+        assert_eq!(orch.goal.as_deref(), Some("Goal three revised"));
         assert!(orch.backlog.is_empty());
         assert!(orch.agents[0].task_id.is_none());
+        assert_eq!(orch.run_history.len(), 2);
+        assert_eq!(orch.run_history[1].run_number, 2);
+        assert_eq!(orch.run_history[1].goal, "Goal two");
+        assert!(
+            h.app
+                .tabs
+                .iter()
+                .all(|t| t.id != lead_tab && t.id != child_tab),
+            "Fresh mode closes roster AND delegated child tabs from the previous run"
+        );
         let spawn = h
             .app
             .pending_commands
@@ -11054,9 +11271,34 @@ for line in sys.stdin:
             })
             .expect("Fresh mode relaunches roster with new goal");
         let prompt = spawn.prompt.unwrap_or_default();
-        assert!(prompt.contains("Goal three"));
+        assert!(prompt.contains("Goal three revised"));
         assert!(prompt.contains("Run #3"));
         assert!(prompt.contains("Previous Run Summary"));
+
+        // Follow-up with no live roster tab opens the Comms composer.
+        h.app.follow_up_orch_run(&orch_id);
+        assert_eq!(
+            h.app.orch_tab.get(&orch_id).copied(),
+            Some(OrchestrationTab::Comms)
+        );
+        assert_eq!(h.app.orch_comms_composing.get(&orch_id), Some(&true));
+
+        // Missing Lead in LeadDriven mode must not consume the backlog.
+        let no_lead = h
+            .app
+            .create_orchestration("NoLead".into(), Some("G".into()));
+        h.app.set_orch_mode(&no_lead, OrchestrationMode::LeadDriven);
+        h.app.add_orch_backlog_goal(&no_lead, "Queued");
+        h.app.start_next_orch_goal(&no_lead, false);
+        let orch = h
+            .app
+            .orchestrations
+            .iter()
+            .find(|o| o.id == no_lead)
+            .unwrap();
+        assert_eq!(orch.backlog, vec!["Queued"]);
+        assert_eq!(orch.run_number, 1);
+        assert!(orch.run_history.is_empty());
         h.app.shutdown_all().await;
     }
 }

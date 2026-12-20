@@ -491,7 +491,7 @@ pub fn upsert_antigravity_mcp_config(path: &Path, mcp_url: &str) -> std::io::Res
     let tmp = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(&root).unwrap_or_default();
     std::fs::write(&tmp, serialized)?;
-    let _ = std::fs::rename(&tmp, path);
+    std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -520,7 +520,7 @@ pub fn remove_antigravity_mcp_config(path: &Path) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(&root).unwrap_or_default();
     std::fs::write(&tmp, serialized)?;
-    let _ = std::fs::rename(&tmp, path);
+    std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
