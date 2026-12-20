@@ -16,6 +16,9 @@ pub fn remote_command(remote: &RemoteConnection) -> (String, Vec<String>) {
                 args.push("-p".to_string());
                 args.push(remote.port.to_string());
             }
+            // End option parsing so even a legacy/hand-edited host starting
+            // with '-' can never be interpreted as an ssh flag.
+            args.push("--".to_string());
             args.push(remote.destination());
             ("ssh".to_string(), args)
         }
@@ -25,10 +28,72 @@ pub fn remote_command(remote: &RemoteConnection) -> (String, Vec<String>) {
                 args.push("-P".to_string());
                 args.push(remote.port.to_string());
             }
+            args.push("--".to_string());
             args.push(remote.destination());
             ("sftp".to_string(), args)
         }
     }
+}
+
+/// Validate Remote editor fields. Returns the offending field index (1=Name,
+/// 2=Host, 3=User, 4=Port) and message so both Enter and mouse Save keep the
+/// modal open with the same error and focus.
+pub struct ValidatedRemoteFields {
+    pub name: String,
+    pub host: String,
+    pub user: Option<String>,
+    pub port: u16,
+}
+
+pub fn validate_remote_fields(
+    name: &str,
+    host: &str,
+    user: &str,
+    port: &str,
+) -> Result<ValidatedRemoteFields, (usize, String)> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err((1, "Name must not be empty".to_string()));
+    }
+    if name.chars().count() > 60 {
+        return Err((1, "Name is too long (max 60 chars)".to_string()));
+    }
+    let host = host.trim().to_string();
+    if host.is_empty() {
+        return Err((2, "Host must not be empty".to_string()));
+    }
+    if host.chars().any(char::is_whitespace) || host.starts_with('-') || host.contains('@') {
+        return Err((
+            2,
+            "Host must not contain spaces or '@', and must not start with '-'".to_string(),
+        ));
+    }
+    let user = user.trim().to_string();
+    if !user.is_empty()
+        && (user.chars().any(char::is_whitespace) || user.starts_with('-') || user.contains('@'))
+    {
+        return Err((
+            3,
+            "User must not contain spaces or '@', and must not start with '-'".to_string(),
+        ));
+    }
+    let port_num: u16 = if port.trim().is_empty() {
+        22
+    } else {
+        port.trim()
+            .parse::<u16>()
+            .map_err(|_| (4, "Port must be a number between 1 and 65535".to_string()))?
+    };
+    if port_num == 0 {
+        return Err((4, "Port must be between 1 and 65535".to_string()));
+    }
+    let user = if user.is_empty() { None } else { Some(user) };
+    Ok(ValidatedRemoteFields {
+        name,
+        host,
+        user,
+        port: port_num,
+    })
 }
 
 impl App {
@@ -84,46 +149,15 @@ impl App {
         user: String,
         port: String,
     ) -> Result<(), String> {
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return Err("Name must not be empty".to_string());
-        }
-        if name.chars().count() > 60 {
-            return Err("Name is too long (max 60 chars)".to_string());
-        }
-        let host = host.trim().to_string();
-        if host.is_empty() {
-            return Err("Host must not be empty".to_string());
-        }
-        if host.chars().any(char::is_whitespace) || host.starts_with('-') {
-            return Err("Host must not contain spaces or start with '-'".to_string());
-        }
-        let user = user.trim().to_string();
-        if !user.is_empty()
-            && (user.chars().any(char::is_whitespace)
-                || user.starts_with('-')
-                || user.contains('@'))
-        {
-            return Err("User must not contain spaces, '@' or start with '-'".to_string());
-        }
-        let port: u16 = if port.trim().is_empty() {
-            22
-        } else {
-            port.trim()
-                .parse::<u16>()
-                .map_err(|_| "Port must be a number between 1 and 65535".to_string())?
-        };
-        if port == 0 {
-            return Err("Port must be between 1 and 65535".to_string());
-        }
+        let fields = validate_remote_fields(&name, &host, &user, &port).map_err(|(_, msg)| msg)?;
         let id = editing_id.unwrap_or_else(|| self.next_id("remote"));
         let remote = RemoteConnection {
             id: id.clone(),
-            name,
+            name: fields.name,
             kind,
-            host,
-            port,
-            user: if user.is_empty() { None } else { Some(user) },
+            host: fields.host,
+            port: fields.port,
+            user: fields.user,
         };
         if let Some(pos) = self.remotes.iter().position(|r| r.id == id) {
             self.remotes[pos] = remote.clone();
@@ -149,6 +183,18 @@ impl App {
         );
         self.needs_draw = true;
         Ok(())
+    }
+
+    /// Ask for confirmation before deleting a saved Remote connection.
+    pub fn request_delete_remote(&mut self, remote_id: &str) {
+        let Some(remote) = self.remotes.iter().find(|r| r.id == remote_id) else {
+            return;
+        };
+        self.overlay = Some(Overlay::ConfirmDeleteRemote {
+            remote_id: remote.id.clone(),
+            name: remote.name.clone(),
+            selected: 1,
+        });
     }
 
     /// Remove a saved Remote connection (filesystem is untouched).
@@ -212,6 +258,7 @@ impl App {
             model: None,
             effort: EffortLevel::Default,
             role_label: None,
+            remote: true,
         };
         match self.create_tab(launch, true, None) {
             Ok(_) => {

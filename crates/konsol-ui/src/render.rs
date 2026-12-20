@@ -1742,18 +1742,34 @@ fn render_orchestration_screen(
         return;
     }
 
-    // Compact completion strip with quick actions for the finished run.
-    if orch.run_completed {
+    // Compact status strip with quick actions for a finished/stopped/failed run.
+    if orch.run_completed || orch.run_stopped || orch.run_failed {
         let button_style = Style::new()
             .bg(theme.surface_alt)
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD);
+        let (status_text, status_color) = if orch.run_failed {
+            (
+                format!(" Run #{} failed ", orch.run_number.max(1)),
+                theme.danger,
+            )
+        } else if orch.run_stopped {
+            (
+                format!(" Run #{} stopped ", orch.run_number.max(1)),
+                theme.warning,
+            )
+        } else {
+            (
+                format!(" Run #{} complete ", orch.run_number.max(1)),
+                theme.success,
+            )
+        };
         let mut banner = vec![
             HitSpan {
-                text: format!(" Run #{} complete ", orch.run_number.max(1)),
+                text: status_text,
                 style: Style::new()
                     .bg(theme.surface_alt)
-                    .fg(theme.success)
+                    .fg(status_color)
                     .add_modifier(Modifier::BOLD),
                 hit_id: None,
             },
@@ -3675,6 +3691,56 @@ fn render_overlay(
             };
             (title, 70, lines)
         }
+        OverlayModel::ConfirmDeleteRemote { name, selected } => {
+            let del_style = if *selected == 0 {
+                Style::new()
+                    .bg(theme.danger)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.danger)
+            };
+            let cancel_style = if *selected == 1 {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.text)
+            };
+            let buttons = Line::from(vec![
+                Span::raw("      "),
+                Span::styled("  Delete  ", del_style),
+                Span::raw("    "),
+                Span::styled("  Cancel  ", cancel_style),
+            ]);
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        "Remove saved remote connection ",
+                        Style::new().fg(theme.bright),
+                    ),
+                    Span::styled(
+                        format!("\"{name}\""),
+                        Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("?", Style::new().fg(theme.bright)),
+                ]),
+                Line::default(),
+                plain_line(
+                    "Only removes this saved connection from Konsol. Open tabs are untouched.",
+                    Style::new().fg(theme.muted),
+                ),
+                Line::default(),
+                buttons,
+                Line::default(),
+                plain_line(
+                    "←→ / Tab switch · Enter confirm · y/n · Esc cancel",
+                    Style::new().fg(theme.dim),
+                ),
+            ];
+            ("Remove Remote Connection?", 72, lines)
+        }
         OverlayModel::ConfirmRemoveAgent {
             orch_name,
             agent_label,
@@ -4798,6 +4864,26 @@ fn render_overlay(
                     overlay_hits.push((
                         Rect::new(cancel_x, padded.y + row, 10, 1),
                         "@del-orch:cancel".into(),
+                    ));
+                }
+            }
+        }
+        OverlayModel::ConfirmDeleteRemote { .. } => {
+            // Button line at index 4: "      " (6) + "  Delete  " (10) + "    " (4) + "  Cancel  " (10).
+            let row = 4u16;
+            if row < padded.height {
+                let del_x = padded.x + 6;
+                let cancel_x = del_x + 10 + 4;
+                if del_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(del_x, padded.y + row, 10, 1),
+                        "@remote-del:confirm".into(),
+                    ));
+                }
+                if cancel_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(cancel_x, padded.y + row, 10, 1),
+                        "@remote-del:cancel".into(),
                     ));
                 }
             }

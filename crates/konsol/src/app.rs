@@ -161,6 +161,7 @@ pub struct Tab {
     pub id: String,
     pub title: String,
     pub custom_title: bool,
+    pub remote: bool,
     /// True when an interactive agent/program inside this shell tab set a non-generic
     /// OSC 0/2 session title (takes precedence over automatic folder-name sync).
     pub agent_title_active: bool,
@@ -302,6 +303,12 @@ pub enum Overlay {
         /// 0 = Remove, 1 = Cancel.
         selected: usize,
     },
+    ConfirmDeleteRemote {
+        remote_id: String,
+        name: String,
+        /// 0 = Delete, 1 = Cancel.
+        selected: usize,
+    },
     Plugins {
         selected: usize,
     },
@@ -414,6 +421,9 @@ pub struct Launch {
     pub model: Option<String>,
     pub effort: EffortLevel,
     pub role_label: Option<String>,
+    /// True for saved Remote SSH/SFTP terminal tabs (keep custom title and
+    /// stay open on non-zero exit so connection errors remain readable).
+    pub remote: bool,
 }
 
 /// Actions either finish immediately or are deferred as an [`AppCommand`] so
@@ -484,6 +494,9 @@ enum OverlayAction {
     ConfirmRemoveAgent {
         orch_id: String,
         agent_id: String,
+    },
+    DeleteRemote {
+        remote_id: String,
     },
     InstallPlugin(usize),
     RefreshPlugins,
@@ -1356,6 +1369,7 @@ impl App {
                 model: None,
                 effort: EffortLevel::Default,
                 role_label: None,
+                remote: false,
             });
         }
         let agent_name = spec.agent.as_deref().unwrap_or("shell");
@@ -1389,6 +1403,7 @@ impl App {
                     model: None,
                     effort: EffortLevel::Default,
                     role_label: None,
+                    remote: false,
                 });
             }
             None => {
@@ -1423,6 +1438,7 @@ impl App {
                 model: None,
                 effort: EffortLevel::Default,
                 role_label: None,
+                remote: false,
             });
         }
         let requested_runtime = runtime_override.unwrap_or(match preset.runtime {
@@ -1478,6 +1494,7 @@ impl App {
             model: None,
             effort: EffortLevel::Default,
             role_label: None,
+            remote: false,
         })
     }
 
@@ -1506,6 +1523,7 @@ impl App {
                     model: None,
                     effort: EffortLevel::Default,
                     role_label: None,
+                    remote: false,
                 }
             }
             None => {
@@ -1737,7 +1755,8 @@ impl App {
         let tab = Tab {
             id: tab_id.clone(),
             title: title.clone(),
-            custom_title: false,
+            custom_title: launch.remote,
+            remote: launch.remote,
             agent_title_active: false,
             workspace: launch.cwd.clone(),
             workspace_display: display_path(&launch.cwd),
@@ -3941,12 +3960,26 @@ impl App {
                         .tasks
                         .iter()
                         .any(|t| t.terminal_id.as_deref() == Some(terminal_id.as_str()));
+                    let is_remote = self.tabs[tab_idx].remote;
                     let close = if is_task_tab {
                         self.cfg.ui.close_task_tabs_on_exit
                     } else {
                         self.cfg.ui.close_shell_on_exit
                     };
-                    if close {
+                    if is_remote && !success {
+                        // Keep failed SSH/SFTP tabs open so the user can read
+                        // the connection error (and press any key / close x).
+                        let title = self.tabs[tab_idx].title.clone();
+                        self.toast(
+                            format!(
+                                "Remote '{title}' exited with error{}; tab kept open",
+                                exit_code
+                                    .map(|c| format!(" (code {c})"))
+                                    .unwrap_or_default()
+                            ),
+                            Tone::Danger,
+                        );
+                    } else if close {
                         let title = self.tabs[tab_idx].title.clone();
                         match self.close_tab(tab_idx) {
                             Ok(_) => self.needs_draw = true,
@@ -5525,6 +5558,36 @@ impl App {
                     _ => {}
                 }
             }
+            Overlay::ConfirmDeleteRemote {
+                remote_id,
+                selected,
+                ..
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    action = Some(OverlayAction::DeleteRemote {
+                        remote_id: remote_id.clone(),
+                    });
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *selected = if *selected == 0 { 1 } else { 0 };
+                }
+                KeyCode::Enter => {
+                    if *selected == 0 {
+                        action = Some(OverlayAction::DeleteRemote {
+                            remote_id: remote_id.clone(),
+                        });
+                    } else {
+                        keep_open = false;
+                    }
+                }
+                _ => {}
+            },
             Overlay::ConfirmRemoveAgent {
                 orch_id,
                 agent_id,
@@ -5976,26 +6039,21 @@ impl App {
                         *error = None;
                     }
                     KeyCode::Enter => {
-                        let port_ok = port.trim().is_empty()
-                            || matches!(port.trim().parse::<u16>(), Ok(p) if p > 0);
-                        if name.trim().is_empty() {
-                            *error = Some("Name must not be empty".to_string());
-                            *active_field = 1;
-                        } else if host.trim().is_empty() {
-                            *error = Some("Host must not be empty".to_string());
-                            *active_field = 2;
-                        } else if !port_ok {
-                            *error = Some("Port must be a number between 1 and 65535".to_string());
-                            *active_field = 4;
-                        } else {
-                            action = Some(OverlayAction::SaveRemote {
-                                editing_id: editing_id.clone(),
-                                kind: *kind,
-                                name: name.clone(),
-                                host: host.clone(),
-                                user: user.clone(),
-                                port: port.clone(),
-                            });
+                        match crate::remotes::validate_remote_fields(name, host, user, port) {
+                            Err((field, msg)) => {
+                                *error = Some(msg);
+                                *active_field = field;
+                            }
+                            Ok(_) => {
+                                action = Some(OverlayAction::SaveRemote {
+                                    editing_id: editing_id.clone(),
+                                    kind: *kind,
+                                    name: name.clone(),
+                                    host: host.clone(),
+                                    user: user.clone(),
+                                    port: port.clone(),
+                                });
+                            }
                         }
                     }
                     KeyCode::Backspace => {
@@ -6282,6 +6340,10 @@ impl App {
             Some(OverlayAction::ConfirmRemoveAgent { orch_id, agent_id }) => {
                 self.overlay = None;
                 self.remove_orch_agent_now(&orch_id, &agent_id);
+            }
+            Some(OverlayAction::DeleteRemote { remote_id }) => {
+                self.overlay = None;
+                self.remove_remote(&remote_id);
             }
             Some(OverlayAction::InstallPlugin(idx)) => {
                 self.install_plugin(idx);
@@ -6754,7 +6816,7 @@ impl App {
                         return;
                     }
                     if let Some(remote_id) = target.strip_prefix("@remote:") {
-                        self.remove_remote(remote_id);
+                        self.request_delete_remote(remote_id);
                         return;
                     }
                     if let Some(proj_id) = target.strip_prefix("@hide-project:") {
@@ -7145,6 +7207,12 @@ impl App {
                 }
             }
         } else if token == "@del-orch:cancel" {
+            self.overlay = None;
+        } else if token == "@remote-del:confirm" {
+            if let Some(Overlay::ConfirmDeleteRemote { remote_id, .. }) = self.overlay.take() {
+                self.remove_remote(&remote_id);
+            }
+        } else if token == "@remote-del:cancel" {
             self.overlay = None;
         } else if token == "@rm-agent:confirm" {
             if let Some(Overlay::ConfirmRemoveAgent {
@@ -7542,29 +7610,22 @@ impl App {
                 _ => None,
             };
             if let Some((editing_id, kind, name, host, user, port)) = data {
-                self.overlay = None;
-                if let Err(err) = self.save_remote(
-                    editing_id.clone(),
-                    kind,
-                    name.clone(),
-                    host.clone(),
-                    user.clone(),
-                    port.clone(),
-                ) {
-                    self.overlay = Some(Overlay::RemoteEditor {
-                        editing_id,
-                        kind,
-                        name_cursor: name.chars().count(),
-                        name,
-                        host_cursor: host.chars().count(),
-                        host,
-                        user_cursor: user.chars().count(),
-                        user,
-                        port_cursor: port.chars().count(),
-                        port,
-                        active_field: 1,
-                        error: Some(err),
-                    });
+                match crate::remotes::validate_remote_fields(&name, &host, &user, &port) {
+                    Err((field, msg)) => {
+                        if let Some(Overlay::RemoteEditor {
+                            active_field,
+                            error,
+                            ..
+                        }) = self.overlay.as_mut()
+                        {
+                            *active_field = field;
+                            *error = Some(msg);
+                        }
+                    }
+                    Ok(_) => {
+                        self.overlay = None;
+                        let _ = self.save_remote(editing_id, kind, name, host, user, port);
+                    }
                 }
             }
         } else if token == "@remote-ed:cancel" {
@@ -7573,8 +7634,18 @@ impl App {
             .strip_prefix("@remote-ed:field:")
             .and_then(|s| s.parse::<usize>().ok())
         {
-            if let Some(Overlay::RemoteEditor { active_field, .. }) = self.overlay.as_mut() {
+            if let Some(Overlay::RemoteEditor {
+                active_field,
+                kind,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
                 *active_field = idx.min(4);
+                if idx == 0 {
+                    *kind = kind.next();
+                }
+                *error = None;
             }
         } else if token == "@tbed:save"
             && let Some(Overlay::ToolbarEditor {
@@ -7908,6 +7979,16 @@ impl App {
                     "confirm_input": confirm_input,
                 }),
             },
+            Some(Overlay::ConfirmDeleteRemote {
+                remote_id,
+                name,
+                selected,
+            }) => json!({
+                "kind": "confirm_delete_remote",
+                "remote_id": remote_id,
+                "name": name,
+                "selected": if *selected == 0 { "delete" } else { "cancel" },
+            }),
             Some(Overlay::ConfirmRemoveAgent {
                 orch_id,
                 agent_id,
@@ -8726,6 +8807,12 @@ impl App {
                     selected: *selected,
                 })
             }
+            Some(Overlay::ConfirmDeleteRemote { name, selected, .. }) => {
+                Some(OverlayModel::ConfirmDeleteRemote {
+                    name: name.as_str(),
+                    selected: *selected,
+                })
+            }
             Some(Overlay::Plugins { selected }) => Some(OverlayModel::Plugins {
                 selected: *selected,
                 items: plugin_items,
@@ -8935,6 +9022,9 @@ impl App {
                 Some(Overlay::ConfirmRemoveAgent { .. }) => {
                     "←→ / Tab choose Remove or Cancel · Enter confirm · y/n · Esc cancel"
                 }
+                Some(Overlay::ConfirmDeleteRemote { .. }) => {
+                    "←→ / Tab choose Delete or Cancel · Enter confirm · y/n · Esc cancel"
+                }
                 Some(Overlay::Plugins { .. }) => {
                     "↑↓ choose adapter · Enter / click Install · r refresh · Esc close"
                 }
@@ -9141,12 +9231,28 @@ pub(crate) fn permission_path_in_bounds(
     true
 }
 
+#[derive(Clone)]
+struct ShellToken {
+    text: String,
+    quoted: bool,
+}
+
 /// Quote-aware shell-ish tokenizer preserving separators as standalone tokens.
-fn shell_command_tokens(cmd: &str) -> Vec<String> {
+fn shell_command_tokens(cmd: &str) -> Vec<ShellToken> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
+    let mut quoted_token = false;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let flush = |tokens: &mut Vec<ShellToken>, cur: &mut String, quoted_token: &mut bool| {
+        if !cur.is_empty() || *quoted_token {
+            tokens.push(ShellToken {
+                text: std::mem::take(cur),
+                quoted: *quoted_token,
+            });
+            *quoted_token = false;
+        }
+    };
     for ch in cmd.chars() {
         if escaped {
             cur.push(ch);
@@ -9167,102 +9273,64 @@ fn shell_command_tokens(cmd: &str) -> Vec<String> {
         }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
+            quoted_token = true;
             continue;
         }
         if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '`' | '\n') {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
-            }
+            flush(&mut tokens, &mut cur, &mut quoted_token);
             if !ch.is_whitespace() {
-                tokens.push(ch.to_string());
+                tokens.push(ShellToken {
+                    text: ch.to_string(),
+                    quoted: false,
+                });
             }
             continue;
         }
         cur.push(ch);
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
+    flush(&mut tokens, &mut cur, &mut quoted_token);
     tokens
 }
 
-/// Heuristic classifier for operations that must not be silently auto-approved
-/// in Auto mode. Normal work (including `rm -rf /tmp/foo`) stays automatic;
-/// home/root/system deletion, `sudo`, `git push`, and production/publish/deploy
-/// commands require an explicit Allow decision.
-pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
-    let Some(cmd) = detail else {
+fn is_env_assignment(token: &ShellToken) -> bool {
+    if token.quoted {
+        return false;
+    }
+    let Some((name, _)) = token.text.split_once('=') else {
         return false;
     };
-    let low = cmd.to_ascii_lowercase();
-    if low.trim().is_empty() {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
         return false;
-    }
-    if low.contains("--no-preserve-root") {
-        return true;
-    }
-    let tokens: Vec<String> = shell_command_tokens(cmd)
-        .into_iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    if tokens.iter().any(|t| t == "sudo" || t.ends_with("/sudo")) {
-        return true;
-    }
-    let is_sep = |t: &str| matches!(t, ";" | "&" | "|" | "(" | ")" | "`");
-    // Token-aware git subcommand detection: catches `git -C repo push` and
-    // `git --no-pager push` while ignoring quoted arguments inside echo.
-    for i in 0..tokens.len() {
-        let t = tokens[i].as_str();
-        let is_git =
-            (t == "git" || t.ends_with("/git")) && (i == 0 || is_sep(tokens[i - 1].as_str()));
-        if !is_git {
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn git_rest_is_push(rest: &[ShellToken]) -> bool {
+    let mut j = 0;
+    while j < rest.len() {
+        let tok = rest[j].text.as_str();
+        if tok == "push" {
+            return true;
+        }
+        if matches!(
+            tok,
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+        ) {
+            j += 2;
             continue;
         }
-        let mut j = i + 1;
-        while j < tokens.len() && !is_sep(tokens[j].as_str()) {
-            let tok = tokens[j].as_str();
-            if tok == "push" {
-                return true;
-            }
-            if matches!(
-                tok,
-                "-c" | "--git-dir"
-                    | "--work-tree"
-                    | "--namespace"
-                    | "--super-prefix"
-                    | "--config-env"
-            ) {
-                j += 2;
-                continue;
-            }
-            if tok.starts_with('-') {
-                j += 1;
-                continue;
-            }
-            break;
+        if tok.starts_with('-') {
+            j += 1;
+            continue;
         }
+        break;
     }
-    const CRITICAL_COMMANDS: &[&str] = &[
-        "npm publish",
-        "cargo publish",
-        "twine upload",
-        "terraform destroy",
-        "terraform apply",
-        "kubectl delete",
-        "helm uninstall",
-        "docker push",
-    ];
-    if CRITICAL_COMMANDS.iter().any(|p| low.contains(p)) {
-        return true;
-    }
-    let is_delete = tokens.iter().any(|t| {
-        matches!(t.as_str(), "rm" | "rmdir" | "unlink" | "shred" | "del")
-            || t.ends_with("/rm")
-            || t.ends_with("/rmdir")
-    });
-    if !is_delete {
-        return false;
-    }
+    false
+}
+
+fn delete_targets_are_critical(rest: &[ShellToken]) -> bool {
     let home = dirs::home_dir().map(|h| {
         let canon = std::fs::canonicalize(&h).unwrap_or(h);
         canon.to_string_lossy().to_ascii_lowercase()
@@ -9271,20 +9339,21 @@ pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
         let rem = rest.trim_matches('/');
         rem.is_empty() || rem == "*" || rem == ".*" || !rem.contains('/')
     };
-    for raw in &tokens {
+    for token in rest {
+        let raw = token.text.as_str();
         if raw.starts_with('-') {
             continue;
         }
         let tok = raw.trim_end_matches('/');
-        if matches!(raw.as_str(), "/" | "/*" | "/." | "/.." | "*" | "." | "..") {
+        if matches!(raw, "/" | "/*" | "/." | "/.." | "*" | "." | "..") {
             return true;
         }
-        if matches!(raw.as_str(), "~" | "~/*" | "$home" | "${home}") {
+        if matches!(raw, "~" | "~/*" | "$home" | "${home}") {
             return true;
         }
         for prefix in ["~/", "$home/", "${home}/"] {
-            if let Some(rest) = raw.strip_prefix(prefix)
-                && is_top_home_subpath(rest)
+            if let Some(inner) = raw.strip_prefix(prefix)
+                && is_top_home_subpath(inner)
             {
                 return true;
             }
@@ -9294,8 +9363,8 @@ pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
             if tok == hs {
                 return true;
             }
-            if let Some(rest) = tok.strip_prefix(&format!("{hs}/"))
-                && is_top_home_subpath(rest)
+            if let Some(inner) = tok.strip_prefix(&format!("{hs}/"))
+                && is_top_home_subpath(inner)
             {
                 return true;
             }
@@ -9331,6 +9400,140 @@ pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
         }
     }
     false
+}
+
+fn permission_command_is_critical_inner(cmd: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let low = cmd.to_ascii_lowercase();
+    if low.trim().is_empty() {
+        return false;
+    }
+    if low.contains("--no-preserve-root") {
+        return true;
+    }
+    let raw_tokens = shell_command_tokens(cmd);
+    let mut segments: Vec<Vec<ShellToken>> = vec![Vec::new()];
+    for mut tok in raw_tokens {
+        if !tok.quoted && matches!(tok.text.as_str(), ";" | "&" | "|" | "(" | ")" | "`") {
+            segments.push(Vec::new());
+            continue;
+        }
+        tok.text = tok.text.to_ascii_lowercase();
+        if let Some(seg) = segments.last_mut() {
+            seg.push(tok);
+        }
+    }
+    for seg in segments {
+        if seg.is_empty() {
+            continue;
+        }
+        // Skip env-prefixes and transparent wrapper commands at command position.
+        let mut i = 0usize;
+        loop {
+            while i < seg.len() && is_env_assignment(&seg[i]) {
+                i += 1;
+            }
+            if i < seg.len()
+                && !seg[i].quoted
+                && matches!(
+                    seg[i].text.rsplit('/').next().unwrap_or(""),
+                    "env" | "command" | "nohup" | "time" | "exec"
+                )
+            {
+                i += 1;
+                while i < seg.len() && (seg[i].text.starts_with('-') || is_env_assignment(&seg[i]))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if i >= seg.len() {
+            continue;
+        }
+        let cmd_text = seg[i].text.as_str();
+        let cmd_base = cmd_text.rsplit('/').next().unwrap_or(cmd_text);
+        match cmd_base {
+            "sudo" => return true,
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                let mut j = i + 1;
+                while j < seg.len() {
+                    let tok = seg[j].text.as_str();
+                    if tok == "--" {
+                        break;
+                    }
+                    if tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('c') {
+                        if let Some(next) = seg.get(j + 1)
+                            && permission_command_is_critical_inner(&next.text, depth + 1)
+                        {
+                            return true;
+                        }
+                        break;
+                    }
+                    if tok.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "git" => {
+                if git_rest_is_push(&seg[i + 1..]) {
+                    return true;
+                }
+            }
+            "npm" | "cargo" | "docker" => {
+                if seg
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.text.as_str(), "publish" | "push"))
+                {
+                    return true;
+                }
+            }
+            "twine" => {
+                if seg.get(i + 1).is_some_and(|t| t.text == "upload") {
+                    return true;
+                }
+            }
+            "terraform" => {
+                if seg
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.text.as_str(), "apply" | "destroy"))
+                {
+                    return true;
+                }
+            }
+            "kubectl" => {
+                if seg.get(i + 1).is_some_and(|t| t.text == "delete") {
+                    return true;
+                }
+            }
+            "helm" => {
+                if seg.get(i + 1).is_some_and(|t| t.text == "uninstall") {
+                    return true;
+                }
+            }
+            "rm" | "rmdir" | "unlink" | "shred" | "del"
+                if delete_targets_are_critical(&seg[i + 1..]) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Heuristic classifier for operations that must not be silently auto-approved
+/// in Auto mode. Normal work (including `rm -rf /tmp/foo`) stays automatic;
+/// home/root/system deletion, `sudo`, `git push`, production/publish/deploy
+/// commands, shell-wrapper payloads (`sh -c ...`) and env-prefixed commands
+/// require an explicit Allow decision.
+pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
+    detail.is_some_and(|cmd| permission_command_is_critical_inner(cmd, 0))
 }
 
 fn pick_allow_option(options: &[PermissionOption], always: bool) -> AcpPermissionOutcome {

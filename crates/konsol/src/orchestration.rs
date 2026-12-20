@@ -2854,13 +2854,28 @@ impl App {
             })
             .count();
 
-        let run_completed = !room_task_ids.is_empty()
+        let run_terminal = !room_task_ids.is_empty()
             && room_task_ids.iter().all(|tid| {
                 self.tasks
                     .iter()
                     .find(|t| t.id == *tid)
                     .is_some_and(|t| t.status.is_terminal())
             });
+        let any_failed = room_task_ids.iter().any(|tid| {
+            self.tasks
+                .iter()
+                .find(|t| t.id == *tid)
+                .is_some_and(|t| t.status == TaskStatus::Failed)
+        });
+        let any_cancelled = room_task_ids.iter().any(|tid| {
+            self.tasks
+                .iter()
+                .find(|t| t.id == *tid)
+                .is_some_and(|t| t.status == TaskStatus::Cancelled)
+        });
+        let run_failed = run_terminal && any_failed;
+        let run_stopped = run_terminal && !any_failed && any_cancelled;
+        let run_completed = run_terminal && !any_failed && !any_cancelled;
         Some(OrchestrationView {
             id: orch.id.as_str(),
             name: orch.name.as_str(),
@@ -2868,6 +2883,8 @@ impl App {
             run_number: orch.run_number.max(1),
             backlog: orch.backlog.iter().map(String::as_str).collect(),
             run_completed,
+            run_stopped,
+            run_failed,
             cwd: cwd_storage.as_str(),
             in_git_repo,
             mode: orch.mode,

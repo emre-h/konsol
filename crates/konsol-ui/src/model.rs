@@ -229,6 +229,8 @@ pub struct OrchestrationView<'a> {
     pub run_number: u32,
     pub backlog: Vec<&'a str>,
     pub run_completed: bool,
+    pub run_stopped: bool,
+    pub run_failed: bool,
     pub cwd: &'a str,
     pub in_git_repo: bool,
     pub mode: OrchestrationMode,
@@ -491,6 +493,11 @@ pub enum OverlayModel<'a> {
         agent_label: &'a str,
         role_title: &'a str,
         /// 0 = Remove, 1 = Cancel.
+        selected: usize,
+    },
+    ConfirmDeleteRemote {
+        name: &'a str,
+        /// 0 = Delete, 1 = Cancel.
         selected: usize,
     },
     Plugins {

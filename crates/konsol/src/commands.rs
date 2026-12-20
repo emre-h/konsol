@@ -1397,6 +1397,7 @@ impl App {
                     model: None,
                     effort: konsol_core::EffortLevel::Default,
                     role_label: None,
+                    remote: false,
                 };
                 Ok((
                     launch,
@@ -11304,7 +11305,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn remote_sidebar_editor_persists_and_opens_shell_tab() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-        use konsol_core::RemoteKind;
+        use konsol_core::{RemoteConnection, RemoteKind};
+        use konsol_term::TerminalEvent;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
@@ -11363,6 +11365,54 @@ for line in sys.stdin:
         let snap = store.load_snapshot().unwrap().unwrap();
         assert_eq!(snap.remotes, saved);
 
+        // Enter validation keeps the modal open with the offending field and
+        // clicking the Type row toggles SSH/SFTP.
+        h.app.activate_ui_action("@new-remote-sftp");
+        type_text(&mut h.app, "bad");
+        key(&mut h.app, KeyCode::Tab);
+        type_text(&mut h.app, "a@b");
+        key(&mut h.app, KeyCode::Enter);
+        match &h.app.overlay {
+            Some(Overlay::RemoteEditor {
+                host,
+                active_field,
+                error,
+                kind: RemoteKind::Sftp,
+                ..
+            }) => {
+                assert_eq!(host, "a@b");
+                assert_eq!(*active_field, 2);
+                assert!(error.as_deref().is_some_and(|e| e.contains("Host")));
+            }
+            other => panic!("expected open remote editor, got {other:?}"),
+        }
+        h.app.draw(&mut terminal).unwrap();
+        let type_hit = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@remote-ed:field:0")
+            .map(|(r, _)| *r)
+            .expect("type row clickable");
+        h.app
+            .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: type_hit.x + 1,
+                row: type_hit.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::RemoteEditor {
+                kind: RemoteKind::Ssh,
+                active_field: 0,
+                ..
+            })
+        ));
+        key(&mut h.app, KeyCode::Esc);
+        assert!(h.app.overlay.is_none());
+
         // Add an SFTP connection.
         h.app
             .save_remote(
@@ -11380,12 +11430,53 @@ for line in sys.stdin:
             crate::remotes::remote_command(&h.app.remotes[0]),
             (
                 "ssh".to_string(),
-                vec!["-p".into(), "2222".into(), "deploy@example.com".into()]
+                vec![
+                    "-p".into(),
+                    "2222".into(),
+                    "--".into(),
+                    "deploy@example.com".into()
+                ]
             )
         );
         assert_eq!(
             crate::remotes::remote_command(&h.app.remotes[1]),
-            ("sftp".to_string(), vec!["sftp.example.com".into()])
+            (
+                "sftp".to_string(),
+                vec!["--".into(), "sftp.example.com".into()]
+            )
+        );
+        // SFTP IPv6 literals must be bracketed; host '@' is rejected.
+        let v6 = RemoteConnection {
+            id: "remote-v6".into(),
+            name: "v6".into(),
+            kind: RemoteKind::Sftp,
+            host: "2001:db8::1".into(),
+            port: 2222,
+            user: Some("deploy".into()),
+        };
+        assert_eq!(
+            crate::remotes::remote_command(&v6),
+            (
+                "sftp".to_string(),
+                vec![
+                    "-P".into(),
+                    "2222".into(),
+                    "--".into(),
+                    "deploy@[2001:db8::1]".into()
+                ]
+            )
+        );
+        assert!(
+            h.app
+                .save_remote(
+                    None,
+                    RemoteKind::Ssh,
+                    "bad".into(),
+                    "a@b".into(),
+                    "".into(),
+                    "22".into()
+                )
+                .is_err()
         );
 
         // Sidebar groups saved connections under SSH / SFTP and exposes
@@ -11413,12 +11504,161 @@ for line in sys.stdin:
                 .find(|t| t.title == "prod-web")
                 .expect("remote ssh tab opened");
             assert_eq!(tab.terminal.program_label, "ssh");
+            assert!(tab.custom_title, "remote tab keeps its saved name");
+            let term_id = tab.terminal.id.clone();
+            // Remote OSC title changes must not overwrite the saved name.
+            h.app.handle_terminal_event(TerminalEvent::TitleChanged {
+                terminal_id: term_id.clone(),
+                title: "deploy@prod: ~".into(),
+            });
+            let tab = h
+                .app
+                .tabs
+                .iter()
+                .find(|t| t.terminal.id == term_id)
+                .unwrap();
+            assert_eq!(tab.title, "prod-web");
+            // Non-zero exit keeps the remote tab open for reading the error.
+            h.app.handle_terminal_event(TerminalEvent::Exited {
+                terminal_id: term_id.clone(),
+                exit_code: Some(255),
+                success: false,
+            });
+            assert!(
+                h.app.tabs.iter().any(|t| t.terminal.id == term_id),
+                "failed remote tab stays open"
+            );
+            assert!(
+                h.app
+                    .toasts
+                    .iter()
+                    .any(|t| t.message.contains("tab kept open"))
+            );
         }
-        // Removing the connection persists deletion.
-        h.app.remove_remote("remote-2");
+        // Sidebar x asks for confirmation before deleting a remote connection.
+        h.app.draw(&mut terminal).unwrap();
+        let close_rect = h
+            .app
+            .hits
+            .close_tab_rects
+            .iter()
+            .find(|(_, id)| id == "@remote:remote-2")
+            .map(|(r, _)| *r)
+            .expect("remote delete x");
+        h.app
+            .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: close_rect.x,
+                row: close_rect.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDeleteRemote { selected: 1, .. })
+        ));
+        assert_eq!(h.app.remotes.len(), 2, "not deleted before confirmation");
+        key(&mut h.app, KeyCode::Char('n'));
+        assert!(h.app.overlay.is_none());
+        assert_eq!(h.app.remotes.len(), 2);
+        h.app.request_delete_remote("remote-2");
+        key(&mut h.app, KeyCode::Char('y'));
         assert_eq!(h.app.remotes.len(), 1);
         assert_eq!(store.load_remotes().unwrap().len(), 1);
         assert_eq!(store.load_snapshot().unwrap().unwrap().remotes.len(), 1);
+        h.app.shutdown_all().await;
+    }
+    #[test]
+    fn permission_critical_detection_handles_wrappers_env_prefixes_and_quotes() {
+        for cmd in [
+            "sh -c \"rm -rf /\"",
+            "bash -c \"git push --force\"",
+            "zsh -lc 'sudo id'",
+            "/bin/dash -c \"rm -rf ~\"",
+            "FOO=1 git push origin main",
+            "env BAR=1 rm -rf /",
+            "echo ok && bash -c \"sudo true\"",
+        ] {
+            assert!(
+                crate::app::permission_command_is_critical(Some(cmd)),
+                "expected critical: {cmd}"
+            );
+        }
+        for cmd in [
+            "echo \"don't git push\"",
+            "echo git push",
+            "echo \"rm -rf /\"",
+            "echo \"sudo id\"",
+            "rm -rf /tmp/konsol-build",
+            "git status",
+            "FOO=1 echo git push",
+        ] {
+            assert!(
+                !crate::app::permission_command_is_critical(Some(cmd)),
+                "expected safe: {cmd}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestration_banner_reports_stopped_and_failed_runs() {
+        use konsol_core::{AgentAssignment, OrchestrationMode};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Status".into(), Some("Goal".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Lead", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        {
+            let orch = h
+                .app
+                .orchestrations
+                .iter_mut()
+                .find(|o| o.id == orch_id)
+                .unwrap();
+            orch.agents[0].assignment = AgentAssignment::Lead;
+            orch.agents[0].task_id = Some(task_id.clone());
+        }
+        h.app.active_orchestration = Some(orch_id.clone());
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        h.app.tasks[idx].status = TaskStatus::Cancelled;
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Run #1 stopped"), "{text}");
+        assert!(!text.contains("Run #1 complete"));
+        h.app.tasks[idx].status = TaskStatus::Failed;
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Run #1 failed"), "{text}");
+        assert!(!text.contains("Run #1 complete"));
+        h.app.tasks[idx].status = TaskStatus::Done;
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Run #1 complete"), "{text}");
         h.app.shutdown_all().await;
     }
 }

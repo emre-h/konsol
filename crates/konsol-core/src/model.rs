@@ -953,14 +953,24 @@ fn default_remote_port() -> u16 {
 
 impl RemoteConnection {
     pub fn destination(&self) -> String {
+        let raw_host = self.host.trim();
+        // sftp parses `host:path` on ':', so IPv6 literals must be bracketed.
+        let host = if self.kind == RemoteKind::Sftp
+            && raw_host.contains(':')
+            && !raw_host.starts_with('[')
+        {
+            format!("[{raw_host}]")
+        } else {
+            raw_host.to_string()
+        };
         match self
             .user
             .as_deref()
             .map(str::trim)
             .filter(|u| !u.is_empty())
         {
-            Some(user) => format!("{user}@{}", self.host.trim()),
-            None => self.host.trim().to_string(),
+            Some(user) => format!("{user}@{host}"),
+            None => host,
         }
     }
 }

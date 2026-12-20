@@ -515,11 +515,15 @@ impl StateStore {
         }
         state.projects = merged_projects;
 
-        // Merge saved Remote connections from universal ~/.konsol/remotes/*.json
+        // Trust universal ~/.konsol/remotes/*.json once the directory exists;
+        // only fall back to legacy snapshot entries when it was never created.
+        let remotes_dir_exists = self.remotes_dir.exists();
         let mut merged_remotes = dir_remotes;
-        for legacy in std::mem::take(&mut state.remotes) {
-            if !merged_remotes.iter().any(|r| r.id == legacy.id) {
-                merged_remotes.push(legacy);
+        if !remotes_dir_exists {
+            for legacy in std::mem::take(&mut state.remotes) {
+                if !merged_remotes.iter().any(|r| r.id == legacy.id) {
+                    merged_remotes.push(legacy);
+                }
             }
         }
         merged_remotes.sort_by(|a, b| {
@@ -721,5 +725,41 @@ mod tests {
             loaded.global_toolbar.is_empty(),
             "explicitly empty toolbar.json must override stale state.json buttons"
         );
+    }
+    #[test]
+    fn deleted_remote_does_not_resurrect_from_legacy_snapshot_once_dir_exists() {
+        use konsol_core::{RemoteConnection, RemoteKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::in_dir(tmp.path());
+        let remote = RemoteConnection {
+            id: "remote-7".into(),
+            name: "prod".into(),
+            kind: RemoteKind::Ssh,
+            host: "example.com".into(),
+            port: 22,
+            user: None,
+        };
+        let state = PersistedState {
+            version: PersistedState::CURRENT_VERSION,
+            saved_at: "now".into(),
+            counters: HashMap::new(),
+            tasks: Vec::new(),
+            worktrees: Vec::new(),
+            messages: Vec::new(),
+            activity: Vec::new(),
+            permissions: Vec::new(),
+            orchestrations: Vec::new(),
+            projects: Vec::new(),
+            global_toolbar: Vec::new(),
+            remotes: vec![remote.clone()],
+        };
+        store.save_snapshot(&state).unwrap();
+        // No remotes dir yet -> legacy snapshot fallback still loads it.
+        assert_eq!(store.load_snapshot().unwrap().unwrap().remotes.len(), 1);
+        // Once remotes dir exists, authoritative per-file store wins even if
+        // the snapshot still has a stale entry.
+        std::fs::create_dir_all(tmp.path().join("remotes")).unwrap();
+        assert!(store.load_snapshot().unwrap().unwrap().remotes.is_empty());
     }
 }
