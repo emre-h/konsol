@@ -1075,21 +1075,76 @@ fn extract_tool_detail(obj: &Value) -> Option<String> {
 }
 
 /// Resolve `raw_path` relative to `cwd` and refuse path traversal outside `cwd`.
+/// Glob match supporting `*` (any chars except `/`), `**` (any chars
+/// including `/`), and `?` (one non-slash char).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    fn helper(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        if p[0] == '*' {
+            if p.len() > 1 && p[1] == '*' {
+                let rest = &p[2..];
+                // `**` may match zero or more characters (including `/`).
+                if helper(rest, t) {
+                    return true;
+                }
+                return !t.is_empty() && helper(p, &t[1..]);
+            }
+            // Single `*`: zero or more non-slash chars.
+            if helper(&p[1..], t) {
+                return true;
+            }
+            return !t.is_empty() && t[0] != '/' && helper(p, &t[1..]);
+        }
+        if t.is_empty() {
+            return false;
+        }
+        if p[0] == '?' {
+            return t[0] != '/' && helper(&p[1..], &t[1..]);
+        }
+        p[0] == t[0] && helper(&p[1..], &t[1..])
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    helper(&p, &t)
+}
+
 /// Lexical scope-pattern match against a path relative to the workspace root.
-/// Supports entries like `src/**`, `crates/api`, or exact relative paths.
+/// Supports entries like `src/**`, `crates/api`, exact paths, and globs such
+/// as `*.env` (matched against the basename) or `src/*.rs`.
 pub fn scope_pattern_matches(pattern: &str, rel: &str) -> bool {
     let raw = pattern.trim();
     if raw.is_empty() {
         return false;
     }
-    let pat = raw
-        .trim_start_matches("./")
-        .trim_end_matches("/**")
-        .trim_end_matches('/');
-    if pat.is_empty() {
-        return true;
+    let rel = rel.trim_start_matches("./").trim_start_matches('/');
+    let pat = raw.trim_start_matches("./").trim_start_matches('/');
+    // Preserve compatibility for directory-prefix patterns without wildcards.
+    if !pat.contains('*') && !pat.contains('?') {
+        let dir = pat.trim_end_matches("/**").trim_end_matches('/');
+        if dir.is_empty() {
+            return true;
+        }
+        if pat.ends_with("/**") {
+            return rel == dir || rel.starts_with(&format!("{dir}/"));
+        }
+        return rel == dir || rel.starts_with(&format!("{dir}/"));
     }
-    rel == pat || rel.starts_with(&format!("{pat}/"))
+    if pat.contains('/') {
+        // `src/**` should also match the directory itself.
+        if pat.ends_with("/**") {
+            let dir = pat.trim_end_matches("/**");
+            if glob_match(dir, rel) {
+                return true;
+            }
+        }
+        glob_match(pat, rel)
+    } else {
+        // Patterns without a slash (e.g. `*.env`) match the file basename.
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        glob_match(pat, base)
+    }
 }
 
 /// Policy gate for ACP legacy `fs/write_text_file`. ReadOnly and AskUser
@@ -1460,5 +1515,10 @@ for line in sys.stdin:
         assert!(resolve_scoped_path(root, "src/../../etc/passwd").is_err());
         assert!(scope_pattern_matches("src/**", "src/a/b.rs"));
         assert!(!scope_pattern_matches("src/**", "srcx/a.rs"));
+        assert!(scope_pattern_matches("*.env", ".env"));
+        assert!(scope_pattern_matches("*.env", "config/prod.env"));
+        assert!(!scope_pattern_matches("*.env", "config/prod.env.local"));
+        assert!(scope_pattern_matches("src/*.rs", "src/lib.rs"));
+        assert!(!scope_pattern_matches("src/*.rs", "src/nested/lib.rs"));
     }
 }

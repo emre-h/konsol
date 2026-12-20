@@ -39,9 +39,13 @@ pub struct Config {
     /// Default ACP permission policy for tasks without an explicit role/policy.
     pub default_permission_policy: PermissionPolicy,
     /// Global Auto mode (default on): ACP permission requests are approved
-    /// automatically without prompting the user. ReadOnly tasks remain
-    /// read-only; turn this off to fall back to policy-driven AskUser prompts.
+    /// automatically without prompting the user unless they are critical
+    /// (home/root deletion, git push, sudo, production deploys). ReadOnly tasks
+    /// remain read-only; turn this off to fall back to policy-driven prompts.
     pub auto_mode: bool,
+    /// Persistent "Always allow" rules keyed by `<kind>:<tool_name>`.
+    #[serde(default)]
+    pub always_allow_rules: Vec<String>,
     /// Shell program; defaults to `$SHELL` or `/bin/sh`.
     pub default_shell: Option<String>,
     /// Root directory for git worktrees (default `~/.konsol/worktrees`).
@@ -77,6 +81,7 @@ impl Default for Config {
             default_runtime: RuntimeKind::Auto,
             default_permission_policy: PermissionPolicy::AutoInWorktree,
             auto_mode: true,
+            always_allow_rules: Vec::new(),
             default_shell: None,
             worktree_root: None,
             scrollback_lines: 5000,
@@ -420,11 +425,20 @@ impl InstanceInfo {
     }
 
     pub fn write(&self) -> Result<()> {
-        let path = Self::path()?;
+        self.write_to(&Self::path()?)
+    }
+
+    pub fn write_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        fs::write(path, serde_json::to_string_pretty(self)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // instance.json carries the operator token; keep it owner-only.
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 
@@ -525,5 +539,26 @@ description = "Google Antigravity agent"
             cfg.agents["antigravity"].mcp_inject,
             McpInjectMode::AntigravityConfig
         );
+    }
+    #[test]
+    fn instance_file_is_written_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("instance.json");
+        let info = InstanceInfo {
+            pid: 123,
+            url: None,
+            port: None,
+            cwd: "/tmp".into(),
+            version: "test".into(),
+            started_at: "now".into(),
+            operator_token: Some("secret".into()),
+        };
+        info.write_to(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "instance.json must not be world-readable");
+        }
     }
 }

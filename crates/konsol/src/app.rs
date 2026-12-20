@@ -10,11 +10,11 @@ use crossterm::event::{
 use konsol_acp::{AcpEvent, AcpHandle, AcpMcpServer, AcpPermissionOutcome, AcpSpawnRequest};
 use konsol_core::{
     ActionSpec, ActivityEvent, AgentAssignment, AgentColor, AgentMessage, AppCommand, Button,
-    CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision, PermissionOption,
-    PermissionPolicy, PermissionRequestRecord, PermissionStatus, Project, RuntimeKind, Side,
-    TabSpec, Task, TaskSpec, TaskStatus, ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope,
-    TranscriptEntry, TranscriptKind, VerificationResult, Widget, WidgetBody, WorktreeRecord,
-    clamp_text, display_path, expand_tilde,
+    CallerIdentity, CommandError, EffortLevel, Focus, Orchestration, Panel, PermissionDecision,
+    PermissionOption, PermissionPolicy, PermissionRequestRecord, PermissionStatus, Project,
+    RuntimeKind, Side, TabSpec, Task, TaskSpec, TaskStatus, ThemeAccentPreset, Tone, ToolbarButton,
+    ToolbarScope, TranscriptEntry, TranscriptKind, VerificationResult, Widget, WidgetBody,
+    WorktreeRecord, clamp_text, display_path, expand_tilde,
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
@@ -279,6 +279,16 @@ pub enum Overlay {
         value: String,
         cursor: usize,
     },
+    OrchAddGoal {
+        orch_id: String,
+        value: String,
+        cursor: usize,
+    },
+    OrchNextGoal {
+        orch_id: String,
+        /// 0 = Fresh team + summary, 1 = Keep Lead, 2 = Cancel.
+        selected: usize,
+    },
     ConfirmDeleteOrchestration {
         target: DeleteTarget,
         confirm_input: String,
@@ -360,6 +370,7 @@ pub struct ToolbarDrag {
     pub id: String,
     pub start_col: u16,
     pub moved: bool,
+    pub changed: bool,
 }
 
 pub struct Toast {
@@ -444,6 +455,14 @@ enum OverlayAction {
         orch_id: String,
         goal: String,
     },
+    AddOrchGoal {
+        orch_id: String,
+        goal: String,
+    },
+    StartNextOrchGoal {
+        orch_id: String,
+        keep_lead: bool,
+    },
     DeleteEntry(DeleteTarget),
     ConfirmRemoveAgent {
         orch_id: String,
@@ -487,6 +506,8 @@ pub struct App {
     /// When true the Action Ribbon is pinned to the General (global) scope
     /// even if the active workspace belongs to a project.
     pub toolbar_general: bool,
+    /// Explicit project override chosen from the Action Bar scope chip.
+    pub toolbar_scope_project: Option<String>,
     /// Left menu collapsed state (toggled by the top-bar ◀/▶ button).
     pub left_collapsed: bool,
     /// Active mouse drag resizing the left menu: (start column, start width).
@@ -543,6 +564,12 @@ pub struct App {
     pub store: Option<StateStore>,
     pub state_dirty: bool,
     pub task_tokens: HashMap<String, String>,
+    /// Live PTY tabs that use Antigravity's shared `mcp_config.json` injection.
+    pub antigravity_tabs: HashSet<String>,
+    /// Test hook overriding `~/.gemini/config/mcp_config.json`.
+    pub antigravity_mcp_path: Option<PathBuf>,
+    /// One-shot handoff summary for a freshly started next run.
+    pub orch_previous_summary: HashMap<String, String>,
     pub pending_member_messages: HashMap<String, Vec<String>>,
     pub plugins: Vec<PluginEntry>,
     pub selection: Option<TextSelection>,
@@ -578,6 +605,7 @@ impl App {
             toolbar_edit_mode: false,
             toolbar_drag: None,
             toolbar_general: false,
+            toolbar_scope_project: None,
             left_collapsed: false,
             resizing_left: None,
             prefix: false,
@@ -626,6 +654,9 @@ impl App {
             store: None,
             state_dirty: false,
             task_tokens: HashMap::new(),
+            antigravity_tabs: HashSet::new(),
+            antigravity_mcp_path: None,
+            orch_previous_summary: HashMap::new(),
             pending_member_messages: HashMap::new(),
             plugins: default_plugins(),
             selection: None,
@@ -983,6 +1014,53 @@ impl App {
         } else {
             policy
         }
+    }
+
+    fn antigravity_mcp_config_path(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.antigravity_mcp_path {
+            return Some(path.clone());
+        }
+        #[cfg(not(test))]
+        {
+            dirs::home_dir().map(|home| home.join(".gemini").join("config").join("mcp_config.json"))
+        }
+        #[cfg(test)]
+        {
+            None
+        }
+    }
+
+    /// Reconcile Antigravity's single shared `mcp_config.json` with currently
+    /// live Antigravity PTY tabs: refresh the URL after an MCP restart, restore
+    /// the previous live tab when one closes, and remove stale/dead entries when
+    /// no live Antigravity tab remains.
+    pub fn sync_antigravity_mcp_config(&mut self) {
+        let Some(path) = self.antigravity_mcp_config_path() else {
+            return;
+        };
+        let live: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .filter(|t| self.antigravity_tabs.contains(&t.id) && t.terminal.is_alive())
+            .filter_map(|t| {
+                self.mcp_url_for(t.terminal.task_id.as_deref(), Some(&t.id))
+                    .map(|url| (t.id.clone(), url))
+            })
+            .collect();
+        if let Some((_, url)) = live.last() {
+            let _ = crate::models::upsert_antigravity_mcp_config(&path, url);
+            if live.len() > 1 {
+                tracing::warn!(
+                    "{} live Antigravity PTY tabs share {}; the latest tab owns the MCP identity — use ACP runtime for isolated concurrent sessions",
+                    live.len(),
+                    path.display()
+                );
+            }
+        } else {
+            let _ = crate::models::remove_antigravity_mcp_config(&path);
+        }
+        let live_ids: HashSet<String> = live.into_iter().map(|(id, _)| id).collect();
+        self.antigravity_tabs.retain(|id| live_ids.contains(id));
     }
 
     pub fn in_git_repo(&self, path: &Path) -> bool {
@@ -1579,10 +1657,7 @@ impl App {
                         // Already injected above via `build_opencode_config_content` (includes model/effort + mcp).
                     }
                     McpInjectMode::AntigravityConfig => {
-                        #[cfg(not(test))]
-                        if let Some(home) = dirs::home_dir() {
-                            let agy_mcp =
-                                home.join(".gemini").join("config").join("mcp_config.json");
+                        if let Some(agy_mcp) = self.antigravity_mcp_config_path() {
                             // Write the per-task/per-tab URL (with task+token) so
                             // Antigravity agents keep verified caller identity.
                             let _ = crate::models::upsert_antigravity_mcp_config(
@@ -1656,7 +1731,13 @@ impl App {
         };
         let idx = self.tabs.len();
         let was_empty = self.tabs.is_empty();
+        let is_antigravity_pty = launch.mcp_inject == McpInjectMode::AntigravityConfig
+            && launch.runtime == RuntimeKind::Pty;
         self.tabs.push(tab);
+        if is_antigravity_pty {
+            self.antigravity_tabs.insert(tab_id.clone());
+            self.sync_antigravity_mcp_config();
+        }
         if activate || was_empty {
             self.active = idx;
             self.panel_selected = [None, None];
@@ -1692,6 +1773,8 @@ impl App {
         }
         self.active_orchestration = None;
         self.active_project = None;
+        self.toolbar_general = false;
+        self.toolbar_scope_project = None;
         if idx == self.active {
             return;
         }
@@ -1784,6 +1867,9 @@ impl App {
         self.tabs.remove(idx);
         drop(handle);
         drop(acp);
+        if self.antigravity_tabs.remove(&tab_id) {
+            self.sync_antigravity_mcp_config();
+        }
         // Closing a task's tab by hand cancels it; let its parent know.
         for i in attached {
             self.notify_parent_if_needed(i);
@@ -1886,6 +1972,21 @@ impl App {
         };
         let next = (*width as i16 + delta).clamp(16, 46) as u16;
         *width = next;
+        match side {
+            Side::Left => self.cfg.ui.left_width = next,
+            Side::Right => self.cfg.ui.right_width = next,
+        }
+        self.persist_ui_widths();
+    }
+
+    /// Persist resized sidebar widths into config.toml.
+    pub fn persist_ui_widths(&mut self) {
+        #[cfg(not(test))]
+        if let Ok(path) = crate::config::Config::path()
+            && let Err(err) = self.cfg.save_to(&path)
+        {
+            tracing::warn!("failed to save UI widths to {}: {err:#}", path.display());
+        }
     }
 
     /// Toggle Action Ribbon edit mode from the far-right ✎ icon.
@@ -1904,7 +2005,8 @@ impl App {
     }
 
     /// While dragging in edit mode, reorder the dragged button within its
-    /// scope based on the hovered button rect.
+    /// scope using midpoint targets. Reordering only mutates memory; the
+    /// updated order is persisted once on mouse-up.
     fn drag_toolbar_to(&mut self, column: u16) {
         let Some(drag) = self.toolbar_drag.clone() else {
             return;
@@ -1923,37 +2025,29 @@ impl App {
         if rects.is_empty() {
             return;
         }
-        let mut target = rects
-            .iter()
-            .find(|(x0, x1, id)| *id != drag.id && column >= *x0 && column < *x1)
-            .map(|(_, _, id)| id.clone());
-        if target.is_none() {
-            if let Some((x0, _, id)) = rects.first()
-                && column < *x0
-            {
-                target = Some(id.clone());
-            } else if let Some((_, x1, id)) = rects.last()
-                && column >= *x1
-            {
-                target = Some(id.clone());
-            }
-        }
-        let Some(target_id) = target else {
-            return;
-        };
-        if target_id == drag.id {
-            return;
-        }
         let ids = self.toolbar_scope_ids(drag.scope);
         let Some(from) = ids.iter().position(|id| id == &drag.id) else {
             return;
         };
-        let Some(to) = ids.iter().position(|id| id == &target_id) else {
-            return;
-        };
-        if from != to && self.reorder_toolbar_button(drag.scope, &drag.id, to) {
+        // Desired insertion index = number of other buttons whose midpoint is
+        // left of the cursor. Using midpoints prevents jitter/ping-pong when
+        // dragging buttons of different widths.
+        let mut to = 0usize;
+        for (x0, x1, id) in &rects {
+            if id == &drag.id {
+                continue;
+            }
+            let mid = x0.saturating_add(*x1) / 2;
+            if column > mid {
+                to += 1;
+            }
+        }
+        let max_idx = ids.len().saturating_sub(1);
+        let to = to.min(max_idx);
+        if from != to && self.reorder_toolbar_button_live(drag.scope, &drag.id, to) {
             if let Some(d) = self.toolbar_drag.as_mut() {
                 d.moved = true;
+                d.changed = true;
             }
             self.needs_draw = true;
         }
@@ -2321,7 +2415,26 @@ impl App {
 
     /// Async path used by the MCP `action_invoke` tool: deferred actions are
     /// awaited before returning.
+    #[allow(dead_code)]
     pub async fn invoke_action_async(&mut self, id: &str) -> Result<Value, CommandError> {
+        self.invoke_action_async_as(
+            CallerIdentity {
+                operator: true,
+                ..Default::default()
+            },
+            id,
+        )
+        .await
+    }
+
+    /// Invoke an action while preserving the originating caller's identity so
+    /// deferred commands (TaskCreate/TabCreate) stay bound by the caller's
+    /// permission ceiling instead of silently escalating to operator rights.
+    pub async fn invoke_action_async_as(
+        &mut self,
+        caller: CallerIdentity,
+        id: &str,
+    ) -> Result<Value, CommandError> {
         if let Some(tab_id) = id.strip_prefix("@tab:") {
             let idx = self
                 .tabs
@@ -2366,10 +2479,13 @@ impl App {
                     cwd: None,
                 };
                 return self
-                    .execute_command(AppCommand::TabCreate {
-                        spec,
-                        activate: true,
-                    })
+                    .execute_command_as(
+                        caller.clone(),
+                        AppCommand::TabCreate {
+                            spec,
+                            activate: true,
+                        },
+                    )
                     .await;
             }
             "@new-orchestration" => {
@@ -2384,7 +2500,7 @@ impl App {
             .ok_or_else(|| CommandError::new(format!("action '{id}' not found")))?;
         match self.prepare_action(origin, action)? {
             PreparedAction::Done(value) => Ok(value),
-            PreparedAction::Deferred(cmd) => self.execute_command(cmd).await,
+            PreparedAction::Deferred(cmd) => self.execute_command_as(caller, cmd).await,
         }
     }
 
@@ -3044,6 +3160,18 @@ impl App {
                     if self.tasks[idx].status.is_terminal() {
                         return;
                     }
+                    // More queued ACP prompts are still pending: this was only
+                    // an intermediate turn, do not mark Waiting/Done or run
+                    // verify_cmd until the final prompt in the queue finishes.
+                    if self
+                        .tabs
+                        .iter()
+                        .find(|t| t.terminal.id == tag)
+                        .and_then(|t| t.terminal.acp.as_ref())
+                        .is_some_and(|acp| acp.is_busy())
+                    {
+                        return;
+                    }
                     let has_queued = !self.tasks[idx].queue.is_empty();
                     if !has_queued
                         && stop_reason != "cancelled"
@@ -3180,11 +3308,10 @@ impl App {
             .iter()
             .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()));
         let task_id = task_idx.map(|i| self.tasks[i].id.clone());
-        let policy = self.effective_permission_policy(
-            task_idx
-                .map(|i| self.tasks[i].permission_policy)
-                .unwrap_or(self.cfg.default_permission_policy),
-        );
+        let base_policy = task_idx
+            .map(|i| self.tasks[i].permission_policy)
+            .unwrap_or(self.cfg.default_permission_policy);
+        let policy = self.effective_permission_policy(base_policy);
         let scope = task_idx.and_then(|i| self.tasks[i].scope.clone());
         let worktree_root = task_idx
             .and_then(|i| self.tasks[i].worktree.as_ref())
@@ -3196,16 +3323,14 @@ impl App {
             "read" | "search" | "fetch" | "think"
         );
         let always_key = format!("{kind}:{tool_name}");
-        let remembered_always = task_id.as_deref().is_some_and(|tid| {
-            self.allowed_always
-                .get(tid)
-                .is_some_and(|set| set.contains(&always_key))
-        });
+        let remembered_always = self.cfg.always_allow_rules.contains(&always_key)
+            || task_id.as_deref().is_some_and(|tid| {
+                self.allowed_always
+                    .get(tid)
+                    .is_some_and(|set| set.contains(&always_key))
+            });
 
-        let destructive_cmd = detail.as_deref().is_some_and(|d| {
-            let low = d.to_ascii_lowercase();
-            low.contains("git push") || low.contains("rm -rf /") || low.contains("sudo ")
-        });
+        let destructive_cmd = permission_command_is_critical(detail.as_deref());
         let path_in_bounds = path.as_deref().is_none_or(|p| {
             let Ok(resolved) = konsol_acp::resolve_scoped_path(&worktree_root, p) else {
                 return false;
@@ -3245,8 +3370,24 @@ impl App {
             Ask,
         }
 
+        let safe_in_bounds = path_in_bounds && !destructive_cmd;
         let verdict = if remembered_always {
             PolicyVerdict::Allow
+        } else if self.cfg.auto_mode
+            && !matches!(
+                base_policy,
+                PermissionPolicy::ReadOnly | PermissionPolicy::AutoAll
+            )
+        {
+            // Auto mode approves ordinary work automatically, including safe
+            // commands like `rm -rf /tmp/...`. Critical operations (home/root
+            // deletion, git push, sudo, production deploys) and out-of-scope
+            // paths still require an explicit Allow / Always Allow decision.
+            if is_read_only_op || safe_in_bounds {
+                PolicyVerdict::Allow
+            } else {
+                PolicyVerdict::Ask
+            }
         } else {
             match policy {
                 PermissionPolicy::AutoAll => PolicyVerdict::Allow,
@@ -3258,7 +3399,7 @@ impl App {
                     }
                 }
                 PermissionPolicy::AutoInWorktree => {
-                    if is_read_only_op || (!destructive_cmd && path_in_bounds) {
+                    if is_read_only_op || safe_in_bounds {
                         PolicyVerdict::Allow
                     } else {
                         PolicyVerdict::Ask
@@ -3435,13 +3576,17 @@ impl App {
             };
             let _ = reply.send(outcome);
         }
-        if decision == PermissionDecision::AllowAlways
-            && let Some(tid) = &task_id
-        {
-            self.allowed_always
-                .entry(tid.clone())
-                .or_default()
-                .insert(always_key);
+        if decision == PermissionDecision::AllowAlways {
+            if let Some(tid) = &task_id {
+                self.allowed_always
+                    .entry(tid.clone())
+                    .or_default()
+                    .insert(always_key.clone());
+            }
+            if !self.cfg.always_allow_rules.contains(&always_key) {
+                self.cfg.always_allow_rules.push(always_key);
+                self.persist_config();
+            }
         }
         let new_status = match decision {
             PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => {
@@ -3529,6 +3674,20 @@ impl App {
                 action: ActionSpec::PermissionRespond {
                     request_id: p.id.clone(),
                     decision: PermissionDecision::AllowOnce,
+                },
+            });
+            buttons.push(Button {
+                id: Some(format!("perm-always-{}", p.id)),
+                label: format!("✓✓ Always Allow: {}", clamp_text(&p.title, 22)),
+                description: p
+                    .detail
+                    .clone()
+                    .or_else(|| p.path.clone())
+                    .or_else(|| Some("Save rule for this tool".to_string())),
+                tone: Some(Tone::Success),
+                action: ActionSpec::PermissionRespond {
+                    request_id: p.id.clone(),
+                    decision: PermissionDecision::AllowAlways,
                 },
             });
             buttons.push(Button {
@@ -3865,6 +4024,9 @@ impl App {
                     }
                     task.status = TaskStatus::Working;
                     task.parent_notified = false;
+                    task.verifying = false;
+                    task.verification = None;
+                    task.completion = None;
                     task.updated_at = clock_now();
                 }
                 self.log_activity(
@@ -4103,6 +4265,10 @@ impl App {
             let _ = reply.send(AcpPermissionOutcome::Cancelled);
         }
         let tabs = std::mem::take(&mut self.tabs);
+        if !self.antigravity_tabs.is_empty() {
+            self.antigravity_tabs.clear();
+            self.sync_antigravity_mcp_config();
+        }
         for tab in tabs {
             if let Some(handle) = tab.terminal.handle {
                 handle.kill();
@@ -4155,11 +4321,26 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc && self.toolbar_edit_mode {
-            self.toolbar_edit_mode = false;
-            self.toolbar_drag = None;
-            self.needs_draw = true;
-            self.toast("Action bar edit mode off", Tone::Muted);
-            return;
+            let center_terminal_alive = self.focus == Focus::Center
+                && self.active_project.is_none()
+                && self.active_orchestration.is_none()
+                && self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.terminal.is_alive());
+            let comms_composing = self.active_orchestration.as_deref().is_some_and(|id| {
+                self.orch_tab.get(id).copied() == Some(OrchestrationTab::Comms)
+                    && self.orch_comms_composing.get(id).copied().unwrap_or(false)
+            });
+            // Edit mode is non-modal: never steal Esc from a live terminal or
+            // Comms composer; those users can click outside or the ✎ icon.
+            if !center_terminal_alive && !comms_composing {
+                self.toolbar_edit_mode = false;
+                self.toolbar_drag = None;
+                self.needs_draw = true;
+                self.toast("Action bar edit mode off", Tone::Muted);
+                return;
+            }
         }
         if self.prefix {
             self.prefix = false;
@@ -4374,6 +4555,11 @@ impl App {
             Some(Overlay::OrchEditGoal { value, cursor, .. }) => {
                 let cleaned = clean_single_line(text);
                 text_input::insert_str(value, cursor, &cleaned, 2000);
+                return;
+            }
+            Some(Overlay::OrchAddGoal { value, cursor, .. }) => {
+                let cleaned = clean_single_line(text);
+                text_input::insert_str(value, cursor, &cleaned, 500);
                 return;
             }
             Some(Overlay::Rename { value, cursor, .. }) => {
@@ -5133,6 +5319,65 @@ impl App {
                     _ => {}
                 }
             }
+            Overlay::OrchAddGoal {
+                orch_id,
+                value,
+                cursor,
+            } => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc => keep_open = false,
+                    KeyCode::Enter => {
+                        let goal = value.trim().to_string();
+                        if goal.is_empty() {
+                            keep_open = true;
+                        } else {
+                            action = Some(OverlayAction::AddOrchGoal {
+                                orch_id: orch_id.clone(),
+                                goal,
+                            });
+                        }
+                    }
+                    KeyCode::Backspace => text_input::backspace(value, cursor),
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete => {
+                        text_input::apply_nav(key.code, value, cursor);
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        text_input::insert_char(value, cursor, c, 500);
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::OrchNextGoal { orch_id, selected } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = (*selected + 1).min(2);
+                }
+                KeyCode::Enter => match *selected {
+                    0 => {
+                        action = Some(OverlayAction::StartNextOrchGoal {
+                            orch_id: orch_id.clone(),
+                            keep_lead: false,
+                        })
+                    }
+                    1 => {
+                        action = Some(OverlayAction::StartNextOrchGoal {
+                            orch_id: orch_id.clone(),
+                            keep_lead: true,
+                        })
+                    }
+                    _ => keep_open = false,
+                },
+                _ => {}
+            },
             Overlay::ConfirmDeleteOrchestration {
                 target,
                 confirm_input,
@@ -5800,6 +6045,14 @@ impl App {
                     self.persist_state(None, None);
                 }
             }
+            Some(OverlayAction::AddOrchGoal { orch_id, goal }) => {
+                self.overlay = None;
+                self.add_orch_backlog_goal(&orch_id, &goal);
+            }
+            Some(OverlayAction::StartNextOrchGoal { orch_id, keep_lead }) => {
+                self.overlay = None;
+                self.start_next_orch_goal(&orch_id, keep_lead);
+            }
             Some(OverlayAction::DeleteEntry(target)) => {
                 self.overlay = None;
                 match target {
@@ -5995,21 +6248,30 @@ impl App {
     }
 
     fn set_focus(&mut self, focus: Focus) {
-        self.focus = focus;
+        // Never move keyboard focus into a collapsed/hidden left sidebar.
+        self.focus = if focus == Focus::Left && self.hits.left_rect.is_none() {
+            Focus::Center
+        } else {
+            focus
+        };
     }
 
     fn cycle_focus(&mut self, forward: bool) {
+        let has_left = self.hits.left_rect.is_some();
         let has_right = self.hits.right_rect.is_some();
-        let next = if forward {
+        let mut next = if forward {
             self.focus.next()
         } else {
             self.focus.prev()
         };
-        self.focus = if !has_right && next == Focus::Right {
-            if forward { next.next() } else { next.prev() }
-        } else {
-            next
-        };
+        for _ in 0..3 {
+            if (next == Focus::Right && !has_right) || (next == Focus::Left && !has_left) {
+                next = if forward { next.next() } else { next.prev() };
+            } else {
+                break;
+            }
+        }
+        self.focus = next;
     }
 
     fn move_panel_selection(&mut self, side: Side, delta: i32) {
@@ -6146,11 +6408,12 @@ impl App {
                     self.drag_toolbar_to(mouse.column);
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
-                    if let Some(drag) = self.toolbar_drag.take()
-                        && !drag.moved
-                        && self.toolbar_edit_mode
-                    {
-                        self.open_toolbar_editor(drag.scope, Some(&drag.id));
+                    if let Some(drag) = self.toolbar_drag.take() {
+                        if drag.changed {
+                            self.persist_toolbar_scope(drag.scope);
+                        } else if !drag.moved && self.toolbar_edit_mode {
+                            self.open_toolbar_editor(drag.scope, Some(&drag.id));
+                        }
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {}
@@ -6176,6 +6439,8 @@ impl App {
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     self.resizing_left = None;
+                    self.cfg.ui.left_width = self.left_width;
+                    self.persist_ui_widths();
                 }
                 _ => {}
             }
@@ -6214,6 +6479,16 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                let inside_toolbar =
+                    self.hits.toolbar_hits.iter().any(|(rect, _)| {
+                        pos.y >= rect.y && pos.y < rect.y.saturating_add(rect.height)
+                    });
+                if self.toolbar_edit_mode && !inside_toolbar && self.toolbar_drag.is_none() {
+                    self.toolbar_edit_mode = false;
+                    self.toolbar_drag = None;
+                    self.needs_draw = true;
+                    self.toast("Action bar edit mode off", Tone::Muted);
+                }
                 if self.hits.left_toggle.is_some_and(|rect| rect.contains(pos)) {
                     self.toggle_left_sidebar();
                     return;
@@ -6309,6 +6584,7 @@ impl App {
                                 id: id.to_string(),
                                 start_col: mouse.column,
                                 moved: false,
+                                changed: false,
                             });
                             self.selection = None;
                             self.selecting_mouse = false;
@@ -6954,6 +7230,29 @@ impl App {
                 self.overlay = None;
                 self.select_project(&pid);
             }
+        } else if token == "@orch-goal:save" {
+            if let Some(Overlay::OrchAddGoal { orch_id, value, .. }) = self.overlay.take() {
+                self.add_orch_backlog_goal(&orch_id, &value);
+            }
+        } else if token == "@orch-goal:cancel" {
+            self.overlay = None;
+        } else if let Some(idx) = token
+            .strip_prefix("@orch-next:")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let orch_id = if let Some(Overlay::OrchNextGoal { orch_id, .. }) = &self.overlay {
+                Some(orch_id.clone())
+            } else {
+                None
+            };
+            if let Some(orch_id) = orch_id {
+                self.overlay = None;
+                match idx {
+                    0 => self.start_next_orch_goal(&orch_id, false),
+                    1 => self.start_next_orch_goal(&orch_id, true),
+                    _ => {}
+                }
+            }
         } else if let Some(idx) = token
             .strip_prefix("@tbscope:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -7261,6 +7560,16 @@ impl App {
                 "kind": "orch_edit_goal",
                 "orch_id": orch_id,
                 "value": value,
+            }),
+            Some(Overlay::OrchAddGoal { orch_id, value, .. }) => json!({
+                "kind": "orch_add_goal",
+                "orch_id": orch_id,
+                "value": value,
+            }),
+            Some(Overlay::OrchNextGoal { orch_id, selected }) => json!({
+                "kind": "orch_next_goal",
+                "orch_id": orch_id,
+                "selected": selected,
             }),
             Some(Overlay::ConfirmDeleteOrchestration {
                 target,
@@ -7684,6 +7993,8 @@ impl App {
                 ..
             })
             | Some(Overlay::OrchAddAgent { orch_id, .. })
+            | Some(Overlay::OrchAddGoal { orch_id, .. })
+            | Some(Overlay::OrchNextGoal { orch_id, .. })
             | Some(Overlay::OrchEditGoal { orch_id, .. }) => self
                 .orchestrations
                 .iter()
@@ -7863,6 +8174,19 @@ impl App {
                 hidden: *hidden,
             })
             .collect();
+        let orch_next_goal_owned: String = match &self.overlay {
+            Some(Overlay::OrchNextGoal { orch_id, .. }) => self
+                .orchestrations
+                .iter()
+                .find(|o| o.id == *orch_id)
+                .and_then(|o| o.backlog.first().cloned())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let orch_next_summary_owned: String = match &self.overlay {
+            Some(Overlay::OrchNextGoal { orch_id, .. }) => self.orchestration_run_summary(orch_id),
+            _ => String::new(),
+        };
         let overlay_model = match &self.overlay {
             None => None,
             Some(Overlay::Help) => Some(OverlayModel::Help),
@@ -7983,6 +8307,25 @@ impl App {
                 orch_name: overlay_label_owned.as_str(),
                 value: value.as_str(),
                 cursor: *cursor,
+            }),
+            Some(Overlay::OrchAddGoal { value, cursor, .. }) => Some(OverlayModel::OrchAddGoal {
+                orch_name: overlay_label_owned.as_str(),
+                value: value.as_str(),
+                cursor: *cursor,
+            }),
+            Some(Overlay::OrchNextGoal {
+                orch_id, selected, ..
+            }) => Some(OverlayModel::OrchNextGoal {
+                orch_name: overlay_label_owned.as_str(),
+                goal: orch_next_goal_owned.as_str(),
+                summary: orch_next_summary_owned.as_str(),
+                backlog_len: self
+                    .orchestrations
+                    .iter()
+                    .find(|o| o.id == *orch_id)
+                    .map(|o| o.backlog.len())
+                    .unwrap_or(0),
+                selected: *selected,
             }),
             Some(Overlay::ConfirmDeleteOrchestration {
                 target,
@@ -8206,6 +8549,12 @@ impl App {
                     "↑↓/scroll choose agent color · Enter select · Esc cancel"
                 }
                 Some(Overlay::OrchEditGoal { .. }) => "Type goal · Enter save · Esc cancel",
+                Some(Overlay::OrchAddGoal { .. }) => {
+                    "Type next goal · Enter add to backlog · Esc cancel"
+                }
+                Some(Overlay::OrchNextGoal { .. }) => {
+                    "↑↓ choose Fresh+Summary or Keep Lead · Enter start · Esc cancel"
+                }
                 Some(Overlay::ConfirmDeleteOrchestration { .. }) => {
                     "Type 'delete' then press Enter to confirm · Esc cancel (folder is NOT deleted)"
                 }
@@ -8374,6 +8723,126 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Heuristic classifier for operations that must not be silently auto-approved
+/// in Auto mode. Normal work (including `rm -rf /tmp/foo`) stays automatic;
+/// home/root/system deletion, `sudo`, `git push`, and production/publish/deploy
+/// commands require an explicit Allow / Always Allow decision.
+pub(crate) fn permission_command_is_critical(detail: Option<&str>) -> bool {
+    let Some(cmd) = detail else {
+        return false;
+    };
+    let low = cmd.to_ascii_lowercase();
+    if low.trim().is_empty() {
+        return false;
+    }
+    if low.contains("--no-preserve-root") {
+        return true;
+    }
+    let tokens: Vec<String> = low
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`' | '\n'))
+        .map(|t| {
+            t.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'))
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.iter().any(|t| t == "sudo" || t.ends_with("/sudo")) {
+        return true;
+    }
+    if low.contains("git push") {
+        return true;
+    }
+    const CRITICAL_COMMANDS: &[&str] = &[
+        "npm publish",
+        "cargo publish",
+        "twine upload",
+        "terraform destroy",
+        "terraform apply",
+        "kubectl delete",
+        "helm uninstall",
+        "docker push",
+    ];
+    if CRITICAL_COMMANDS.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let is_delete = tokens.iter().any(|t| {
+        matches!(t.as_str(), "rm" | "rmdir" | "unlink" | "shred" | "del")
+            || t.ends_with("/rm")
+            || t.ends_with("/rmdir")
+    });
+    if !is_delete {
+        return false;
+    }
+    let home = dirs::home_dir().map(|h| {
+        let canon = std::fs::canonicalize(&h).unwrap_or(h);
+        canon.to_string_lossy().to_ascii_lowercase()
+    });
+    let is_top_home_subpath = |rest: &str| -> bool {
+        let rem = rest.trim_matches('/');
+        rem.is_empty() || rem == "*" || rem == ".*" || !rem.contains('/')
+    };
+    for raw in &tokens {
+        if raw.starts_with('-') {
+            continue;
+        }
+        let tok = raw.trim_end_matches('/');
+        if matches!(raw.as_str(), "/" | "/*" | "/." | "/.." | "*" | "." | "..") {
+            return true;
+        }
+        if matches!(raw.as_str(), "~" | "~/*" | "$home" | "${home}") {
+            return true;
+        }
+        for prefix in ["~/", "$home/", "${home}/"] {
+            if let Some(rest) = raw.strip_prefix(prefix)
+                && is_top_home_subpath(rest)
+            {
+                return true;
+            }
+        }
+        if let Some(h) = home.as_deref() {
+            let hs = h.trim_end_matches('/');
+            if tok == hs {
+                return true;
+            }
+            if let Some(rest) = tok.strip_prefix(&format!("{hs}/"))
+                && is_top_home_subpath(rest)
+            {
+                return true;
+            }
+        }
+        if matches!(tok, "/users" | "/home" | "/root")
+            || tok.starts_with("/root/")
+            || tok.starts_with("/users/")
+            || tok.starts_with("/home/")
+        {
+            let parts: Vec<&str> = tok.trim_start_matches('/').split('/').collect();
+            // /Users/<user> or /Users/<user>/<top-level-dir> is critical; deeper
+            // project-local paths are normal work.
+            if tok == "/root" || parts.len() <= 3 {
+                return true;
+            }
+        }
+        const SYSTEM_DIRS: &[&str] = &[
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/system",
+            "/library",
+            "/applications",
+            "/private/etc",
+            "/private/var",
+        ];
+        if SYSTEM_DIRS
+            .iter()
+            .any(|d| tok == *d || tok.starts_with(&format!("{d}/")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn pick_allow_option(options: &[PermissionOption], always: bool) -> AcpPermissionOutcome {

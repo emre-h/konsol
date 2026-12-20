@@ -129,18 +129,33 @@ impl App {
                 }
                 Ok(())
             };
-            let ensure_tab_access =
-                |app: &App, tab_ref: Option<&str>| -> Result<(), CommandError> {
-                    if let Ok(tidx) = app.resolve_tab(tab_ref)
-                        && let Some(owner_tid) = app.tabs[tidx].terminal.task_id.as_deref()
-                        && !app.caller_can_manage_task(cid, owner_tid)
-                    {
-                        return Err(CommandError::new(format!(
-                            "unauthorized: task '{cid}' cannot drive tab owned by '{owner_tid}'"
-                        )));
+            let ensure_tab_access = |app: &App,
+                                     tab_ref: Option<&str>|
+             -> Result<(), CommandError> {
+                if let Ok(tidx) = app.resolve_tab(tab_ref) {
+                    match app.tabs[tidx].terminal.task_id.as_deref() {
+                        Some(owner_tid) if !app.caller_can_manage_task(cid, owner_tid) => {
+                            return Err(CommandError::new(format!(
+                                "unauthorized: task '{cid}' cannot drive tab owned by '{owner_tid}'"
+                            )));
+                        }
+                        None => {
+                            return Err(CommandError::new(format!(
+                                "unauthorized: task '{cid}' cannot drive a user-owned tab"
+                            )));
+                        }
+                        Some(_) => {}
                     }
-                    Ok(())
-                };
+                }
+                Ok(())
+            };
+
+            let caller_policy = self
+                .tasks
+                .iter()
+                .find(|t| t.id == cid)
+                .map(|t| t.permission_policy)
+                .unwrap_or(PermissionPolicy::ReadOnly);
 
             // Permission requests are strictly user-approved. An agent task may
             // never approve its own (or another task's) pending request, directly
@@ -156,6 +171,16 @@ impl App {
                 if matches!(&action, ActionSpec::PermissionRespond { .. }) {
                     return Err(CommandError::new(
                         "unauthorized: agent tasks cannot approve or reject permission requests; ask the user",
+                    ));
+                }
+                if caller_policy == PermissionPolicy::ReadOnly
+                    && !matches!(
+                        &action,
+                        ActionSpec::Notify { .. } | ActionSpec::SelectTab { .. }
+                    )
+                {
+                    return Err(CommandError::new(
+                        "unauthorized: read-only tasks cannot invoke mutating actions",
                     ));
                 }
                 match self
@@ -176,13 +201,6 @@ impl App {
                     }
                 }
             }
-
-            let caller_policy = self
-                .tasks
-                .iter()
-                .find(|t| t.id == cid)
-                .map(|t| t.permission_policy)
-                .unwrap_or(PermissionPolicy::ReadOnly);
             let default_policy = self.cfg.default_permission_policy;
             let clamp_policy = |spec: &mut TaskSpec| {
                 let requested = spec
@@ -198,6 +216,42 @@ impl App {
                 .map(|t| t.cwd.clone())
                 .unwrap_or_default();
 
+            let check_readonly_child = |app: &App, spec: &TaskSpec| -> Result<(), CommandError> {
+                if caller_policy != PermissionPolicy::ReadOnly {
+                    return Ok(());
+                }
+                if spec
+                    .command
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty())
+                {
+                    return Err(CommandError::new(
+                        "unauthorized: read-only tasks cannot spawn command/PTY children",
+                    ));
+                }
+                if matches!(spec.runtime, Some(RuntimeKind::Pty)) {
+                    return Err(CommandError::new(
+                        "unauthorized: read-only tasks cannot spawn PTY children",
+                    ));
+                }
+                let agent_name = spec
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| app.cfg.default_agent.clone());
+                let has_acp = app
+                    .cfg
+                    .agents
+                    .get(&agent_name)
+                    .and_then(|a| a.acp_command.as_deref())
+                    .is_some_and(|c| !c.trim().is_empty());
+                if spec.runtime != Some(RuntimeKind::Acp) && !has_acp {
+                    return Err(CommandError::new(
+                        "unauthorized: read-only tasks cannot spawn PTY children; use an ACP-capable agent",
+                    ));
+                }
+                Ok(())
+            };
+
             match &mut command {
                 AppCommand::TaskSend { task, .. }
                 | AppCommand::TaskInterrupt { task }
@@ -207,10 +261,81 @@ impl App {
                 | AppCommand::TaskVerify { task, .. } => {
                     ensure_task_access(self, task)?;
                 }
-                AppCommand::WorktreeMerge {
-                    task: Some(task), ..
-                } => {
-                    ensure_task_access(self, task)?;
+                AppCommand::WorktreeMerge { path, task, .. } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot merge worktrees",
+                        ));
+                    }
+                    if let Some(t) = task.as_deref() {
+                        ensure_task_access(self, t)?;
+                    } else if let Some(raw_path) = path.as_deref() {
+                        let raw = raw_path.trim();
+                        let expanded = expand_tilde(raw);
+                        let expanded_str = expanded.to_string_lossy().to_string();
+                        let owner = self
+                            .worktrees
+                            .iter()
+                            .find(|w| {
+                                w.path == raw
+                                    || w.path == expanded_str
+                                    || Path::new(&w.path) == expanded
+                            })
+                            .and_then(|w| w.task_id.clone());
+                        match owner {
+                            Some(tid) => ensure_task_access(self, &tid)?,
+                            None => {
+                                return Err(CommandError::new(
+                                    "unauthorized: agent tasks cannot merge an unowned worktree",
+                                ));
+                            }
+                        }
+                    }
+                }
+                AppCommand::WorktreeRemove { path, .. } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot remove worktrees",
+                        ));
+                    }
+                    let raw = path.trim();
+                    let expanded = expand_tilde(raw);
+                    let expanded_str = expanded.to_string_lossy().to_string();
+                    let owner = self
+                        .worktrees
+                        .iter()
+                        .find(|w| {
+                            w.path == raw
+                                || w.path == expanded_str
+                                || Path::new(&w.path) == expanded
+                        })
+                        .and_then(|w| w.task_id.clone());
+                    match owner {
+                        Some(tid) => ensure_task_access(self, &tid)?,
+                        None => {
+                            return Err(CommandError::new(
+                                "unauthorized: agent tasks cannot remove an unowned worktree",
+                            ));
+                        }
+                    }
+                }
+                AppCommand::WorktreeCreate { repo, .. } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot create worktrees",
+                        ));
+                    }
+                    if let Some(raw) = repo.as_deref() {
+                        if canonical_or_abs(Path::new(raw))
+                            != canonical_or_abs(Path::new(&task_cwd))
+                        {
+                            return Err(CommandError::new(
+                                "unauthorized: agent tasks may only create worktrees for their own workspace",
+                            ));
+                        }
+                    } else {
+                        *repo = Some(task_cwd.clone());
+                    }
                 }
                 AppCommand::TerminalSend { tab, .. }
                 | AppCommand::TerminalKey { tab, .. }
@@ -220,6 +345,13 @@ impl App {
                 AppCommand::TabClose { tab } => {
                     ensure_tab_access(self, Some(tab.as_str()))?;
                 }
+                AppCommand::TabCreate { .. } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot open tabs",
+                        ));
+                    }
+                }
                 AppCommand::MessageSend { from, .. } => {
                     // Authenticated task callers always send under their verified identity.
                     *from = Some(cid.to_string());
@@ -228,6 +360,7 @@ impl App {
                     if spec.parent.is_none() {
                         spec.parent = Some(cid.to_string());
                     }
+                    check_readonly_child(self, spec)?;
                     clamp_policy(spec);
                 }
                 AppCommand::TaskOrchestrate { tasks, .. } => {
@@ -235,6 +368,7 @@ impl App {
                         if spec.parent.is_none() {
                             spec.parent = Some(cid.to_string());
                         }
+                        check_readonly_child(self, spec)?;
                         clamp_policy(spec);
                     }
                 }
@@ -265,6 +399,11 @@ impl App {
                     *cwd = Some(target);
                 }
                 AppCommand::ToolbarRemoveButton { scope, cwd, .. } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot modify Action Ribbon buttons",
+                        ));
+                    }
                     if matches!(scope, ToolbarScope::Global) {
                         return Err(CommandError::new(
                             "unauthorized: agent tasks cannot modify global Action Ribbon buttons",
@@ -314,7 +453,7 @@ impl App {
                 self.cmd_ui_set_panel_title(tab, side, title)
             }
             AppCommand::ActionInvoke { action_id } => {
-                Box::pin(self.invoke_action_async(&action_id)).await
+                Box::pin(self.invoke_action_async_as(caller.clone(), &action_id)).await
             }
             AppCommand::Notify { message, level } => self.cmd_notify(message, level),
 
@@ -1745,6 +1884,12 @@ impl App {
             let queued_len = {
                 let task = &mut self.tasks[idx];
                 task.queue.push(text.clone());
+                // A queued follow-up starts a fresh turn; clear stale
+                // verification/completion state from the previous turn.
+                task.verifying = false;
+                task.verification = None;
+                task.completion = None;
+                task.parent_notified = false;
                 task.updated_at = clock_now();
                 task.queue.len()
             };
@@ -1764,6 +1909,9 @@ impl App {
             let task = &mut self.tasks[idx];
             task.status = TaskStatus::Working;
             task.parent_notified = false;
+            task.verifying = false;
+            task.verification = None;
+            task.completion = None;
             task.updated_at = clock_now();
             (task.clone(), task.queue.len())
         };
@@ -8391,8 +8539,8 @@ time.sleep(2)
             "{err}"
         );
 
-        // A read-only parent delegating an auto_all implementer is clamped.
-        let child = h
+        // Read-only parent cannot spawn command/PTY children.
+        let err = h
             .app
             .execute_command_as(
                 parent_caller.clone(),
@@ -8406,13 +8554,10 @@ time.sleep(2)
                 },
             )
             .await
-            .unwrap();
-        let child_id = child["task_id"].as_str().unwrap().to_string();
-        let child_task = h.app.tasks.iter().find(|t| t.id == child_id).unwrap();
-        assert_eq!(
-            child_task.permission_policy,
-            PermissionPolicy::ReadOnly,
-            "child permission policy cannot exceed parent"
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("read-only tasks cannot spawn"),
+            "{err}"
         );
 
         // Task-origin Action Ribbon edits cannot touch global or foreign projects
@@ -8442,6 +8587,29 @@ time.sleep(2)
             token: Some(builder_token),
             operator: false,
         };
+        // A non-read-only parent delegating an auto_all implementer is clamped.
+        let child = h
+            .app
+            .execute_command_as(
+                builder_caller.clone(),
+                AppCommand::TaskCreate {
+                    spec: TaskSpec {
+                        role: Some(TaskRole::Implementer),
+                        permission_policy: Some(PermissionPolicy::AutoAll),
+                        ..command_task_spec("Clamped Child", "true", None)
+                    },
+                    activate: false,
+                },
+            )
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+        let child_task = h.app.tasks.iter().find(|t| t.id == child_id).unwrap();
+        assert_eq!(
+            child_task.permission_policy,
+            PermissionPolicy::AutoInWorktree,
+            "child permission policy cannot exceed parent"
+        );
         let notify_button = || ToolbarButton {
             id: "task-btn".into(),
             label: "Notify".into(),
@@ -9601,7 +9769,7 @@ for line in sys.stdin:
         }));
         h.app.handle_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
-            column: rect_b.x + 1,
+            column: rect_b.x + rect_b.width,
             row: rect_b.y,
             modifiers: KeyModifiers::NONE,
         }));
@@ -9789,7 +9957,11 @@ for line in sys.stdin:
             modifiers: KeyModifiers::NONE,
         }));
         assert!(h.app.toolbar_general, "choosing General pins global scope");
-        assert!(h.app.active_project.is_none());
+        assert_eq!(
+            h.app.active_project.as_deref(),
+            Some(pid.as_str()),
+            "switching ribbon scope must not close the active Project screen"
+        );
         h.app.draw(&mut terminal).unwrap();
         assert!(
             h.app
@@ -10087,6 +10259,804 @@ for line in sys.stdin:
             h.app.toasts.iter().any(|t| t.message.contains("Beta")),
             "normal click still invokes the button action after leaving edit mode"
         );
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn auto_mode_still_blocks_out_of_bounds_and_destructive_acp_requests() {
+        use konsol_core::{PermissionOption, PermissionPolicy, PermissionStatus};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.cfg.auto_mode = true;
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Auto guarded".into(),
+                    prompt: None,
+                    agent: None,
+                    command: Some("cat".into()),
+                    cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                    permission_policy: Some(PermissionPolicy::AskUser),
+                    runtime: Some(RuntimeKind::Pty),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let tab_id = created["tab_id"].as_str().unwrap().to_string();
+        let tag = h
+            .app
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .unwrap()
+            .terminal
+            .id
+            .clone();
+        let options = || {
+            vec![
+                PermissionOption {
+                    option_id: "allow_once".into(),
+                    name: "Allow".into(),
+                    kind: "allow_once".into(),
+                },
+                PermissionOption {
+                    option_id: "reject".into(),
+                    name: "Reject".into(),
+                    kind: "reject_once".into(),
+                },
+            ]
+        };
+        let send = |app: &mut crate::app::App, path: Option<&str>, detail: Option<&str>| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            app.handle_acp_event(konsol_acp::AcpEvent::PermissionRequested {
+                tag: tag.clone(),
+                session_id: "s".into(),
+                tool_name: "shell".into(),
+                title: "Run tool".into(),
+                detail: detail.map(str::to_string),
+                path: path.map(str::to_string),
+                kind: "edit".into(),
+                options: options(),
+                reply: tx,
+            });
+            app.permissions.last().unwrap().status
+        };
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("write project file")),
+            PermissionStatus::AutoApproved,
+            "Auto mode still auto-approves safe operations inside the workspace"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("../escape.txt"), Some("write outside")),
+            PermissionStatus::Pending,
+            "Auto mode must not bypass worktree/workspace path bounds"
+        );
+        assert_eq!(
+            send(
+                &mut h.app,
+                Some("safe.txt"),
+                Some("rm -rf /tmp/konsol-build-cache")
+            ),
+            PermissionStatus::AutoApproved,
+            "ordinary temp cleanup stays automatic in Auto mode"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("sudo rm -rf /")),
+            PermissionStatus::Pending,
+            "sudo/root deletion must ask instead of auto-approving"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("rm -rf ~")),
+            PermissionStatus::Pending,
+            "home directory deletion must ask instead of auto-approving"
+        );
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("git push origin main")),
+            PermissionStatus::Pending,
+            "git push/production changes must ask instead of auto-approving"
+        );
+        // Always Allow persists a rule and auto-approves subsequent calls.
+        let pending_id = h
+            .app
+            .permissions
+            .iter()
+            .rev()
+            .find(|p| p.status == PermissionStatus::Pending)
+            .unwrap()
+            .id
+            .clone();
+        h.app
+            .resolve_permission(&pending_id, konsol_core::PermissionDecision::AllowAlways)
+            .unwrap();
+        assert!(
+            h.app
+                .cfg
+                .always_allow_rules
+                .iter()
+                .any(|r| r == "edit:shell")
+        );
+        assert_eq!(
+            send(&mut h.app, Some("safe.txt"), Some("git push origin main")),
+            PermissionStatus::AutoApproved,
+            "an explicit Always Allow rule bypasses the critical prompt"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn readonly_caller_cannot_escalate_tabs_worktrees_toolbar_or_pty_children() {
+        use konsol_core::{CallerIdentity, PermissionPolicy};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let parent = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    permission_policy: Some(PermissionPolicy::ReadOnly),
+                    ..command_task_spec("RO Parent", "cat", None)
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let parent_id = parent["task_id"].as_str().unwrap().to_string();
+        let token = h.app.task_tokens.get(&parent_id).cloned().unwrap();
+        let caller = CallerIdentity {
+            task_id: Some(parent_id),
+            tab_id: None,
+            token: Some(token),
+            operator: false,
+        };
+        // A user-owned shell tab (task_id None) must not be drivable by a task.
+        let user_tab = h
+            .app
+            .execute_command(AppCommand::TabCreate {
+                spec: TabSpec {
+                    title: Some("User shell".into()),
+                    command: Some("cat".into()),
+                    agent: None,
+                    cwd: None,
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let user_tab_id = user_tab["tab_id"].as_str().unwrap().to_string();
+        let err = h
+            .app
+            .execute_command_as(
+                caller.clone(),
+                AppCommand::TerminalSend {
+                    tab: Some(user_tab_id),
+                    text: "rm -rf .".into(),
+                    submit: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("user-owned tab"), "{err}");
+        let err = h
+            .app
+            .execute_command_as(
+                caller.clone(),
+                AppCommand::TabCreate {
+                    spec: TabSpec {
+                        title: None,
+                        command: Some("id".into()),
+                        agent: None,
+                        cwd: None,
+                    },
+                    activate: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot open tabs"), "{err}");
+        let err = h
+            .app
+            .execute_command_as(
+                caller.clone(),
+                AppCommand::TaskCreate {
+                    spec: TaskSpec {
+                        title: "Pty child".into(),
+                        prompt: Some("hi".into()),
+                        agent: Some("shell".into()),
+                        command: None,
+                        runtime: Some(RuntimeKind::Pty),
+                        ..Default::default()
+                    },
+                    activate: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("PTY children"), "{err}");
+        for (cmd, needle) in [
+            (
+                AppCommand::WorktreeCreate {
+                    repo: None,
+                    name: "x".into(),
+                    base: None,
+                },
+                "create worktrees",
+            ),
+            (
+                AppCommand::WorktreeRemove {
+                    path: "/tmp/nope".into(),
+                    force: false,
+                    delete_branch: false,
+                },
+                "remove worktrees",
+            ),
+            (
+                AppCommand::WorktreeMerge {
+                    path: Some("/tmp/nope".into()),
+                    task: None,
+                    target_branch: None,
+                    squash: false,
+                    message: None,
+                    remove_after: false,
+                },
+                "merge worktrees",
+            ),
+            (
+                AppCommand::ToolbarRemoveButton {
+                    scope: konsol_core::ToolbarScope::Project,
+                    cwd: None,
+                    id: "anything".into(),
+                },
+                "modify Action Ribbon buttons",
+            ),
+        ] {
+            let err = h
+                .app
+                .execute_command_as(caller.clone(), cmd)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(needle), "{err}");
+        }
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn integrator_custom_lead_and_task_send_clear_stale_verify_state() {
+        use konsol_core::{AgentAssignment, PermissionPolicy, SendMode, TaskRole};
+
+        assert_eq!(
+            TaskRole::Integrator.default_permission_policy(),
+            PermissionPolicy::AutoInWorktree
+        );
+        let custom_lead = AgentAssignment::Custom {
+            title: "Lead".into(),
+            instructions: "coordinate".into(),
+        };
+        assert!(custom_lead.is_lead_like());
+        assert_eq!(custom_lead.to_task_role(), TaskRole::Integrator);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Reset Verify", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        let mark_done = |app: &mut crate::app::App| {
+            let idx = app.resolve_task(&task_id).unwrap();
+            let t = &mut app.tasks[idx];
+            t.status = TaskStatus::Done;
+            t.verifying = false;
+            t.verification = Some(konsol_core::VerificationResult {
+                command: "true".into(),
+                passed: true,
+                exit_code: Some(0),
+                output: "ok".into(),
+                attempts: 1,
+                ran_at: "now".into(),
+            });
+            t.completion = Some(konsol_core::TaskCompletion {
+                summary: "old".into(),
+                files_changed: Vec::new(),
+                verification: None,
+                risks: Vec::new(),
+                followups: Vec::new(),
+                completed_at: "now".into(),
+            });
+        };
+        mark_done(&mut h.app);
+        h.app
+            .execute_command(AppCommand::TaskSend {
+                task: task_id.clone(),
+                text: "second turn".into(),
+                submit: true,
+                mode: SendMode::Steer,
+            })
+            .await
+            .unwrap();
+        let task = &h.app.tasks[idx];
+        assert_eq!(task.status, TaskStatus::Working);
+        assert!(task.verification.is_none());
+        assert!(task.completion.is_none());
+        mark_done(&mut h.app);
+        h.app
+            .execute_command(AppCommand::TaskSend {
+                task: task_id,
+                text: "queued turn".into(),
+                submit: true,
+                mode: SendMode::Queue,
+            })
+            .await
+            .unwrap();
+        let task = &h.app.tasks[idx];
+        assert!(
+            task.verification.is_none(),
+            "queued follow-up clears verify state"
+        );
+        assert!(
+            task.completion.is_none(),
+            "queued follow-up clears completion"
+        );
+        assert_eq!(task.queue.len(), 1);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn action_bar_edit_esc_does_not_steal_from_terminal_and_click_outside_exits() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use konsol_core::Focus;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Live Terminal", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let tab_id = created["tab_id"].as_str().unwrap().to_string();
+        let tab_idx = h.app.tabs.iter().position(|t| t.id == tab_id).unwrap();
+        h.app.select_tab(tab_idx);
+        h.app.focus = Focus::Center;
+        h.app.toolbar_edit_mode = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(
+            h.app.toolbar_edit_mode,
+            "Esc must pass through to the live terminal while edit mode is active"
+        );
+        let center = h.app.hits.center_rect.expect("center rect");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: center.x + 4,
+            row: center.y + 4,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            !h.app.toolbar_edit_mode,
+            "clicking outside the Action Bar exits edit mode"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn action_bar_narrow_chips_do_not_overlap_and_multiline_delete_sits_on_label_row() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let pdir = tmp.path().join("very-long-project-name");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let pid = h.app.ensure_project_for_path(&pdir, true);
+        h.app.select_project(&pid);
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Project,
+                cwd: Some(pdir.to_string_lossy().into_owned()),
+                button: ToolbarButton {
+                    id: "m".into(),
+                    label: "Multi".into(),
+                    icon: vec!["╭─▶─╮".into(), "╰───╯".into()],
+                    description: None,
+                    tone: Tone::Success,
+                    action: ActionSpec::Notify {
+                        message: "multi".into(),
+                        level: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        for width in 47..=56 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            h.app.draw(&mut terminal).unwrap();
+            let rect_of = |tok: &str, app: &crate::app::App| {
+                app.hits
+                    .toolbar_hits
+                    .iter()
+                    .find(|(_, t)| t == tok)
+                    .map(|(r, _)| *r)
+            };
+            let ctx = rect_of("@tb:context", &h.app);
+            let add = rect_of("@tb:add", &h.app);
+            let edit = rect_of("@tb:edit", &h.app);
+            for other in [add, edit].into_iter().flatten() {
+                if let Some(c) = ctx {
+                    let overlaps = c.x < other.x + other.width
+                        && other.x < c.x + c.width
+                        && c.y < other.y + other.height
+                        && other.y < c.y + c.height;
+                    assert!(
+                        !overlaps,
+                        "scope chip overlapped a control at width {width}: {c:?} vs {other:?}"
+                    );
+                }
+            }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let edit_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:edit")
+            .map(|(r, _)| *r)
+            .unwrap();
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: edit_rect.x + 1,
+            row: edit_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.draw(&mut terminal).unwrap();
+        let main = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:project:m")
+            .map(|(r, _)| *r)
+            .unwrap();
+        let del = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:del:project:m")
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert_eq!(del.y, main.y + 2, "× lives on the label row, not icon art");
+        assert_eq!(del.x + del.width, main.x + main.width);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn scope_picker_windows_many_projects_and_project_editor_requires_context() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use konsol_core::ToolbarScope;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        for i in 0..12 {
+            let dir = tmp.path().join(format!("proj-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            h.app.ensure_project_for_path(&dir, true);
+        }
+        h.app.open_toolbar_scope_picker();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let visible = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .filter(|(_, tok)| tok.starts_with("@tbscope:"))
+            .count();
+        assert!(visible <= 10, "scope picker windows long project lists");
+        assert_eq!(visible, 10);
+        for _ in 0..11 {
+            h.app
+                .handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        }
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app
+                .hits
+                .overlay_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tbscope:11"),
+            "window scrolls to keep the selected project visible"
+        );
+        h.app.overlay = None;
+
+        // Saving a Project-scoped button with no project context must not
+        // create a fake project at $HOME.
+        let err = h
+            .app
+            .save_toolbar_editor(
+                None,
+                ToolbarScope::Project,
+                "Nope".into(),
+                "▶".into(),
+                "echo nope".into(),
+                Tone::Info,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("No project is active"), "{err}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_mcp_config_syncs_on_refresh_and_cleanup() {
+        use crate::config::{AgentConfig, McpInjectMode};
+        use konsol_core::TabSpec;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let cfg_path = tmp.path().join("mcp_config.json");
+        std::fs::write(&cfg_path, r#"{"mcpServers":{"other":{"command":"echo"}}}"#).unwrap();
+        h.app.antigravity_mcp_path = Some(cfg_path.clone());
+        h.app.mcp_url = Some("http://127.0.0.1:7777/mcp".into());
+        h.app.cfg.agents.insert(
+            "fakeagy".into(),
+            AgentConfig {
+                command: "cat".into(),
+                args: vec![],
+                startup_delay_ms: 0,
+                description: "Fake Antigravity".into(),
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: vec![],
+                mcp_inject: McpInjectMode::AntigravityConfig,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        let created = h
+            .app
+            .execute_command(AppCommand::TabCreate {
+                spec: TabSpec {
+                    title: Some("Agy".into()),
+                    command: None,
+                    agent: Some("fakeagy".into()),
+                    cwd: Some(tmp.path().to_string_lossy().into_owned()),
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let tab_id = created["tab_id"].as_str().unwrap().to_string();
+        let read_cfg = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap()
+        };
+        let val = read_cfg();
+        assert_eq!(val["mcpServers"]["other"]["command"], "echo");
+        assert!(
+            val["mcpServers"]["konsol"]["url"]
+                .as_str()
+                .unwrap()
+                .contains(":7777/mcp")
+        );
+        // MCP endpoint change refreshes Antigravity's shared config.
+        h.app.mcp_url = Some("http://127.0.0.1:8888/mcp".into());
+        h.app.sync_antigravity_mcp_config();
+        let val = read_cfg();
+        assert!(
+            val["mcpServers"]["konsol"]["url"]
+                .as_str()
+                .unwrap()
+                .contains(":8888/mcp")
+        );
+        // Closing the tab removes the stale per-task token URL, not other servers.
+        h.app
+            .execute_command(AppCommand::TabClose { tab: tab_id })
+            .await
+            .unwrap();
+        let val = read_cfg();
+        assert!(val["mcpServers"].get("konsol").is_none());
+        assert_eq!(val["mcpServers"]["other"]["command"], "echo");
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn orchestration_persistent_team_next_goal_backlog_and_modes() {
+        use konsol_core::{AgentAssignment, OrchestrationMode, TaskCompletion, VerificationResult};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Team".into(), Some("Goal one".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        // Bind the roster member to a live task so Keep Lead can follow up.
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Lead Task", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let lead_task = created["task_id"].as_str().unwrap().to_string();
+        let lead_tab = created["tab_id"].as_str().unwrap().to_string();
+        {
+            let orch = h
+                .app
+                .orchestrations
+                .iter_mut()
+                .find(|o| o.id == orch_id)
+                .unwrap();
+            orch.agents[0].assignment = AgentAssignment::Lead;
+            orch.agents[0].task_id = Some(lead_task.clone());
+            orch.agents[0].tab_id = Some(lead_tab);
+        }
+        {
+            let idx = h.app.resolve_task(&lead_task).unwrap();
+            let task = &mut h.app.tasks[idx];
+            task.status = TaskStatus::Done;
+            task.completion = Some(TaskCompletion {
+                summary: "Shipped v1".into(),
+                files_changed: vec!["app.rs".into()],
+                verification: None,
+                risks: Vec::new(),
+                followups: Vec::new(),
+                completed_at: "now".into(),
+            });
+            task.verification = Some(VerificationResult {
+                command: "true".into(),
+                passed: true,
+                exit_code: Some(0),
+                output: "ok".into(),
+                attempts: 1,
+                ran_at: "now".into(),
+            });
+        }
+        h.app.add_orch_backlog_goal(&orch_id, "Goal two");
+        h.app.add_orch_backlog_goal(&orch_id, "Goal three");
+        let orch = h
+            .app
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .unwrap();
+        assert_eq!(orch.backlog, vec!["Goal two", "Goal three"]);
+        assert_eq!(orch.run_number, 1);
+
+        // Overview renders Run badge, queued backlog and action controls.
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        h.app.active_orchestration = Some(orch_id.clone());
+        h.app.draw(&mut terminal).unwrap();
+        let toks: Vec<&str> = h
+            .app
+            .hits
+            .center_hits
+            .iter()
+            .map(|(_, tok)| tok.as_str())
+            .collect();
+        assert!(toks.contains(&"@orch:next-goal"));
+        assert!(toks.contains(&"@orch:start-next"));
+        let buf = terminal.backend().buffer();
+        let row_text = |y: u16| -> String {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        };
+        let all: String = (0..buf.area.height)
+            .map(row_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("Run #1"));
+        assert!(all.contains("Goal two"));
+
+        // Clicking Start Next opens mode chooser; Keep Lead sends a follow-up
+        // to the live Lead and advances Run #2 with the queued goal.
+        h.app.open_orch_start_next_dialog(&orch_id);
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::OrchNextGoal { selected: 0, .. })
+        ));
+        h.app.draw(&mut terminal).unwrap();
+        let opt_keep = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@orch-next:1")
+            .map(|(r, _)| *r)
+            .expect("Keep Lead option clickable");
+        h.app.handle_event(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: opt_keep.x + 1,
+                row: opt_keep.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        let orch = h
+            .app
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .unwrap();
+        assert_eq!(orch.run_number, 2);
+        assert_eq!(orch.goal.as_deref(), Some("Goal two"));
+        assert_eq!(orch.backlog, vec!["Goal three"]);
+        let send_cmd = h
+            .app
+            .pending_commands
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::TaskSend { task, text, .. } => Some((task.clone(), text.clone())),
+                _ => None,
+            })
+            .expect("Keep Lead queues a TaskSend follow-up");
+        assert_eq!(send_cmd.0, lead_task);
+        assert!(send_cmd.1.contains("Goal two"));
+        assert!(send_cmd.1.contains("Shipped v1"));
+        h.app.drain_pending().await;
+        let idx = h.app.resolve_task(&lead_task).unwrap();
+        assert_eq!(h.app.tasks[idx].status, TaskStatus::Working);
+        assert!(
+            h.app.tasks[idx].verification.is_none() && h.app.tasks[idx].completion.is_none(),
+            "next goal follow-up clears stale completion state"
+        );
+
+        // Fresh team + summary advances Run #3, clears the roster links and
+        // relaunches with the previous summary injected into prompts.
+        h.app.open_orch_start_next_dialog(&orch_id);
+        h.app.handle_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ));
+        let orch = h
+            .app
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .unwrap();
+        assert_eq!(orch.run_number, 3);
+        assert_eq!(orch.goal.as_deref(), Some("Goal three"));
+        assert!(orch.backlog.is_empty());
+        assert!(orch.agents[0].task_id.is_none());
+        let spawn = h
+            .app
+            .pending_commands
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::TaskCreate { spec, .. } => Some(spec.clone()),
+                _ => None,
+            })
+            .expect("Fresh mode relaunches roster with new goal");
+        let prompt = spawn.prompt.unwrap_or_default();
+        assert!(prompt.contains("Goal three"));
+        assert!(prompt.contains("Run #3"));
+        assert!(prompt.contains("Previous Run Summary"));
         h.app.shutdown_all().await;
     }
 }

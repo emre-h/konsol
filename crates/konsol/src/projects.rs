@@ -206,6 +206,16 @@ impl App {
         Ok(())
     }
 
+    /// Persist config.toml changes (skipped under unit tests).
+    pub fn persist_config(&self) {
+        #[cfg(not(test))]
+        if let Ok(path) = crate::config::Config::path()
+            && let Err(err) = self.cfg.save_to(&path)
+        {
+            tracing::warn!("failed to save config to {}: {err:#}", path.display());
+        }
+    }
+
     pub fn apply_auto_mode(&mut self, enabled: bool) {
         self.cfg.auto_mode = enabled;
         #[cfg(not(test))]
@@ -217,6 +227,7 @@ impl App {
                 path.display()
             );
         }
+        self.sync_live_acp_policies();
         let note = if enabled {
             "Auto mode ON — permissions auto-approved (ReadOnly tasks stay read-only)"
         } else {
@@ -224,6 +235,35 @@ impl App {
         };
         self.log_activity("permission", note, Tone::Info, None, None);
         self.toast(note, Tone::Info);
+    }
+
+    /// Push the current effective permission policy + scope into every live
+    /// ACP session so toggling Auto mode affects already-running agents too.
+    pub fn sync_live_acp_policies(&mut self) {
+        let updates: Vec<(
+            konsol_acp::AcpHandle,
+            konsol_core::PermissionPolicy,
+            Option<konsol_core::TaskScope>,
+        )> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let acp = tab.terminal.acp.clone()?;
+                let task = tab
+                    .terminal
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid));
+                let base = task
+                    .map(|t| t.permission_policy)
+                    .unwrap_or(self.cfg.default_permission_policy);
+                let scope = task.and_then(|t| t.scope.clone());
+                Some((acp, self.effective_permission_policy(base), scope))
+            })
+            .collect();
+        for (acp, policy, scope) in updates {
+            acp.set_fs_policy(policy, scope);
+        }
     }
 
     pub fn on_mcp_server_restarted(
@@ -312,6 +352,7 @@ impl App {
                 self.toast(note, Tone::Success);
             }
         }
+        self.sync_antigravity_mcp_config();
         self.needs_draw = true;
     }
 
@@ -407,6 +448,7 @@ impl App {
         self.active_orchestration = None;
         self.active_project = Some(project_id.to_string());
         self.toolbar_general = false;
+        self.toolbar_scope_project = None;
         self.focus = Focus::Center;
         self.project_scroll
             .entry(project_id.to_string())
@@ -880,9 +922,9 @@ impl App {
         }
     }
 
-    /// Move a toolbar button to a new index within its own scope and persist
-    /// the updated order. Returns true when the order actually changed.
-    pub fn reorder_toolbar_button(
+    /// Move a toolbar button in memory without touching disk (used during a
+    /// live drag; persistence happens once on mouse-up).
+    pub fn reorder_toolbar_button_live(
         &mut self,
         scope: ToolbarScope,
         id: &str,
@@ -898,9 +940,6 @@ impl App {
                 self.global_toolbar.insert(to, item);
                 if to == from {
                     return false;
-                }
-                if let Some(store) = &self.store {
-                    let _ = store.save_global_toolbar(&self.global_toolbar);
                 }
                 self.needs_draw = true;
                 true
@@ -918,14 +957,45 @@ impl App {
                 if to == from {
                     return false;
                 }
-                let snap = self.projects[pi].clone();
-                if let Some(store) = &self.store {
-                    let _ = store.save_project(&snap);
-                }
                 self.needs_draw = true;
                 true
             }
         }
+    }
+
+    /// Persist the current order of one toolbar scope to disk.
+    pub fn persist_toolbar_scope(&mut self, scope: ToolbarScope) {
+        match scope {
+            ToolbarScope::Global => {
+                if let Some(store) = &self.store {
+                    let _ = store.save_global_toolbar(&self.global_toolbar);
+                }
+            }
+            ToolbarScope::Project => {
+                if let Some(pi) = self.toolbar_project_index() {
+                    let snap = self.projects[pi].clone();
+                    if let Some(store) = &self.store {
+                        let _ = store.save_project(&snap);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move a toolbar button to a new index within its own scope and persist
+    /// the updated order. Returns true when the order actually changed.
+    #[allow(dead_code)]
+    pub fn reorder_toolbar_button(
+        &mut self,
+        scope: ToolbarScope,
+        id: &str,
+        target_index: usize,
+    ) -> bool {
+        let changed = self.reorder_toolbar_button_live(scope, id, target_index);
+        if changed {
+            self.persist_toolbar_scope(scope);
+        }
+        changed
     }
 
     /// Current ordered button ids for a ribbon scope.
@@ -948,6 +1018,11 @@ impl App {
     /// Project index that owns the Action Ribbon right now. Honors the
     /// explicit General override selected from the scope chip.
     pub fn toolbar_project_index(&self) -> Option<usize> {
+        if let Some(pid) = &self.toolbar_scope_project
+            && let Some(idx) = self.projects.iter().position(|p| &p.id == pid)
+        {
+            return Some(idx);
+        }
         if self.toolbar_general {
             return None;
         }
@@ -987,7 +1062,8 @@ impl App {
         self.needs_draw = true;
     }
 
-    /// Switch the Action Ribbon to General (None) or a specific project.
+    /// Switch the Action Ribbon to General (None) or a specific project
+    /// without closing the active Project/Orchestration screen.
     pub fn apply_toolbar_scope(&mut self, project_id: Option<String>) {
         match project_id {
             Some(pid) => {
@@ -999,22 +1075,22 @@ impl App {
                     .find(|p| p.id == pid)
                     .map(|p| p.name.clone())
                 {
-                    self.select_project(&pid);
+                    self.toolbar_scope_project = Some(pid);
                     self.toast(format!("Action bar scope: project '{name}'"), Tone::Info);
                 } else {
+                    self.toolbar_scope_project = None;
                     self.toast("Project not found for action bar scope", Tone::Warning);
                 }
+                self.needs_draw = true;
             }
             None => {
                 self.toolbar_general = true;
+                self.toolbar_scope_project = None;
                 self.toolbar_drag = None;
-                self.active_project = None;
-                self.active_orchestration = None;
                 self.needs_draw = true;
                 self.toast("Action bar scope: General", Tone::Info);
             }
         }
-        self.persist_state(None, None);
     }
 
     /// Remove a ribbon button from edit mode (the per-button × control).
@@ -1038,10 +1114,21 @@ impl App {
         self.needs_draw = true;
     }
 
+    /// Project context for the toolbar editor: the ribbon scope if set, else
+    /// the active Project Overview screen (so project-screen buttons still
+    /// work even while the ribbon is pinned to General).
+    fn editor_project_index(&self) -> Option<usize> {
+        self.toolbar_project_index().or_else(|| {
+            self.active_project
+                .as_deref()
+                .and_then(|pid| self.projects.iter().position(|p| p.id == pid))
+        })
+    }
+
     pub fn open_toolbar_editor(&mut self, scope: ToolbarScope, edit_id: Option<&str>) {
         let existing = edit_id.and_then(|id| match scope {
             ToolbarScope::Global => self.global_toolbar.iter().find(|b| b.id == id).cloned(),
-            ToolbarScope::Project => self.toolbar_project_index().and_then(|pi| {
+            ToolbarScope::Project => self.editor_project_index().and_then(|pi| {
                 self.projects[pi]
                     .toolbar
                     .iter()
@@ -1121,10 +1208,15 @@ impl App {
             .map(str::to_string)
             .collect();
         let scope_cwd = match scope {
-            ToolbarScope::Project => self
-                .toolbar_project_index()
-                .map(|pi| self.projects[pi].path.clone())
-                .or_else(|| Some(self.active_workspace_dir().to_string_lossy().into_owned())),
+            ToolbarScope::Project => match self.editor_project_index() {
+                Some(pi) => Some(self.projects[pi].path.clone()),
+                None => {
+                    return Err(
+                        "No project is active for the Action Bar — open or select a project first"
+                            .to_string(),
+                    );
+                }
+            },
             ToolbarScope::Global => None,
         };
         let description_text = command.clone();
@@ -1263,8 +1355,17 @@ impl App {
             return;
         };
         let mut action = btn.action.clone();
-        // Ensure relative RunCommand/OpenTab/AgentTask actions default to the active project dir.
-        let active_dir = self.active_workspace_dir().to_string_lossy().into_owned();
+        // Ensure relative RunCommand/OpenTab/AgentTask actions default to the
+        // active project dir (or explicitly selected Action Bar project).
+        let active_dir = match scope {
+            ToolbarScope::Project => self
+                .toolbar_project_index()
+                .map(|pi| PathBuf::from(&self.projects[pi].path))
+                .unwrap_or_else(|| self.active_workspace_dir()),
+            ToolbarScope::Global => self.active_workspace_dir(),
+        }
+        .to_string_lossy()
+        .into_owned();
         match &mut action {
             ActionSpec::RunCommand { cwd, .. }
             | ActionSpec::OpenTab { cwd, .. }

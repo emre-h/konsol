@@ -42,6 +42,7 @@ use crate::config::{Config, InstanceInfo, orchestrations_dir, state_dir};
 use crate::store::StateStore;
 
 struct McpRestartOutcome {
+    generation: u64,
     enabled: bool,
     requested_port: u16,
     server: Option<konsol_mcp::RunningServer>,
@@ -521,9 +522,12 @@ async fn run_tui(cli: Cli) -> Result<()> {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
     let (mcp_restart_tx, mut mcp_restart_rx) = unbounded_channel::<McpRestartOutcome>();
+    let mut mcp_restart_gen: u64 = 0;
 
     loop {
         if let Some((enabled, host, port)) = app.pending_mcp_restart.take() {
+            mcp_restart_gen = mcp_restart_gen.wrapping_add(1);
+            let generation = mcp_restart_gen;
             // Stop/bind in a background task so the TUI event loop keeps
             // servicing in-flight MCP commands while the old server drains.
             let old_server = running_server.take();
@@ -543,6 +547,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                             let url = server.url.clone();
                             let actual_port = server.port;
                             let _ = tx.send(McpRestartOutcome {
+                                generation,
                                 enabled: true,
                                 requested_port: port,
                                 server: Some(server),
@@ -554,6 +559,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                         Err(err) => {
                             tracing::warn!("MCP server restart failed: {err:#}");
                             let _ = tx.send(McpRestartOutcome {
+                                generation,
                                 enabled: true,
                                 requested_port: port,
                                 server: None,
@@ -566,6 +572,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 } else {
                     tracing::info!("MCP server stopped via Settings");
                     let _ = tx.send(McpRestartOutcome {
+                        generation,
                         enabled: false,
                         requested_port: port,
                         server: None,
@@ -590,6 +597,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
             biased;
             Some(outcome) = mcp_restart_rx.recv() => {
                 let McpRestartOutcome {
+                    generation,
                     enabled,
                     requested_port,
                     server,
@@ -597,6 +605,16 @@ async fn run_tui(cli: Cli) -> Result<()> {
                     port,
                     err,
                 } = outcome;
+                if generation != mcp_restart_gen {
+                    // A newer restart was requested; tear down this stale
+                    // server instead of overwriting the latest endpoint.
+                    if let Some(server) = server {
+                        tokio::spawn(async move {
+                            server.stop().await;
+                        });
+                    }
+                    continue;
+                }
                 if let Some(server) = server {
                     running_server = Some(server);
                 }

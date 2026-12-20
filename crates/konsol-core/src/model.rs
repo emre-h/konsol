@@ -763,6 +763,9 @@ impl AgentAssignment {
     }
 
     pub fn to_task_role(&self) -> TaskRole {
+        if self.is_lead_like() {
+            return TaskRole::Integrator;
+        }
         match self {
             Self::Lead => TaskRole::Integrator,
             Self::Implementation | Self::Test => TaskRole::Implementer,
@@ -1156,6 +1159,10 @@ impl OrchestrationMode {
     }
 }
 
+fn default_orch_run_number() -> u32 {
+    1
+}
+
 /// A dedicated multi-agent Orchestration workspace (room/mission) with its own
 /// dashboard screen, live statistics, and configurable agent roster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1164,6 +1171,13 @@ pub struct Orchestration {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
+    /// Persistent team run counter: Run #1 is the initial goal; every
+    /// "+ Next Goal" advances it while keeping the same roster.
+    #[serde(default = "default_orch_run_number")]
+    pub run_number: u32,
+    /// Queued next goals (Backlog/Queue) for this room.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backlog: Vec<String>,
     pub cwd: String,
     pub created_at: String,
     #[serde(default)]
@@ -1211,7 +1225,9 @@ impl TaskRole {
         match self {
             Self::Explorer | Self::Reviewer => PermissionPolicy::ReadOnly,
             Self::Implementer => PermissionPolicy::AutoInWorktree,
-            Self::Integrator => PermissionPolicy::AskUser,
+            // Lead/Integrator must be able to delegate worktree-bound
+            // implementation to children without clamping them down to AskUser.
+            Self::Integrator => PermissionPolicy::AutoInWorktree,
         }
     }
 }

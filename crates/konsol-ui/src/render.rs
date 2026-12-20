@@ -562,8 +562,17 @@ fn render_toolbar(
     };
     let add_w = str_width(add_label) as u16;
     let add_x = edit_x.saturating_sub(add_w + 1);
-    let limit_x = add_x.saturating_sub(1);
-    if edit_w > 0 && edit_x > area.x + 8 {
+    let edit_visible = edit_w > 0 && edit_x > area.x + 8;
+    let add_visible = add_w > 0 && add_x > area.x + 8;
+    let controls_x = if add_visible {
+        add_x
+    } else if edit_visible {
+        edit_x
+    } else {
+        area.right()
+    };
+    let limit_x = controls_x.saturating_sub(1);
+    if edit_visible {
         let edit_y = area.y + area.height / 2;
         let edit_rect = Rect::new(edit_x, edit_y, edit_w, 1);
         let (bg, fg) = if toolbar.edit_mode {
@@ -583,7 +592,7 @@ fn render_toolbar(
         );
         hits.toolbar_hits.push((edit_rect, "@tb:edit".to_string()));
     }
-    if add_x > area.x + 8 {
+    if add_visible {
         let add_y = area.y + area.height / 2;
         let add_rect = Rect::new(add_x, add_y, add_w, 1);
         buf.set_style(
@@ -603,14 +612,27 @@ fn render_toolbar(
     }
 
     // Left-aligned scope chip: shows whether the ribbon is General or tied to
-    // a project. Clicking opens the scope/project picker overlay.
+    // a project. Clicking opens the scope/project picker overlay. It is
+    // truncated/hidden before it can overlap the + / ✎ controls on narrow
+    // terminals.
+    let scope_budget = limit_x.saturating_sub(area.x + 1) as usize;
     let scope_text = match toolbar.project_name {
-        Some(p) => format!(" ▸ Project: {} ", ellipsize(p, 22)),
-        None => " ▸ General ".to_string(),
+        Some(p) => {
+            let prefix = " ▸ Project: ";
+            let fixed = str_width(prefix) + 1;
+            if scope_budget >= fixed + 4 {
+                let label_budget = (scope_budget - fixed).min(22);
+                format!("{prefix}{} ", ellipsize(p, label_budget))
+            } else {
+                String::new()
+            }
+        }
+        None if scope_budget >= str_width(" ▸ General ") => " ▸ General ".to_string(),
+        None => String::new(),
     };
     let scope_w = str_width(&scope_text) as u16;
     let mut x = area.x + 1;
-    if scope_w > 0 && x + scope_w < area.right().saturating_sub(10) {
+    if scope_w > 0 && x.saturating_add(scope_w) <= limit_x {
         let scope_y = area.y + area.height / 2;
         let scope_rect = Rect::new(x, scope_y, scope_w, 1);
         buf.set_style(
@@ -729,7 +751,9 @@ fn render_toolbar(
                 .max(str_width(icon0))
                 .max(str_width(icon1))
                 .clamp(4, 20);
-            let tile_w = (content_w + 2) as u16;
+            // Reserve two trailing columns in edit mode so the × control
+            // lives on the label row without covering the 2-line icon art.
+            let tile_w = (content_w + 2 + if toolbar.edit_mode { 2 } else { 0 }) as u16;
             if x + tile_w > limit_x {
                 break;
             }
@@ -757,6 +781,11 @@ fn render_toolbar(
                 }
             };
             let tw = tile_w as usize;
+            let label_w = if toolbar.edit_mode {
+                tile_w.saturating_sub(2) as usize
+            } else {
+                tw
+            };
             if btn.icon.len() >= 2 {
                 buf.set_line(
                     x,
@@ -774,10 +803,10 @@ fn render_toolbar(
                     x,
                     area.y + 2,
                     &Line::from(Span::styled(
-                        center_text(btn.label, tw),
+                        center_text(btn.label, label_w),
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                     )),
-                    tile_w,
+                    label_w as u16,
                 );
             } else {
                 let top_glyph = if icon0.is_empty() { "·" } else { icon0 };
@@ -794,17 +823,18 @@ fn render_toolbar(
                     x,
                     area.y + 2,
                     &Line::from(Span::styled(
-                        center_text(btn.label, tw),
+                        center_text(btn.label, label_w),
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                     )),
-                    tile_w,
+                    label_w as u16,
                 );
             }
             if toolbar.edit_mode {
                 let close_x = x + tile_w.saturating_sub(2);
+                let close_y = area.y + 2;
                 buf.set_line(
                     close_x,
-                    area.y,
+                    close_y,
                     &Line::from(Span::styled(
                         "× ",
                         Style::new()
@@ -815,7 +845,7 @@ fn render_toolbar(
                     2.min(tile_w),
                 );
                 hits.toolbar_hits.push((
-                    Rect::new(close_x, area.y, 2.min(tile_w), 1),
+                    Rect::new(close_x, close_y, 2.min(tile_w), 1),
                     format!("@tb:del:{}:{}", btn.scope.as_str(), btn.id),
                 ));
             }
@@ -1498,27 +1528,75 @@ fn render_orchestration_screen(
     }
     rows.push(split_row(header_left, right_links, content_w));
 
-    // --- Row 2: Goal (or quiet clickable placeholder) ---
+    // --- Row 2: Goal with persistent Run #N badge + queued backlog ---
+    let run_badge = format!("Run #{}", orch.run_number.max(1));
     if let Some(goal) = orch.goal.filter(|g| !g.trim().is_empty()) {
-        for line in wrap_plain(goal, content_w.max(12)).into_iter().take(2) {
-            rows.push((
-                vec![HitSpan {
-                    text: line,
-                    style: Style::new().fg(theme.text),
-                    hit_id: Some("@orch:goal".into()),
-                }],
-                Some("@orch:goal".into()),
-            ));
+        for (i, line) in wrap_plain(goal, content_w.max(12))
+            .into_iter()
+            .take(2)
+            .enumerate()
+        {
+            let mut spans = Vec::new();
+            if i == 0 {
+                spans.push(HitSpan {
+                    text: format!("{run_badge}  "),
+                    style: Style::new()
+                        .bg(theme.surface_alt)
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                    hit_id: None,
+                });
+            }
+            spans.push(HitSpan {
+                text: line,
+                style: Style::new().fg(theme.text),
+                hit_id: Some("@orch:goal".into()),
+            });
+            rows.push((spans, Some("@orch:goal".into())));
         }
     } else {
         rows.push((
             vec![HitSpan {
-                text: "+ Set orchestration goal (g)".into(),
+                text: format!("{run_badge}  + Set orchestration goal (g)"),
                 style: Style::new().fg(theme.dim),
                 hit_id: Some("@orch:goal".into()),
             }],
             Some("@orch:goal".into()),
         ));
+    }
+    if !orch.backlog.is_empty() {
+        rows.push((
+            vec![HitSpan {
+                text: format!("Backlog ({} queued):", orch.backlog.len()),
+                style: Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+                hit_id: Some("@orch:start-next".into()),
+            }],
+            Some("@orch:start-next".into()),
+        ));
+        for (i, goal) in orch.backlog.iter().take(3).enumerate() {
+            rows.push((
+                vec![HitSpan {
+                    text: format!(
+                        "  {}. {}",
+                        i + 1,
+                        ellipsize(goal, content_w.saturating_sub(8))
+                    ),
+                    style: Style::new().fg(theme.muted),
+                    hit_id: Some("@orch:start-next".into()),
+                }],
+                Some("@orch:start-next".into()),
+            ));
+        }
+        if orch.backlog.len() > 3 {
+            rows.push((
+                vec![HitSpan {
+                    text: format!("  … +{} more queued", orch.backlog.len() - 3),
+                    style: Style::new().fg(theme.dim),
+                    hit_id: Some("@orch:start-next".into()),
+                }],
+                Some("@orch:start-next".into()),
+            ));
+        }
     }
     rows.push(empty_row());
 
@@ -1714,7 +1792,36 @@ fn render_orchestration_screen(
             },
             hit_id: Some("@orch:stop-all".into()),
         },
+        HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        },
+        HitSpan {
+            text: " + Next Goal ".into(),
+            style: Style::new()
+                .bg(theme.surface_alt)
+                .fg(theme.info)
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@orch:next-goal".into()),
+        },
     ];
+    let mut action_left = action_left;
+    if !orch.backlog.is_empty() {
+        action_left.push(HitSpan {
+            text: "  ".into(),
+            style: Style::default(),
+            hit_id: None,
+        });
+        action_left.push(HitSpan {
+            text: " Start Next ".into(),
+            style: Style::new()
+                .bg(theme.accent)
+                .fg(theme.terminal_bg)
+                .add_modifier(Modifier::BOLD),
+            hit_id: Some("@orch:start-next".into()),
+        });
+    }
     let mut secondary_right: Vec<HitSpan> = Vec::new();
     let mut push_sec = |text: String, color: ratatui::style::Color| {
         if !secondary_right.is_empty() {
@@ -3272,6 +3379,118 @@ fn render_overlay(
             ];
             ("Edit Orchestration Goal", 72, lines)
         }
+        OverlayModel::OrchAddGoal {
+            orch_name,
+            value,
+            cursor,
+        } => {
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Queue next goal for ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        (*orch_name).to_string(),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(":", Style::new().fg(theme.muted)),
+                ]),
+                Line::default(),
+                dialog_input_line(value, *cursor, theme),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled(
+                        "  Add Goal  ",
+                        Style::new()
+                            .bg(theme.accent)
+                            .fg(theme.terminal_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("    ", Style::new()),
+                    Span::styled(
+                        "  Cancel  ",
+                        Style::new().bg(theme.surface_alt).fg(theme.muted),
+                    ),
+                ]),
+                Line::default(),
+                plain_line(
+                    "Enter add to backlog · Esc cancel",
+                    Style::new().fg(theme.dim),
+                ),
+            ];
+            ("Add Next Goal", 76, lines)
+        }
+        OverlayModel::OrchNextGoal {
+            orch_name,
+            goal,
+            summary,
+            backlog_len,
+            selected,
+        } => {
+            let opts = [
+                (
+                    "Fresh team + summary",
+                    "relaunch roster with clean context using previous summary",
+                ),
+                ("Keep Lead", "send next goal as follow-up to the live team"),
+                ("Cancel", "stay on the current goal"),
+            ];
+            let first_summary = summary.lines().next().unwrap_or("").trim();
+            let summary_text = if first_summary.is_empty() {
+                "(no previous results yet)".to_string()
+            } else {
+                ellipsize(first_summary, 68)
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Start next goal for ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        (*orch_name).to_string(),
+                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  ({backlog_len} queued)"),
+                        Style::new().fg(theme.dim),
+                    ),
+                ]),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Goal: ", Style::new().fg(theme.muted)),
+                    Span::styled(
+                        ellipsize(goal, 68),
+                        Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Summary: ", Style::new().fg(theme.muted)),
+                    Span::styled(summary_text, Style::new().fg(theme.dim)),
+                ]),
+                Line::default(),
+            ];
+            for (i, (label, desc)) in opts.iter().enumerate() {
+                let is_sel = i == *selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{marker}{label}"),
+                        if is_sel {
+                            Style::new()
+                                .bg(theme.selection_bg)
+                                .fg(theme.selection_fg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)
+                        },
+                    ),
+                    Span::styled(format!("  — {desc}"), Style::new().fg(theme.dim)),
+                ]));
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓ choose · Enter start · Esc cancel",
+                Style::new().fg(theme.dim),
+            ));
+            ("Next Goal · Run", 80, lines)
+        }
         OverlayModel::ConfirmDeleteOrchestration {
             orch_name,
             cwd,
@@ -3639,7 +3858,7 @@ fn render_overlay(
                 ),
                 Span::styled(
                     if *auto_mode {
-                        "[x] ON  — approve permissions automatically (no prompts; ReadOnly stays read-only)"
+                        "[x] ON  — auto-approve normal work; ask on home/root delete, push/prod; ReadOnly stays read-only"
                     } else {
                         "[ ] OFF — ask user when policy requires approval"
                     },
@@ -3993,6 +4212,14 @@ fn render_overlay(
             ("All Projects", 80, lines)
         }
         OverlayModel::ToolbarScopePicker { selected, items } => {
+            let max_visible = 10usize;
+            let sel = (*selected).min(items.len().saturating_sub(1));
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(items.len());
             let mut lines = vec![
                 plain_line(
                     "Choose which Action Bar scope to view and customize:",
@@ -4000,8 +4227,9 @@ fn render_overlay(
                 ),
                 Line::default(),
             ];
-            for (i, item) in items.iter().enumerate() {
-                let is_sel = i == *selected;
+            for (vi, item) in items[win_start..win_end].iter().enumerate() {
+                let idx = win_start + vi;
+                let is_sel = idx == *selected;
                 let marker = if is_sel { "▸ " } else { "  " };
                 let active_mark = if item.active { "  (current)" } else { "" };
                 lines.push(Line::from(vec![
@@ -4021,6 +4249,17 @@ fn render_overlay(
                         Style::new().fg(theme.dim),
                     ),
                 ]));
+            }
+            if items.len() > max_visible {
+                lines.push(plain_line(
+                    format!(
+                        "Showing {}-{} of {} scopes",
+                        win_start + 1,
+                        win_end,
+                        items.len()
+                    ),
+                    Style::new().fg(theme.dim),
+                ));
             }
             lines.push(Line::default());
             lines.push(plain_line(
@@ -4341,6 +4580,35 @@ fn render_overlay(
                 }
             }
         }
+        OverlayModel::OrchAddGoal { .. } => {
+            // Action buttons live on body row 4: "  Add Goal  " (12) + 4 gap + "  Cancel  " (10)
+            let row = 4u16;
+            if row < padded.height {
+                if 12 <= padded.width {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, 12, 1),
+                        "@orch-goal:save".into(),
+                    ));
+                }
+                if 16 + 10 <= padded.width {
+                    overlay_hits.push((
+                        Rect::new(padded.x + 16, padded.y + row, 10, 1),
+                        "@orch-goal:cancel".into(),
+                    ));
+                }
+            }
+        }
+        OverlayModel::OrchNextGoal { .. } => {
+            for i in 0..3u16 {
+                let row = 6 + i;
+                if row < padded.height {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        format!("@orch-next:{i}"),
+                    ));
+                }
+            }
+        }
         OverlayModel::ConfirmDeleteOrchestration { error, .. } => {
             // Button line is at index 9 (or 10 when an error line is shown):
             // "      " (6) + "  Delete  " (10) + "    " (4) + "  Cancel  " (10).
@@ -4546,13 +4814,21 @@ fn render_overlay(
                 ));
             }
         }
-        OverlayModel::ToolbarScopePicker { items, .. } => {
-            for i in 0..items.len() {
-                let row = (2 + i) as u16;
+        OverlayModel::ToolbarScopePicker { selected, items } => {
+            let max_visible = 10usize;
+            let sel = (*selected).min(items.len().saturating_sub(1));
+            let win_start = if sel >= max_visible {
+                sel + 1 - max_visible
+            } else {
+                0
+            };
+            let win_end = (win_start + max_visible).min(items.len());
+            for (vi, idx) in (win_start..win_end).enumerate() {
+                let row = (2 + vi) as u16;
                 if row < padded.height {
                     overlay_hits.push((
                         Rect::new(padded.x, padded.y + row, padded.width, 1),
-                        format!("@tbscope:{i}"),
+                        format!("@tbscope:{idx}"),
                     ));
                 }
             }
@@ -4834,7 +5110,11 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
         ),
         (
             "Action bar ✎",
-            "Edit mode: drag reorder · × delete · click edit · Esc exit · ▸ scope switches General/project",
+            "Edit mode: drag reorder · × delete · click edit · Esc exit · click outside exits · ▸ scope switches General/project",
+        ),
+        (
+            "Orchestration",
+            "N queue next goal · G start next (Fresh+Summary / Keep Lead) · buttons also clickable",
         ),
         ("SIDEBARS", ""),
         ("↑↓ or j k · Enter", "Select and open a tab, task or action"),

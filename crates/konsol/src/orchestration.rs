@@ -8,8 +8,8 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
     AgentAssignment, AgentColor, AgentMessage, AppCommand, EffortLevel, Focus, Orchestration,
-    OrchestrationAgent, OrchestrationBinding, OrchestrationMode, RuntimeKind, TaskSpec, TaskStatus,
-    Tone, display_path,
+    OrchestrationAgent, OrchestrationBinding, OrchestrationMode, RuntimeKind, SendMode, TaskSpec,
+    TaskStatus, Tone, clamp_text, display_path,
 };
 use konsol_ui::model::{
     CommsAgentSummary, CommsFilter, CommsMessageView, DelegatedTaskView, NavOrch, NavOrchAgent,
@@ -42,6 +42,8 @@ impl App {
             id: id.clone(),
             name: name.clone(),
             goal: goal.filter(|g| !g.trim().is_empty()),
+            run_number: 1,
+            backlog: Vec::new(),
             cwd: cwd_str.clone(),
             created_at: clock_now(),
             created_epoch_secs: chrono::Utc::now().timestamp(),
@@ -450,6 +452,8 @@ impl App {
         if self.orchestrations.iter().any(|o| o.id == orch_id) {
             self.active_project = None;
             self.active_orchestration = Some(orch_id.to_string());
+            self.toolbar_general = false;
+            self.toolbar_scope_project = None;
             self.focus = Focus::Center;
         }
     }
@@ -481,7 +485,7 @@ impl App {
         let has_lead = self.orchestrations[idx]
             .agents
             .iter()
-            .any(|a| matches!(a.assignment, AgentAssignment::Lead));
+            .any(|a| a.assignment.is_lead_like());
         let default_assignment = if mode == OrchestrationMode::LeadDriven {
             if !has_lead {
                 AgentAssignment::Lead
@@ -977,6 +981,12 @@ impl App {
 
         let orch_name = self.orchestrations[oidx].name.clone();
         let orch_goal = self.orchestrations[oidx].goal.clone();
+        let orch_run_number = self.orchestrations[oidx].run_number;
+        let orch_prev_summary = self
+            .orch_previous_summary
+            .get(orch_id)
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
         let orch_cwd = self.orchestrations[oidx].cwd.clone();
         if !Path::new(&orch_cwd).is_dir() {
             self.toast(
@@ -999,7 +1009,7 @@ impl App {
         };
 
         let mode = self.orchestrations[oidx].mode;
-        let is_lead = matches!(member.assignment, AgentAssignment::Lead);
+        let is_lead = member.assignment.is_lead_like();
         // Always share the live Team Roster with EVERY orchestration agent so
         // teammates know who else is working alongside them and can communicate
         // directly over Konsol MCP (`message_send` / `message_inbox`).
@@ -1033,12 +1043,12 @@ impl App {
                 "(No goal was set yet — ask the user what outcome they want before delegating.)"
                     .to_string()
             });
-        let prompt = if mode == OrchestrationMode::LeadDriven && is_lead {
+        let mut prompt = if mode == OrchestrationMode::LeadDriven && is_lead {
             // Lead-driven prompt: the Lead plans, delegates dynamically
             // with delegate_task, collects results, reviews/tests and integrates.
             let presets = self.orchestration_agents().join(", ");
             let mut p = format!(
-                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: Lead-driven (autonomous delegation)\nTask & Role: Lead / Manager\n\n{}\n\nOrchestration Goal:\n{goal_text}\n\nWorkspace: {orch_cwd}\n\nYou are the Lead agent of this room. You own the goal and coordinate everything through Konsol MCP tools. Split the work, delegate to child agents with `delegate_task`, collect their results, review/test, and integrate.\n\nLead-driven workflow:\n1. Plan: break the goal into independent workstreams. Delegate implementation to child agents instead of writing all code yourself.\n2. Delegate: call `delegate_task` with `title`, `prompt`, `agent` (one of: {presets}), and optionally `worktree: true` (isolated git branch), `role` (explorer|implementer|reviewer|integrator), `model`, `effort`, `runtime`.\n   - `wait: true` blocks until the child finishes (or times out) and returns its result inline.\n   - `wait: false` starts parallel work in the background: you will be woken automatically with the child's result when it finishes, and the result also lands in your `message_inbox`.\n3. Specialists: pick the best provider/model per job with `agent: <preset>`; you may also reuse the room's configured specialists from the Team Roster below. Stopped/not-started roster specialists are not auto-launched — call `orchestration_start_agent` (omit `agent` to start every stopped specialist, or pass an agent id / preset / role title) to bring them up when the work needs them.\n4. Review & test: after implementation children finish, delegate review and/or test jobs to separate child agents (`role: reviewer` / `implementer`), giving them the branch/worktree path to inspect. Check `git_diff {{ \"task\": \"<child-id>\" }}` yourself before integrating.\n5. Integrate: merge verified child branches with `worktree_merge {{ \"task\": \"<child-id>\", \"squash\": false, \"remove_after\": false }}` only after review/tests pass; keep the user's main checkout clean.\n6. Communicate: use `message_send` (to a child task_id, or `to: \"{orch_id}\"` for a room broadcast) and `message_inbox`; use `task_send` with `mode: auto|steer|queue` for follow-ups. The user watches this traffic live in Agent Comms.\n7. Approvals: you cannot approve permission requests yourself — ask the user. Children never exceed your permission level.\n8. Report: use `notify` for milestones and call `task_complete` when the goal is achieved (concise summary, files_changed, verification, risks, followups).",
+                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: Lead-driven (autonomous delegation)\nRun #{orch_run_number}\nTask & Role: Lead / Manager\n\n{}\n\nOrchestration Goal:\n{goal_text}\n\nWorkspace: {orch_cwd}\n\nYou are the Lead agent of this room. You own the goal and coordinate everything through Konsol MCP tools. Split the work, delegate to child agents with `delegate_task`, collect their results, review/test, and integrate.\n\nLead-driven workflow:\n1. Plan: break the goal into independent workstreams. Delegate implementation to child agents instead of writing all code yourself.\n2. Delegate: call `delegate_task` with `title`, `prompt`, `agent` (one of: {presets}), and optionally `worktree: true` (isolated git branch), `role` (explorer|implementer|reviewer|integrator), `model`, `effort`, `runtime`.\n   - `wait: true` blocks until the child finishes (or times out) and returns its result inline.\n   - `wait: false` starts parallel work in the background: you will be woken automatically with the child's result when it finishes, and the result also lands in your `message_inbox`.\n3. Specialists: pick the best provider/model per job with `agent: <preset>`; you may also reuse the room's configured specialists from the Team Roster below. Stopped/not-started roster specialists are not auto-launched — call `orchestration_start_agent` (omit `agent` to start every stopped specialist, or pass an agent id / preset / role title) to bring them up when the work needs them.\n4. Review & test: after implementation children finish, delegate review and/or test jobs to separate child agents (`role: reviewer` / `implementer`), giving them the branch/worktree path to inspect. Check `git_diff {{ \"task\": \"<child-id>\" }}` yourself before integrating.\n5. Integrate: merge verified child branches with `worktree_merge {{ \"task\": \"<child-id>\", \"squash\": false, \"remove_after\": false }}` only after review/tests pass; keep the user's main checkout clean.\n6. Communicate: use `message_send` (to a child task_id, or `to: \"{orch_id}\"` for a room broadcast) and `message_inbox`; use `task_send` with `mode: auto|steer|queue` for follow-ups. The user watches this traffic live in Agent Comms.\n7. Approvals: you cannot approve permission requests yourself — ask the user. Children never exceed your permission level.\n8. Report: use `notify` for milestones and call `task_complete` when the goal is achieved (concise summary, files_changed, verification, risks, followups).",
                 member.assignment.instructions()
             );
             if !teammates.is_empty() {
@@ -1054,7 +1064,7 @@ impl App {
             p
         } else {
             let mut prompt = format!(
-                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: {}\nTask & Role: {}\n\n{}",
+                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: {}\nRun #{orch_run_number}\nTask & Role: {}\n\n{}",
                 mode.label(),
                 member.assignment.title(),
                 member.assignment.instructions()
@@ -1083,6 +1093,11 @@ impl App {
             }
             prompt
         };
+        if let Some(summary) = orch_prev_summary.as_deref() {
+            prompt.push_str(&format!(
+                "\n\nPrevious Run Summary (continuity from the previous goal):\n{summary}"
+            ));
+        }
         let title = format!("{} · {}", member.agent, member.assignment.title());
         let spec = TaskSpec {
             title,
@@ -1352,6 +1367,271 @@ impl App {
         }
     }
 
+    /// Open the "+ Next Goal" backlog input for a room.
+    pub fn open_orch_next_goal_input(&mut self, orch_id: &str) {
+        if !self.orchestrations.iter().any(|o| o.id == orch_id) {
+            return;
+        }
+        self.overlay = Some(Overlay::OrchAddGoal {
+            orch_id: orch_id.to_string(),
+            value: String::new(),
+            cursor: 0,
+        });
+    }
+
+    /// Append a goal to the room's Backlog/Queue (persisted).
+    pub fn add_orch_backlog_goal(&mut self, orch_id: &str, goal: &str) {
+        let trimmed = goal.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (orch_name, count) = {
+            let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
+                return;
+            };
+            orch.backlog.push(trimmed.to_string());
+            (orch.name.clone(), orch.backlog.len())
+        };
+        self.log_activity(
+            "orchestration",
+            format!("Queued next goal for '{orch_name}' ({count} in backlog)"),
+            Tone::Info,
+            None,
+            None,
+        );
+        self.toast(
+            format!("Added next goal to backlog ({count} queued)"),
+            Tone::Success,
+        );
+        self.persist_state_now(
+            Some("orch_goal_queued"),
+            Some(json!({"orch_id": orch_id, "goal": trimmed})),
+        );
+    }
+
+    /// Build a compact handoff summary of previous run results for the next goal.
+    pub fn orchestration_run_summary(&self, orch_id: &str) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for (tid, depth) in self.room_task_closure(orch_id) {
+            let Some(task) = self.tasks.iter().find(|t| t.id == tid) else {
+                continue;
+            };
+            let verify = match &task.verification {
+                Some(v) if v.passed => " · verify passed",
+                Some(_) => " · verify failed",
+                None => "",
+            };
+            if let Some(c) = &task.completion {
+                let summary = c.summary.trim();
+                if !summary.is_empty() {
+                    lines.push(format!(
+                        "- {} [{}]{}: {}",
+                        task.title,
+                        task.status.label(),
+                        verify,
+                        clamp_text(summary, 220)
+                    ));
+                    continue;
+                }
+            }
+            if depth == 0 || task.status.is_terminal() {
+                lines.push(format!(
+                    "- {} [{}]{}",
+                    task.title,
+                    task.status.label(),
+                    verify
+                ));
+            }
+        }
+        if lines.len() > 8 {
+            lines = lines.split_off(lines.len() - 8);
+        }
+        lines.join("\n")
+    }
+
+    /// Open the Start Next Goal mode chooser (Fresh+Summary vs Keep Lead).
+    pub fn open_orch_start_next_dialog(&mut self, orch_id: &str) {
+        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+            return;
+        };
+        if orch.backlog.is_empty() {
+            self.toast(
+                "Backlog is empty — add a next goal first (+ Next Goal)",
+                Tone::Info,
+            );
+            return;
+        }
+        self.overlay = Some(Overlay::OrchNextGoal {
+            orch_id: orch_id.to_string(),
+            selected: 0,
+        });
+    }
+
+    /// Advance the room's persistent team to its next queued goal (Run #N+1).
+    pub fn start_next_orch_goal(&mut self, orch_id: &str, keep_lead: bool) {
+        let Some(idx) = self.orchestrations.iter().position(|o| o.id == orch_id) else {
+            return;
+        };
+        if self.orchestrations[idx].backlog.is_empty() {
+            self.toast(
+                "Backlog is empty — add a next goal first (+ Next Goal)",
+                Tone::Info,
+            );
+            return;
+        }
+        let next_goal = self.orchestrations[idx].backlog.remove(0);
+        self.orchestrations[idx].run_number =
+            self.orchestrations[idx].run_number.saturating_add(1).max(1);
+        let run = self.orchestrations[idx].run_number;
+        let previous_goal = self.orchestrations[idx].goal.clone();
+        self.orchestrations[idx].goal = Some(next_goal.clone());
+        let summary = self.orchestration_run_summary(orch_id);
+
+        if keep_lead {
+            let lead_task = self.orchestrations[idx]
+                .agents
+                .iter()
+                .find(|a| a.assignment.is_lead_like())
+                .and_then(|a| a.task_id.clone());
+            let any_task = self.orchestrations[idx]
+                .agents
+                .iter()
+                .find_map(|a| a.task_id.clone());
+            let target_task = lead_task.or(any_task).filter(|tid| {
+                self.tasks.iter().find(|t| t.id == *tid).is_some_and(|t| {
+                    t.status != TaskStatus::Cancelled
+                        && t.tab_id.as_deref().is_some_and(|tab_id| {
+                            self.tabs
+                                .iter()
+                                .any(|tb| tb.id == tab_id && tb.terminal.is_alive())
+                        })
+                })
+            });
+            let mut msg = format!(
+                "[Next Goal · Run #{run}] {next_goal}\n\nContinue with the same team and live context."
+            );
+            if let Some(prev) = previous_goal.as_deref().filter(|g| !g.trim().is_empty()) {
+                msg.push_str(&format!(
+                    "\n\nPrevious goal (Run #{prev_run}): {prev}",
+                    prev_run = run.saturating_sub(1)
+                ));
+            }
+            if !summary.is_empty() {
+                msg.push_str(&format!("\n\nPrevious run summary:\n{summary}"));
+            }
+            if let Some(tid) = target_task {
+                self.pending_commands.push(AppCommand::TaskSend {
+                    task: tid,
+                    text: msg,
+                    submit: true,
+                    mode: SendMode::Auto,
+                });
+                self.log_activity(
+                    "orchestration",
+                    format!(
+                        "Run #{run} goal sent to live team: {}",
+                        clamp_text(&next_goal, 80)
+                    ),
+                    Tone::Accent,
+                    None,
+                    None,
+                );
+                self.toast(
+                    format!("Run #{run} started with live team (Keep Lead)"),
+                    Tone::Success,
+                );
+            } else {
+                // No live team to continue: clear stale links so Start launches
+                // fresh agents with the new goal + previous summary.
+                if let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) {
+                    for member in &mut orch.agents {
+                        let alive = member.tab_id.as_deref().is_some_and(|tab| {
+                            self.tabs
+                                .iter()
+                                .any(|tb| tb.id == tab && tb.terminal.is_alive())
+                        });
+                        if !alive {
+                            member.task_id = None;
+                            member.tab_id = None;
+                        }
+                    }
+                }
+                self.orch_previous_summary
+                    .insert(orch_id.to_string(), summary);
+                self.start_all_orch_agents(orch_id);
+                self.toast(
+                    format!("Run #{run} started — no live lead found, launching team"),
+                    Tone::Info,
+                );
+            }
+        } else {
+            // Fresh context: cancel room tasks, close roster tabs, then relaunch
+            // the same roster with the previous-run summary injected.
+            let room_tasks: Vec<String> = self
+                .room_task_closure(orch_id)
+                .into_iter()
+                .map(|(tid, _)| tid)
+                .collect();
+            for tid in room_tasks {
+                if self
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == tid && !t.status.is_terminal())
+                {
+                    self.pending_commands.push(AppCommand::TaskCancel {
+                        task: tid,
+                        close_tab: false,
+                        cascade: true,
+                    });
+                }
+            }
+            let tab_ids: Vec<String> = self.orchestrations[idx]
+                .agents
+                .iter()
+                .filter_map(|a| a.tab_id.clone())
+                .collect();
+            for tid in tab_ids {
+                if let Some(ti) = self.tabs.iter().position(|t| t.id == tid) {
+                    let _ = self.close_tab(ti);
+                }
+            }
+            if let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) {
+                for member in &mut orch.agents {
+                    member.task_id = None;
+                    member.tab_id = None;
+                }
+            }
+            self.orch_previous_summary
+                .insert(orch_id.to_string(), summary);
+            self.start_all_orch_agents(orch_id);
+            self.log_activity(
+                "orchestration",
+                format!(
+                    "Run #{run} started fresh with summary: {}",
+                    clamp_text(&next_goal, 80)
+                ),
+                Tone::Accent,
+                None,
+                None,
+            );
+            self.toast(
+                format!("Run #{run} started with fresh team + summary"),
+                Tone::Success,
+            );
+        }
+        let name = self.orchestrations[idx].name.clone();
+        self.persist_state_now(
+            Some("orch_next_goal_started"),
+            Some(json!({
+                "orch_id": orch_id,
+                "name": name,
+                "run": run,
+                "goal": next_goal,
+                "keep_lead": keep_lead,
+            })),
+        );
+    }
+
     /// Handle keyboard shortcuts when the center pane displays an Orchestration screen.
     pub fn handle_orchestration_key(&mut self, key: KeyEvent) {
         let Some(orch_id) = self.active_orchestration.clone() else {
@@ -1423,6 +1703,8 @@ impl App {
                     cursor,
                 });
             }
+            KeyCode::Char('N') => self.open_orch_next_goal_input(&orch_id),
+            KeyCode::Char('G') => self.open_orch_start_next_dialog(&orch_id),
             KeyCode::Char('s') => self.start_all_orch_agents(&orch_id),
             KeyCode::Char('S') => self.stop_all_orch_agents(&orch_id),
             KeyCode::Char('c') => self.open_orch_shell(&orch_id),
@@ -1875,6 +2157,14 @@ impl App {
                 });
                 true
             }
+            "@orch:next-goal" => {
+                self.open_orch_next_goal_input(&orch_id);
+                true
+            }
+            "@orch:start-next" => {
+                self.open_orch_start_next_dialog(&orch_id);
+                true
+            }
             "@orch:shell" => {
                 self.open_orch_shell(&orch_id);
                 true
@@ -2110,10 +2400,7 @@ impl App {
             }
         }
         let member_task_ids: Vec<&str> = room_task_ids.clone();
-        let has_lead = orch
-            .agents
-            .iter()
-            .any(|a| matches!(a.assignment, AgentAssignment::Lead));
+        let has_lead = orch.agents.iter().any(|a| a.assignment.is_lead_like());
         let member_ids: Vec<&str> = orch.agents.iter().map(|a| a.id.as_str()).collect();
         let mut cards = Vec::with_capacity(orch.agents.len());
 
@@ -2360,6 +2647,8 @@ impl App {
             id: orch.id.as_str(),
             name: orch.name.as_str(),
             goal: orch.goal.as_deref(),
+            run_number: orch.run_number.max(1),
+            backlog: orch.backlog.iter().map(String::as_str).collect(),
             cwd: cwd_storage.as_str(),
             in_git_repo,
             mode: orch.mode,

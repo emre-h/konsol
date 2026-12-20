@@ -491,7 +491,41 @@ pub fn upsert_antigravity_mcp_config(path: &Path, mcp_url: &str) -> std::io::Res
     let tmp = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(&root).unwrap_or_default();
     std::fs::write(&tmp, serialized)?;
-    std::fs::rename(&tmp, path)?;
+    let _ = std::fs::rename(&tmp, path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Remove Konsol's `konsol` MCP entry from Antigravity's shared
+/// `mcp_config.json` while preserving every other user-configured server.
+pub fn remove_antigravity_mcp_config(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut root: Value = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    if servers.remove("konsol").is_none() {
+        return Ok(());
+    }
+    let tmp = path.with_extension("json.tmp");
+    let serialized = serde_json::to_string_pretty(&root).unwrap_or_default();
+    std::fs::write(&tmp, serialized)?;
+    let _ = std::fs::rename(&tmp, path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 
@@ -574,5 +608,19 @@ mod tests {
             val["mcpServers"]["konsol"]["url"],
             "http://127.0.0.1:7777/mcp"
         );
+    }
+    #[test]
+    fn removes_antigravity_mcp_config_entry_preserving_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mcp_config.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"other":{"command":"echo"},"konsol":{"url":"http://x/mcp?task=t&token=dead"}}}"#,
+        )
+        .unwrap();
+        remove_antigravity_mcp_config(&path).unwrap();
+        let val: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(val["mcpServers"].get("konsol").is_none());
+        assert_eq!(val["mcpServers"]["other"]["command"], "echo");
     }
 }

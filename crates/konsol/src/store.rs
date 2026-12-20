@@ -539,6 +539,8 @@ mod tests {
             id: "orch-3".into(),
             name: "Spacecraft".into(),
             goal: Some("Launch telemetry".into()),
+            run_number: 1,
+            backlog: Vec::new(),
             cwd: "/tmp/spacecraft".into(),
             created_at: "10:00:00".into(),
             created_epoch_secs: 1_700_000_000,

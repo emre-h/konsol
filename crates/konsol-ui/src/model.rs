@@ -218,6 +218,8 @@ pub struct OrchestrationView<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub goal: Option<&'a str>,
+    pub run_number: u32,
+    pub backlog: Vec<&'a str>,
     pub cwd: &'a str,
     pub in_git_repo: bool,
     pub mode: OrchestrationMode,
@@ -450,6 +452,18 @@ pub enum OverlayModel<'a> {
         orch_name: &'a str,
         value: &'a str,
         cursor: usize,
+    },
+    OrchAddGoal {
+        orch_name: &'a str,
+        value: &'a str,
+        cursor: usize,
+    },
+    OrchNextGoal {
+        orch_name: &'a str,
+        goal: &'a str,
+        summary: &'a str,
+        backlog_len: usize,
+        selected: usize,
     },
     ConfirmDeleteOrchestration {
         orch_name: &'a str,
