@@ -169,6 +169,9 @@ pub struct Tab {
     pub left: Panel,
     pub right: Panel,
     pub scrollback: usize,
+    /// True once the child shell reported its cwd via OSC 7; suppresses the
+    /// parent-PID lsof fallback (which conflicts inside subshells/ssh).
+    pub cwd_from_osc7: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +329,9 @@ pub enum Overlay {
         command_cursor: usize,
         tone: Tone,
         active_field: usize,
+        /// Original action when editing an existing button; preserved by the
+        /// editor instead of converting every button into a RunCommand.
+        original_action: Option<ActionSpec>,
         error: Option<String>,
     },
     ConfirmQuit {
@@ -437,6 +443,7 @@ enum OverlayAction {
         icon_input: String,
         command: String,
         tone: Tone,
+        original_action: Option<ActionSpec>,
     },
     ConfirmQuit,
 }
@@ -467,6 +474,10 @@ pub struct App {
     pub orch_comms_composing: HashMap<String, bool>,
     pub orch_comms_filter: HashMap<String, CommsFilter>,
     pub orch_scroll: HashMap<String, usize>,
+    /// Short-lived caches to avoid disk I/O on every rendered frame.
+    pub canonical_cache: std::cell::RefCell<HashMap<String, String>>,
+    pub git_branch_cache: std::cell::RefCell<HashMap<String, (Option<String>, Instant)>>,
+    pub git_repo_cache: std::cell::RefCell<HashMap<String, (bool, Instant)>>,
     pub discovered_models: HashMap<String, (Vec<String>, String)>,
     pub discovering_models: HashSet<String>,
     pub last_center_size: (u16, u16),
@@ -547,6 +558,9 @@ impl App {
             orch_comms_composing: HashMap::new(),
             orch_comms_filter: HashMap::new(),
             orch_scroll: HashMap::new(),
+            canonical_cache: std::cell::RefCell::new(HashMap::new()),
+            git_branch_cache: std::cell::RefCell::new(HashMap::new()),
+            git_repo_cache: std::cell::RefCell::new(HashMap::new()),
             discovered_models: HashMap::new(),
             discovering_models: HashSet::new(),
             last_center_size: (40, 100),
@@ -921,8 +935,20 @@ impl App {
     }
 
     pub fn in_git_repo(&self, path: &Path) -> bool {
-        path.ancestors()
-            .any(|ancestor| ancestor.join(".git").exists())
+        const TTL: Duration = Duration::from_secs(5);
+        let key = path.to_string_lossy().into_owned();
+        if let Some((val, at)) = self.git_repo_cache.borrow().get(&key)
+            && at.elapsed() < TTL
+        {
+            return *val;
+        }
+        let val = path
+            .ancestors()
+            .any(|ancestor| ancestor.join(".git").exists());
+        self.git_repo_cache
+            .borrow_mut()
+            .insert(key, (val, Instant::now()));
+        val
     }
 
     fn active_workspace(&self) -> PathBuf {
@@ -1100,11 +1126,9 @@ impl App {
     }
 
     pub fn resolve_cwd(&self, input: Option<&str>) -> Result<PathBuf, CommandError> {
-        let base = self
-            .tabs
-            .get(self.active)
-            .map(|t| t.workspace.clone())
-            .unwrap_or_else(|| self.cwd.clone());
+        // Prefer the active Project/Orchestration workspace; fall back to the
+        // active tab or launch directory.
+        let base = self.active_workspace();
         let path = match input {
             None => base,
             Some(raw) => {
@@ -1576,6 +1600,7 @@ impl App {
             left,
             right,
             scrollback: 0,
+            cwd_from_osc7: false,
         };
         let idx = self.tabs.len();
         let was_empty = self.tabs.is_empty();
@@ -1585,6 +1610,7 @@ impl App {
             self.panel_selected = [None, None];
             if activate {
                 self.active_orchestration = None;
+                self.active_project = None;
             }
         }
         self.log_activity(
@@ -3432,6 +3458,7 @@ impl App {
             TerminalEvent::Output { .. } => {}
             TerminalEvent::CwdChanged { terminal_id, cwd } => {
                 if let Some(idx) = self.tabs.iter().position(|t| t.terminal.id == terminal_id) {
+                    self.tabs[idx].cwd_from_osc7 = true;
                     self.apply_tab_cwd(idx, cwd);
                 }
             }
@@ -3724,23 +3751,26 @@ impl App {
             self.persist_state_now(None, None);
         }
         #[cfg(not(test))]
-        if self.last_cwd_poll.elapsed() >= Duration::from_millis(1500) {
+        if self.last_cwd_poll.elapsed() >= Duration::from_secs(4) {
             self.last_cwd_poll = Instant::now();
-            for tab in &self.tabs {
-                if tab.terminal.task_id.is_none()
-                    && !tab.custom_title
-                    && let Some(handle) = &tab.terminal.handle
-                    && handle.is_alive()
-                    && let Some(pid) = handle.pid()
-                {
-                    let tab_id = tab.id.clone();
-                    let tx = self.signal_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if let Some(cwd) = konsol_term::process_cwd(pid) {
-                            let _ = tx.send(AppSignal::ShellCwdUpdated { tab_id, cwd });
-                        }
-                    });
-                }
+            // Only poll the visible shell tab, and skip it once the shell has
+            // reported its cwd via OSC 7 (lsof on the parent PID conflicts with
+            // subshell/ssh OSC 7 updates and caused title flicker).
+            if let Some(tab) = self.tabs.get(self.active)
+                && !tab.cwd_from_osc7
+                && tab.terminal.task_id.is_none()
+                && !tab.custom_title
+                && let Some(handle) = &tab.terminal.handle
+                && handle.is_alive()
+                && let Some(pid) = handle.pid()
+            {
+                let tab_id = tab.id.clone();
+                let tx = self.signal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(cwd) = konsol_term::process_cwd(pid) {
+                        let _ = tx.send(AppSignal::ShellCwdUpdated { tab_id, cwd });
+                    }
+                });
             }
         }
         changed
@@ -4839,6 +4869,9 @@ impl App {
                         | KeyCode::End
                         | KeyCode::Delete => {
                             text_input::apply_nav(key.code, filter, filter_cursor);
+                            if key.code == KeyCode::Delete {
+                                *selected = 0;
+                            }
                         }
                         KeyCode::Char(c) if !ctrl && !alt => {
                             text_input::insert_char(filter, filter_cursor, c, 80);
@@ -5354,6 +5387,9 @@ impl App {
                     | KeyCode::End
                     | KeyCode::Delete => {
                         text_input::apply_nav(key.code, filter, filter_cursor);
+                        if key.code == KeyCode::Delete {
+                            *selected = 0;
+                        }
                     }
                     KeyCode::Enter => {
                         if let Some(&pi) = indices.get(*selected) {
@@ -5382,6 +5418,7 @@ impl App {
                 command_cursor,
                 tone,
                 active_field,
+                original_action,
                 error,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -5418,10 +5455,14 @@ impl App {
                         *tone = all_tones[(cur + 1) % all_tones.len()];
                     }
                     KeyCode::Enter => {
+                        let command_optional = matches!(
+                            original_action,
+                            Some(ActionSpec::OpenTab { .. } | ActionSpec::PermissionRespond { .. })
+                        );
                         if label.trim().is_empty() {
                             *error = Some("Label must not be empty".to_string());
                             *active_field = 1;
-                        } else if command.trim().is_empty() {
+                        } else if command.trim().is_empty() && !command_optional {
                             *error = Some("Command must not be empty".to_string());
                             *active_field = 3;
                         } else {
@@ -5432,6 +5473,7 @@ impl App {
                                 icon_input: icon_input.clone(),
                                 command: command.clone(),
                                 tone: *tone,
+                                original_action: original_action.clone(),
                             });
                         }
                     }
@@ -5648,11 +5690,18 @@ impl App {
                 icon_input,
                 command,
                 tone,
+                original_action,
             }) => {
                 self.overlay = None;
-                if let Err(err) =
-                    self.save_toolbar_editor(editing_id, scope, label, icon_input, command, tone)
-                {
+                if let Err(err) = self.save_toolbar_editor(
+                    editing_id,
+                    scope,
+                    label,
+                    icon_input,
+                    command,
+                    tone,
+                    original_action,
+                ) {
                     self.toast(err, Tone::Danger);
                 }
             }
@@ -5854,7 +5903,7 @@ impl App {
     }
 
     fn forward_mouse_to_pty(&self, mouse: MouseEvent) -> bool {
-        if self.active_orchestration.is_some() {
+        if self.active_orchestration.is_some() || self.active_project.is_some() {
             return false;
         }
         let Some(rect) = self.hits.center_rect else {
@@ -6623,6 +6672,7 @@ impl App {
                 icon_input,
                 command,
                 tone,
+                original_action,
                 ..
             }) = self.overlay.take()
             && let Err(err) = self.save_toolbar_editor(
@@ -6632,6 +6682,7 @@ impl App {
                 icon_input.clone(),
                 command.clone(),
                 tone,
+                original_action.clone(),
             )
         {
             let label_cursor = label.chars().count();
@@ -6648,6 +6699,7 @@ impl App {
                 command_cursor,
                 tone,
                 active_field: 1,
+                original_action,
                 error: Some(err),
             });
         }
@@ -6673,6 +6725,16 @@ impl App {
                     cur.saturating_add(3)
                 };
                 self.orch_scroll.insert(orch_id, next);
+                return;
+            }
+            if let Some(pid) = self.active_project.clone() {
+                let cur = self.project_scroll.get(&pid).copied().unwrap_or(0);
+                let next = if up {
+                    cur.saturating_sub(3)
+                } else {
+                    cur.saturating_add(3)
+                };
+                self.project_scroll.insert(pid, next);
                 return;
             }
             if self.forward_mouse_to_pty(mouse) {
@@ -7464,12 +7526,7 @@ impl App {
                         let orch_count = self
                             .orchestrations
                             .iter()
-                            .filter(|o| {
-                                std::fs::canonicalize(&o.cwd)
-                                    .unwrap_or_else(|_| PathBuf::from(&o.cwd))
-                                    .to_string_lossy()
-                                    == p.path
-                            })
+                            .filter(|o| self.canonical_cached(Path::new(&o.cwd)) == p.path)
                             .count();
                         (
                             p.id.clone(),
@@ -7735,6 +7792,7 @@ impl App {
             }),
             Some(Overlay::ToolbarEditor {
                 editing_id,
+                original_action: _,
                 scope,
                 label,
                 label_cursor,
@@ -8096,7 +8154,7 @@ pub(crate) fn is_generic_shell_title(title: &str, cwd: &Path) -> bool {
         || t.starts_with("./")
         || t.starts_with("../")
         || t.contains(":~")
-        || t.contains(":/")
+        || (!low.contains("://") && t.contains(":/"))
     {
         return true;
     }

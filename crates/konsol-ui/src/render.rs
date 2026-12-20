@@ -51,17 +51,37 @@ pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
     } else {
         1
     };
-    let toolbar_rect = Rect::new(area.x, area.y + 1, area.width, toolbar_h);
+    // A subtle one-row breathing room above and below the Action Ribbon on
+    // normal-sized terminals; omitted on very short windows to preserve space.
+    let toolbar_margin: u16 = if toolbar_h > 0 && area.height >= 12 {
+        1
+    } else {
+        0
+    };
+    let toolbar_rect = Rect::new(area.x, area.y + 1 + toolbar_margin, area.width, toolbar_h);
     let bottom = Rect::new(area.x, area.bottom() - 1, area.width, 1);
     let main = Rect::new(
         area.x,
-        area.y + 1 + toolbar_h,
+        area.y + 1 + toolbar_margin + toolbar_h + toolbar_margin,
         area.width,
-        area.height.saturating_sub(2 + toolbar_h),
+        area.height
+            .saturating_sub(2 + toolbar_h + toolbar_margin * 2),
     );
 
     render_top_bar(frame.buffer_mut(), model, top, &mut hits);
     if toolbar_h > 0 {
+        if toolbar_margin > 0 {
+            let buf = frame.buffer_mut();
+            let top_margin_rect = Rect::new(area.x, area.y + 1, area.width, toolbar_margin);
+            let bottom_margin_rect = Rect::new(
+                area.x,
+                toolbar_rect.y + toolbar_h,
+                area.width,
+                toolbar_margin,
+            );
+            buf.set_style(top_margin_rect, Style::new().bg(theme.bg));
+            buf.set_style(bottom_margin_rect, Style::new().bg(theme.bg));
+        }
         render_toolbar(
             frame.buffer_mut(),
             &model.toolbar,
@@ -2050,6 +2070,26 @@ fn render_orchestration_comms_tab(
     let content_w = area.width.saturating_sub(2) as usize;
     let composer_h: u16 = if area.height >= 10 { 3 } else { 0 };
     let feed_h = area.height.saturating_sub(composer_h) as usize;
+    // Disambiguate duplicate CLI names (e.g. several `claude` children) with
+    // their stable target index suffix.
+    let short_labels: Vec<String> = {
+        let bases: Vec<&str> = orch
+            .comms_agents
+            .iter()
+            .map(|a| a.label.split(" · ").next().unwrap_or(&a.label))
+            .collect();
+        bases
+            .iter()
+            .enumerate()
+            .map(|(i, base)| {
+                if bases.iter().filter(|other| *other == base).count() > 1 {
+                    format!("{base}#{}", orch.comms_agents[i].target_index)
+                } else {
+                    (*base).to_string()
+                }
+            })
+            .collect()
+    };
 
     // --- Single merged row: Team recipients (left) + All / Direct / Broadcast filter (right) ---
     let mut team_left: Vec<HitSpan> = vec![HitSpan {
@@ -2070,14 +2110,14 @@ fn render_orchestration_comms_tab(
         },
         hit_id: Some("@orch:comms:target:0".into()),
     });
-    for ag in &orch.comms_agents {
+    for (ag_i, ag) in orch.comms_agents.iter().enumerate() {
         team_left.push(HitSpan {
             text: "  ".into(),
             style: Style::default(),
             hit_id: None,
         });
         let dot = if ag.running { "●" } else { "○" };
-        let short_name = ag.label.split(" · ").next().unwrap_or(&ag.label);
+        let short_name = short_labels[ag_i].as_str();
         let pill_fg = agent_color_rgb(ag.color).unwrap_or_else(|| theme.tone(ag.tone));
         team_left.push(HitSpan {
             text: format!(" {dot} {short_name} "),
@@ -2147,7 +2187,7 @@ fn render_orchestration_comms_tab(
                     hit_id: None,
                 });
             }
-            let short_name = ag.label.split(" · ").next().unwrap_or(&ag.label);
+            let short_name = short_labels[si].as_str();
             let (glyph, status_text, status_color) = match ag.status {
                 Some(st) => (
                     st.glyph().to_string(),
@@ -3102,7 +3142,7 @@ fn render_overlay(
                 .fg(theme.bright)
                 .add_modifier(Modifier::BOLD);
             let scope_note = if *is_project {
-                "Only removes this project entry and its custom buttons from Konsol.".to_string()
+                "Removes this project entry, its custom buttons and its Konsol orchestrations (files on disk untouched).".to_string()
             } else if *is_legacy_task {
                 "Only removes this legacy task entry from Konsol state.".to_string()
             } else if *running_count > 0 {

@@ -58,10 +58,10 @@ pub fn read_folder_entries_safe(dir: &Path, show_hidden: bool) -> Result<Vec<Fol
         }
         // Use `file_type()` on the DirEntry so we never dereference/open
         // protected child directories just to list the parent directory.
-        let is_dir = item
-            .file_type()
-            .map(|ft| ft.is_dir() || (ft.is_symlink() && item.path().is_dir()))
-            .unwrap_or(false);
+        // Never follow symlink targets here: dereferencing a symlink into a
+        // TCC-protected folder would trigger a permission prompt just by
+        // listing the parent directory.
+        let is_dir = item.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
         if is_dir {
             subdirs.push(FolderEntry {
                 name,
@@ -78,6 +78,33 @@ pub fn read_folder_entries_safe(dir: &Path, show_hidden: bool) -> Result<Vec<Fol
 fn canonical_path_string(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canon.to_string_lossy().into_owned()
+}
+
+impl App {
+    /// Cached canonical path (short-lived disk I/O avoidance for render paths).
+    pub fn canonical_cached(&self, path: &Path) -> String {
+        let key = path.to_string_lossy().into_owned();
+        if let Some(cached) = self.canonical_cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let canon = canonical_path_string(path);
+        self.canonical_cache.borrow_mut().insert(key, canon.clone());
+        canon
+    }
+
+    pub fn git_branch_cached(&self, dir: &str) -> Option<String> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        if let Some((val, at)) = self.git_branch_cache.borrow().get(dir)
+            && at.elapsed() < TTL
+        {
+            return val.clone();
+        }
+        let val = detect_git_branch_quick(Path::new(dir));
+        self.git_branch_cache
+            .borrow_mut()
+            .insert(dir.to_string(), (val.clone(), std::time::Instant::now()));
+        val
+    }
 }
 
 fn detect_git_branch_quick(dir: &Path) -> Option<String> {
@@ -453,6 +480,21 @@ impl App {
         if let Some(store) = &self.store {
             let _ = store.delete_project(project_id);
         }
+        // Remove this workspace's Konsol orchestrations too so they cannot
+        // recreate the deleted project on the next launch. Workspace files on
+        // disk are never touched.
+        let removed_orchs: Vec<String> = self
+            .orchestrations
+            .iter()
+            .filter(|o| canonical_path_string(Path::new(&o.cwd)) == removed.path)
+            .map(|o| o.id.clone())
+            .collect();
+        for oid in removed_orchs {
+            self.delete_orchestration(&oid);
+        }
+        // Persist even when no orchestration existed, so legacy state.json
+        // project entries cannot resurrect this project either.
+        self.persist_state_now(None, None);
         self.toast(
             format!(
                 "Removed '{}' from Projects (folder on disk untouched)",
@@ -518,7 +560,7 @@ impl App {
                 .orchestrations
                 .iter()
                 .zip(all_orchs.iter())
-                .filter(|(o, _)| canonical_path_string(Path::new(&o.cwd)) == proj.path)
+                .filter(|(o, _)| self.canonical_cached(Path::new(&o.cwd)) == proj.path)
                 .map(|(_, nav_o)| {
                     used_orch_ids.insert(nav_o.orch_id);
                     NavOrch {
@@ -569,7 +611,7 @@ impl App {
             return Some(idx);
         }
         let dir = self.active_workspace_dir();
-        let canon = canonical_path_string(&dir);
+        let canon = self.canonical_cached(&dir);
         self.projects.iter().position(|p| p.path == canon)
     }
 
@@ -584,12 +626,12 @@ impl App {
         let pid = self.active_project.as_deref()?;
         let proj = self.projects.iter().find(|p| p.id == pid)?;
         *path_storage = display_path(Path::new(&proj.path));
-        *branch_storage = detect_git_branch_quick(Path::new(&proj.path));
+        *branch_storage = self.git_branch_cached(&proj.path);
 
         let orchestrations: Vec<ProjectOrchSummary<'a>> = self
             .orchestrations
             .iter()
-            .filter(|o| canonical_path_string(Path::new(&o.cwd)) == proj.path)
+            .filter(|o| self.canonical_cached(Path::new(&o.cwd)) == proj.path)
             .map(|o| {
                 let running = o
                     .agents
@@ -676,7 +718,7 @@ impl App {
                 self.open_rename_project(&pid);
             }
             KeyCode::Char('X') => {
-                self.remove_project(&pid);
+                self.request_delete_project(&pid);
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 let cur = self.project_scroll.get(&pid).copied().unwrap_or(0);
@@ -827,23 +869,35 @@ impl App {
                     .cloned()
             }),
         });
-        let (editing_id, label, icon_input, command, tone) = if let Some(b) = existing {
-            let cmd = match &b.action {
-                ActionSpec::RunCommand { command, .. } => command.clone(),
-                ActionSpec::TerminalInput { text, .. } => text.clone(),
-                ActionSpec::OpenTab { command, .. } => command.clone().unwrap_or_default(),
-                _ => String::new(),
+        let (editing_id, label, icon_input, command, tone, original_action) =
+            if let Some(b) = existing {
+                let cmd = match &b.action {
+                    ActionSpec::RunCommand { command, .. } => command.clone(),
+                    ActionSpec::TerminalInput { text, .. } => text.clone(),
+                    ActionSpec::OpenTab { command, .. } => command.clone().unwrap_or_default(),
+                    ActionSpec::AgentTask { prompt, .. } => prompt.clone(),
+                    ActionSpec::Notify { message, .. } => message.clone(),
+                    ActionSpec::SelectTab { tab } => tab.clone(),
+                    ActionSpec::PermissionRespond { request_id, .. } => request_id.clone(),
+                };
+                (
+                    Some(b.id),
+                    b.label,
+                    b.icon.join("|"),
+                    cmd,
+                    b.tone,
+                    Some(b.action),
+                )
+            } else {
+                (
+                    None,
+                    String::new(),
+                    "▶".to_string(),
+                    String::new(),
+                    Tone::Accent,
+                    None,
+                )
             };
-            (Some(b.id), b.label, b.icon.join("|"), cmd, b.tone)
-        } else {
-            (
-                None,
-                String::new(),
-                "▶".to_string(),
-                String::new(),
-                Tone::Accent,
-            )
-        };
         let label_cursor = label.chars().count();
         let icon_input_cursor = icon_input.chars().count();
         let command_cursor = command.chars().count();
@@ -858,10 +912,12 @@ impl App {
             command_cursor,
             tone,
             active_field: 1, // start on Label
+            original_action,
             error: None,
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn save_toolbar_editor(
         &mut self,
         editing_id: Option<String>,
@@ -870,15 +926,13 @@ impl App {
         icon_input: String,
         command: String,
         tone: Tone,
+        original_action: Option<ActionSpec>,
     ) -> Result<(), String> {
         let label = label.trim().to_string();
         if label.is_empty() {
             return Err("Label must not be empty".to_string());
         }
         let command = command.trim().to_string();
-        if command.is_empty() {
-            return Err("Command must not be empty".to_string());
-        }
         let icon: Vec<String> = icon_input
             .split('|')
             .map(str::trim)
@@ -886,23 +940,128 @@ impl App {
             .take(2)
             .map(str::to_string)
             .collect();
-        let cwd = self.active_workspace_dir().to_string_lossy().into_owned();
+        let scope_cwd = match scope {
+            ToolbarScope::Project => {
+                Some(self.active_workspace_dir().to_string_lossy().into_owned())
+            }
+            ToolbarScope::Global => None,
+        };
+        let description_text = command.clone();
+        let action = match original_action {
+            Some(ActionSpec::RunCommand {
+                title: _,
+                command: _,
+                cwd,
+                worktree,
+                activate,
+            }) => {
+                if command.is_empty() {
+                    return Err("Command must not be empty".to_string());
+                }
+                ActionSpec::RunCommand {
+                    title: label.clone(),
+                    command,
+                    cwd: match scope {
+                        ToolbarScope::Global => cwd,
+                        ToolbarScope::Project => cwd.or_else(|| scope_cwd.clone()),
+                    },
+                    worktree,
+                    activate,
+                }
+            }
+            Some(ActionSpec::TerminalInput { submit, .. }) => {
+                if command.is_empty() {
+                    return Err("Text must not be empty".to_string());
+                }
+                ActionSpec::TerminalInput {
+                    text: command,
+                    submit,
+                }
+            }
+            Some(ActionSpec::OpenTab {
+                title,
+                agent,
+                command: _,
+                cwd,
+            }) => ActionSpec::OpenTab {
+                title,
+                agent,
+                command: if command.is_empty() {
+                    None
+                } else {
+                    Some(command)
+                },
+                cwd,
+            },
+            Some(ActionSpec::AgentTask {
+                title,
+                prompt: _,
+                agent,
+                cwd,
+                worktree,
+                base,
+                activate,
+            }) => {
+                if command.is_empty() {
+                    return Err("Prompt must not be empty".to_string());
+                }
+                ActionSpec::AgentTask {
+                    title,
+                    prompt: command,
+                    agent,
+                    cwd,
+                    worktree,
+                    base,
+                    activate,
+                }
+            }
+            Some(ActionSpec::Notify { message: _, level }) => {
+                if command.is_empty() {
+                    return Err("Message must not be empty".to_string());
+                }
+                ActionSpec::Notify {
+                    message: command,
+                    level,
+                }
+            }
+            Some(ActionSpec::SelectTab { tab: _ }) => {
+                if command.is_empty() {
+                    return Err("Tab reference must not be empty".to_string());
+                }
+                ActionSpec::SelectTab { tab: command }
+            }
+            Some(ActionSpec::PermissionRespond {
+                request_id,
+                decision,
+            }) => ActionSpec::PermissionRespond {
+                request_id,
+                decision,
+            },
+            None => {
+                if command.is_empty() {
+                    return Err("Command must not be empty".to_string());
+                }
+                ActionSpec::RunCommand {
+                    title: label.clone(),
+                    command: command.clone(),
+                    // Global buttons stay portable across workspaces.
+                    cwd: scope_cwd.clone(),
+                    worktree: false,
+                    activate: true,
+                }
+            }
+        };
         let button = ToolbarButton {
             id: editing_id.unwrap_or_default(),
-            label: label.clone(),
+            label,
             icon,
-            description: Some(command.clone()),
+            description: Some(description_text),
             tone,
-            action: ActionSpec::RunCommand {
-                title: label,
-                command,
-                cwd: Some(cwd.clone()),
-                worktree: false,
-                activate: true,
-            },
+            action,
         };
         button.validate()?;
-        self.cmd_toolbar_upsert_button(scope, Some(&cwd), button)
+        button.action.validate()?;
+        self.cmd_toolbar_upsert_button(scope, scope_cwd.as_deref(), button)
             .map_err(|e| e.0)?;
         Ok(())
     }
@@ -936,8 +1095,6 @@ impl App {
             _ => {}
         }
         let owning_tab = self.active;
-        self.active_project = None;
-        self.active_orchestration = None;
         match self.prepare_action(owning_tab, action) {
             Ok(crate::app::PreparedAction::Done(_)) => {}
             Ok(crate::app::PreparedAction::Deferred(cmd)) => {

@@ -1127,7 +1127,7 @@ pub enum OrchestrationMode {
     /// Every roster member is started independently (classic behavior).
     #[default]
     Parallel,
-    /// T3-style autonomous delegation: Start launches only the Lead agent,
+    /// Lead-driven autonomous delegation: Start launches only the Lead agent,
     /// which splits the goal and spawns child agents dynamically with
     /// `delegate_task`. Other roster members act as optional specialists.
     LeadDriven,
@@ -1171,7 +1171,7 @@ pub struct Orchestration {
     #[serde(default)]
     pub agents: Vec<OrchestrationAgent>,
     /// Work style of the room (`parallel` by default, `lead_driven` for the
-    /// T3-style autonomous lead workflow).
+    /// Lead-driven autonomous workflow).
     #[serde(default)]
     pub mode: OrchestrationMode,
 }

@@ -7535,7 +7535,7 @@ time.sleep(2)
         h.app.shutdown_all().await;
     }
     #[tokio::test]
-    async fn lead_driven_mode_start_all_opens_lead_chat_and_t3_prompt() {
+    async fn lead_driven_mode_start_all_opens_lead_chat_and_prompt() {
         use konsol_core::{AgentAssignment, OrchestrationMode};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -7574,7 +7574,10 @@ time.sleep(2)
         let lead_task = h.app.tasks[0].clone();
         assert_eq!(lead_task.parent_id.as_deref(), Some(orch_id.as_str()));
         let prompt = lead_task.prompt.clone().unwrap_or_default();
-        assert!(prompt.contains("Lead-driven (T3-style"), "prompt: {prompt}");
+        assert!(
+            prompt.contains("Lead-driven (autonomous delegation"),
+            "prompt: {prompt}"
+        );
         assert!(prompt.contains("delegate_task"));
         assert!(prompt.contains("Ship search API"));
         assert!(prompt.contains("Orchestration Team Roster"));
@@ -8872,5 +8875,374 @@ time.sleep(2)
             h.app.pending_mcp_restart.is_some(),
             "fallback actual port must be compared with requested port"
         );
+    }
+    #[tokio::test]
+    async fn active_project_does_not_leak_mouse_or_tabs_and_uses_project_cwd() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj_dir = tmp.path().join("proj-dir");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let pid = h.app.ensure_project_for_path(&proj_dir, true);
+        h.app.select_project(&pid);
+        assert_eq!(h.app.active_project.as_deref(), Some(pid.as_str()));
+        h.app.draw(&mut terminal).unwrap();
+        let center = h.app.hits.center_rect.expect("center rect");
+        // Wheel scrolling over the Project Overview scrolls the project screen
+        // instead of leaking into a hidden PTY.
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: center.x + 3,
+            row: center.y + 3,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app.project_scroll.get(&pid).copied().unwrap_or(0) > 0,
+            "project screen scrolls on wheel"
+        );
+
+        // Opening a new shell while Project Overview is active resolves its cwd
+        // from the project and clears active_project so the new tab is visible.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL,
+        )));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            h.app.active_project.is_none(),
+            "new tab must leave project screen"
+        );
+        let active_tab = h.app.tabs.get(h.app.active).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&active_tab.workspace).unwrap(),
+            std::fs::canonicalize(&proj_dir).unwrap(),
+            "new shell cwd should default to active project directory"
+        );
+
+        // Same for MCP tab_create while a project is focused.
+        h.app.select_project(&pid);
+        h.app
+            .execute_command(AppCommand::TabCreate {
+                spec: TabSpec {
+                    title: Some("Project Shell".into()),
+                    command: None,
+                    agent: Some("shell".into()),
+                    cwd: None,
+                },
+                activate: true,
+            })
+            .await
+            .unwrap();
+        assert!(h.app.active_project.is_none());
+        let tab = h.app.tabs.get(h.app.active).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&tab.workspace).unwrap(),
+            std::fs::canonicalize(&proj_dir).unwrap()
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn deleted_project_stays_deleted_and_shift_x_asks_confirmation() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(tmp.path());
+        let proj_dir = tmp.path().join("gone-project");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("keep.txt"), "safe").unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store.clone());
+        let pid = h.app.ensure_project_for_path(&proj_dir, true);
+        h.app.select_project(&pid);
+        let orch_id = h.app.create_orchestration("GoneRoom".into(), None);
+        assert!(h.app.orchestrations.iter().any(|o| o.id == orch_id));
+
+        // Shift+X from project screen opens the typed confirmation, doesn't delete.
+        h.app.select_project(&pid);
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('X'),
+            KeyModifiers::SHIFT,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDeleteOrchestration {
+                target: crate::app::DeleteTarget::Project(_),
+                ..
+            })
+        ));
+        assert!(h.app.projects.iter().any(|p| p.id == pid));
+        h.app.overlay = None;
+
+        h.app.remove_project(&pid);
+        assert!(h.app.projects.iter().all(|p| p.id != pid));
+        assert!(
+            h.app.orchestrations.iter().all(|o| o.id != orch_id),
+            "deleting a project removes its Konsol orchestrations"
+        );
+        assert!(proj_dir.join("keep.txt").is_file(), "disk files untouched");
+        // Reloading from the store must not resurrect the project via
+        // sync_projects_from_orchestrations.
+        let snap = store.load_snapshot().unwrap().unwrap();
+        assert!(snap.orchestrations.iter().all(|o| o.id != orch_id));
+        assert!(
+            snap.projects
+                .iter()
+                .all(|p| p.path != canonical_or_abs(&proj_dir))
+        );
+        let mut h2 = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h2.app.attach_store(store.clone());
+        h2.app.restore_persisted_state();
+        assert!(
+            h2.app.projects.iter().all(|p| p.id != pid),
+            "deleted project must not be recreated on restart"
+        );
+        h.app.shutdown_all().await;
+        h2.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn toolbar_editor_preserves_action_kinds_and_global_buttons_stay_portable() {
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use konsol_ui::model::OrchestrationTab;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let pid = h.app.ensure_project_for_path(tmp.path(), true);
+        h.app.select_project(&pid);
+        // Add a Notify + OpenTab button, then edit via the UI editor.
+        for (id, label, action) in [
+            (
+                "go",
+                "Go",
+                ActionSpec::OpenTab {
+                    title: Some("My Shell".into()),
+                    agent: Some("shell".into()),
+                    command: Some("echo hi".into()),
+                    cwd: None,
+                },
+            ),
+            (
+                "ping",
+                "Ping",
+                ActionSpec::Notify {
+                    message: "pong".into(),
+                    level: None,
+                },
+            ),
+        ] {
+            h.app
+                .execute_command(AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Global,
+                    cwd: None,
+                    button: ToolbarButton {
+                        id: id.into(),
+                        label: label.into(),
+                        icon: vec![">".into()],
+                        description: None,
+                        tone: Tone::Info,
+                        action,
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        h.app.open_toolbar_editor(ToolbarScope::Global, Some("go"));
+        match &h.app.overlay {
+            Some(Overlay::ToolbarEditor {
+                command,
+                original_action,
+                ..
+            }) => {
+                assert_eq!(command, "echo hi");
+                assert!(matches!(original_action, Some(ActionSpec::OpenTab { .. })));
+            }
+            other => panic!("expected toolbar editor, got {other:?}"),
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        let go = h.app.global_toolbar.iter().find(|b| b.id == "go").unwrap();
+        match &go.action {
+            ActionSpec::OpenTab {
+                title,
+                agent,
+                command,
+                ..
+            } => {
+                assert_eq!(title.as_deref(), Some("My Shell"));
+                assert_eq!(agent.as_deref(), Some("shell"));
+                assert_eq!(command.as_deref(), Some("echo hi"));
+            }
+            other => panic!("OpenTab action was converted: {other:?}"),
+        }
+
+        // New UI-created global RunCommand buttons stay portable (cwd None).
+        h.app
+            .save_toolbar_editor(
+                None,
+                ToolbarScope::Global,
+                "Global Run".into(),
+                "▶".into(),
+                "echo ok".into(),
+                Tone::Info,
+                None,
+            )
+            .unwrap();
+        let new_btn = h
+            .app
+            .global_toolbar
+            .iter()
+            .find(|b| b.label == "Global Run")
+            .unwrap();
+        match &new_btn.action {
+            ActionSpec::RunCommand { cwd, .. } => assert!(cwd.is_none()),
+            other => panic!("expected RunCommand, got {other:?}"),
+        }
+
+        // Clicking a Notify button on Project/Orchestration screens must not
+        // kick the user out of the screen.
+        h.app.select_project(&pid);
+        h.app.invoke_toolbar_button(ToolbarScope::Global, "ping");
+        assert_eq!(h.app.active_project.as_deref(), Some(pid.as_str()));
+        let orch_id = h.app.create_orchestration("Room".into(), None);
+        h.app
+            .orch_tab
+            .insert(orch_id.clone(), OrchestrationTab::Overview);
+        h.app.active_orchestration = Some(orch_id.clone());
+        h.app.invoke_toolbar_button(ToolbarScope::Global, "ping");
+        assert_eq!(
+            h.app.active_orchestration.as_deref(),
+            Some(orch_id.as_str())
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn comms_target_shift_removal_and_invalid_target_never_broadcasts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h.app.create_orchestration("Room".into(), None);
+        let a1 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let a2 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let a3 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        // Target the third member (index 3), remove the second -> target shifts to 2.
+        h.app.orch_comms_target.insert(orch_id.clone(), 3);
+        h.app.remove_orch_agent_now(&orch_id, &a2);
+        assert_eq!(h.app.orch_comms_target.get(&orch_id).copied(), Some(2));
+        assert!(h.app.comms_target_label(&orch_id, 2).contains("shell"));
+        // Removing the targeted member resets to broadcast (0) instead of silently
+        // pointing at another agent.
+        h.app.orch_comms_target.insert(orch_id.clone(), 2);
+        h.app.remove_orch_agent_now(&orch_id, &a3);
+        assert_eq!(h.app.orch_comms_target.get(&orch_id).copied(), Some(0));
+        // Direct target index 99 that no longer resolves must not fall back to a
+        // room broadcast; it keeps the draft and warns.
+        h.app.orch_comms_target.insert(orch_id.clone(), 99);
+        h.app
+            .orch_comms_input
+            .insert(orch_id.clone(), "private-msg".into());
+        let before = h.app.messages.len();
+        h.app.send_orch_comms_message(&orch_id);
+        assert_eq!(h.app.messages.len(), before, "must not send a broadcast");
+        assert_eq!(
+            h.app.orch_comms_input.get(&orch_id).map(String::as_str),
+            Some("private-msg"),
+            "draft is preserved so the user can retarget"
+        );
+        assert_eq!(h.app.orch_comms_target.get(&orch_id).copied(), Some(0));
+        let _ = a1;
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn folder_picker_does_not_dereference_symlink_targets() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let tmp = tempfile::tempdir().unwrap();
+            let real = tmp.path().join("real-dir");
+            let hidden_target = tmp.path().join("protected-target");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::create_dir_all(&hidden_target).unwrap();
+            symlink(&hidden_target, tmp.path().join("linked-dir")).unwrap();
+            let entries = crate::projects::read_folder_entries_safe(tmp.path(), false).unwrap();
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"real-dir"));
+            assert!(
+                !names.contains(&"linked-dir"),
+                "symlinked directories must not be stat'ed/listed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn action_bar_has_one_row_margins_and_url_titles_are_not_folder_rewritten() {
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // Agent/TUI titles containing a URL scheme must not be misclassified as
+        // shell path prompts just because they contain ":/".
+        assert!(!crate::app::is_generic_shell_title(
+            "OpenCode · http://localhost:4173",
+            std::path::Path::new("/tmp/other")
+        ));
+        assert!(crate::app::is_generic_shell_title(
+            "user@host:/tmp/project",
+            std::path::Path::new("/tmp/other")
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app
+            .execute_command(AppCommand::ToolbarUpsertButton {
+                scope: ToolbarScope::Global,
+                cwd: None,
+                button: ToolbarButton {
+                    id: "m".into(),
+                    label: "Margin".into(),
+                    icon: vec![">_".into()],
+                    description: None,
+                    tone: Tone::Info,
+                    action: ActionSpec::Notify {
+                        message: "x".into(),
+                        level: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        h.app.draw(&mut term).unwrap();
+        let bar_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:global:m")
+            .map(|(r, _)| *r)
+            .expect("toolbar button hit");
+        assert_eq!(
+            bar_rect.y, 2,
+            "row 1 should be the blank top margin above the action bar"
+        );
+        assert_eq!(
+            h.app.hits.center_rect.expect("center rect").y,
+            4,
+            "blank bottom margin sits between the action bar and main workspace"
+        );
+        h.app.shutdown_all().await;
     }
 }

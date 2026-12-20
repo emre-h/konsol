@@ -150,7 +150,7 @@ impl App {
         Ok(())
     }
 
-    /// Switch the room's work style (Parallel <-> Lead-driven / T3-style).
+    /// Switch the room's work style (Parallel <-> Lead-driven).
     pub fn set_orch_mode(&mut self, orch_id: &str, mode: OrchestrationMode) {
         let Some(orch) = self.orchestrations.iter_mut().find(|o| o.id == orch_id) else {
             return;
@@ -295,7 +295,7 @@ impl App {
         1 + roster + self.dynamic_room_tasks(orch_id).len()
     }
 
-    fn comms_target_label(&self, orch_id: &str, target_idx: usize) -> String {
+    pub(crate) fn comms_target_label(&self, orch_id: &str, target_idx: usize) -> String {
         if target_idx == 0 {
             return "* All agents (broadcast)".to_string();
         }
@@ -1034,11 +1034,11 @@ impl App {
                     .to_string()
             });
         let prompt = if mode == OrchestrationMode::LeadDriven && is_lead {
-            // T3-style lead-driven prompt: the Lead plans, delegates dynamically
+            // Lead-driven prompt: the Lead plans, delegates dynamically
             // with delegate_task, collects results, reviews/tests and integrates.
             let presets = self.orchestration_agents().join(", ");
             let mut p = format!(
-                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: Lead-driven (T3-style autonomous delegation)\nTask & Role: Lead / Manager\n\n{}\n\nOrchestration Goal:\n{goal_text}\n\nWorkspace: {orch_cwd}\n\nYou are the Lead agent of this room. You own the goal and coordinate everything through Konsol MCP tools. Split the work, delegate to child agents with `delegate_task`, collect their results, review/test, and integrate.\n\nLead-driven workflow (T3-style):\n1. Plan: break the goal into independent workstreams. Delegate implementation to child agents instead of writing all code yourself.\n2. Delegate: call `delegate_task` with `title`, `prompt`, `agent` (one of: {presets}), and optionally `worktree: true` (isolated git branch), `role` (explorer|implementer|reviewer|integrator), `model`, `effort`, `runtime`.\n   - `wait: true` blocks until the child finishes (or times out) and returns its result inline.\n   - `wait: false` starts parallel work in the background: you will be woken automatically with the child's result when it finishes, and the result also lands in your `message_inbox`.\n3. Specialists: pick the best provider/model per job with `agent: <preset>`; you may also reuse the room's configured specialists from the Team Roster below. Stopped/not-started roster specialists are not auto-launched — call `orchestration_start_agent` (omit `agent` to start every stopped specialist, or pass an agent id / preset / role title) to bring them up when the work needs them.\n4. Review & test: after implementation children finish, delegate review and/or test jobs to separate child agents (`role: reviewer` / `implementer`), giving them the branch/worktree path to inspect. Check `git_diff {{ \"task\": \"<child-id>\" }}` yourself before integrating.\n5. Integrate: merge verified child branches with `worktree_merge {{ \"task\": \"<child-id>\", \"squash\": false, \"remove_after\": false }}` only after review/tests pass; keep the user's main checkout clean.\n6. Communicate: use `message_send` (to a child task_id, or `to: \"{orch_id}\"` for a room broadcast) and `message_inbox`; use `task_send` with `mode: auto|steer|queue` for follow-ups. The user watches this traffic live in Agent Comms.\n7. Approvals: you cannot approve permission requests yourself — ask the user. Children never exceed your permission level.\n8. Report: use `notify` for milestones and call `task_complete` when the goal is achieved (concise summary, files_changed, verification, risks, followups).",
+                "Orchestration: \"{orch_name}\" (id: {orch_id})\nWork style: Lead-driven (autonomous delegation)\nTask & Role: Lead / Manager\n\n{}\n\nOrchestration Goal:\n{goal_text}\n\nWorkspace: {orch_cwd}\n\nYou are the Lead agent of this room. You own the goal and coordinate everything through Konsol MCP tools. Split the work, delegate to child agents with `delegate_task`, collect their results, review/test, and integrate.\n\nLead-driven workflow:\n1. Plan: break the goal into independent workstreams. Delegate implementation to child agents instead of writing all code yourself.\n2. Delegate: call `delegate_task` with `title`, `prompt`, `agent` (one of: {presets}), and optionally `worktree: true` (isolated git branch), `role` (explorer|implementer|reviewer|integrator), `model`, `effort`, `runtime`.\n   - `wait: true` blocks until the child finishes (or times out) and returns its result inline.\n   - `wait: false` starts parallel work in the background: you will be woken automatically with the child's result when it finishes, and the result also lands in your `message_inbox`.\n3. Specialists: pick the best provider/model per job with `agent: <preset>`; you may also reuse the room's configured specialists from the Team Roster below. Stopped/not-started roster specialists are not auto-launched — call `orchestration_start_agent` (omit `agent` to start every stopped specialist, or pass an agent id / preset / role title) to bring them up when the work needs them.\n4. Review & test: after implementation children finish, delegate review and/or test jobs to separate child agents (`role: reviewer` / `implementer`), giving them the branch/worktree path to inspect. Check `git_diff {{ \"task\": \"<child-id>\" }}` yourself before integrating.\n5. Integrate: merge verified child branches with `worktree_merge {{ \"task\": \"<child-id>\", \"squash\": false, \"remove_after\": false }}` only after review/tests pass; keep the user's main checkout clean.\n6. Communicate: use `message_send` (to a child task_id, or `to: \"{orch_id}\"` for a room broadcast) and `message_inbox`; use `task_send` with `mode: auto|steer|queue` for follow-ups. The user watches this traffic live in Agent Comms.\n7. Approvals: you cannot approve permission requests yourself — ask the user. Children never exceed your permission level.\n8. Report: use `notify` for milestones and call `task_complete` when the goal is achieved (concise summary, files_changed, verification, risks, followups).",
                 member.assignment.instructions()
             );
             if !teammates.is_empty() {
@@ -1309,6 +1309,22 @@ impl App {
             .unwrap_or(0)
             .min(len.saturating_sub(1));
         self.orch_selected_agent.insert(orch_id.to_string(), sel);
+        // Keep the Comms composer target pointing at the same agent when an
+        // earlier member is removed; reset to broadcast only if the target
+        // itself was removed.
+        let cur_target = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        if cur_target > 0 {
+            let target_pos = cur_target - 1;
+            let next_target = if target_pos == aidx {
+                0
+            } else if target_pos > aidx {
+                cur_target - 1
+            } else {
+                cur_target
+            };
+            self.orch_comms_target
+                .insert(orch_id.to_string(), next_target);
+        }
         self.toast(
             format!("Removed '{}' from orchestration", removed.agent),
             Tone::Muted,
@@ -1609,6 +1625,30 @@ impl App {
     }
 
     pub fn send_orch_comms_message(&mut self, orch_id: &str) {
+        let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        let roster_len = self
+            .orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)
+            .map(|o| o.agents.len())
+            .unwrap_or(0);
+        // Validate the selected target before consuming the draft. A recipient
+        // that left the room must never silently turn a direct message into a
+        // room-wide broadcast.
+        let target_valid = target_idx == 0
+            || target_idx <= roster_len
+            || self
+                .dynamic_room_tasks(orch_id)
+                .get(target_idx.saturating_sub(roster_len + 1))
+                .is_some();
+        if !target_valid {
+            self.orch_comms_target.insert(orch_id.to_string(), 0);
+            self.toast(
+                "Selected recipient left the room — pick a target again",
+                Tone::Warning,
+            );
+            return;
+        }
         let text = self
             .orch_comms_input
             .get_mut(orch_id)
@@ -1619,13 +1659,6 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
-        let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
-        let roster_len = self
-            .orchestrations
-            .iter()
-            .find(|o| o.id == orch_id)
-            .map(|o| o.agents.len())
-            .unwrap_or(0);
 
         // Roster member that has not been started yet: queue the message and
         // deliver it automatically when that member starts.
@@ -1693,7 +1726,14 @@ impl App {
                 .get(target_idx - roster_len - 1)
             {
                 Some((tid, _)) => tid.clone(),
-                None => orch_id.to_string(),
+                None => {
+                    self.orch_comms_target.insert(orch_id.to_string(), 0);
+                    self.toast(
+                        "Selected recipient is no longer available — message not sent",
+                        Tone::Warning,
+                    );
+                    return;
+                }
             }
         };
         let has_live_tab = if target_id == orch_id {

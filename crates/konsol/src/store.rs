@@ -258,13 +258,16 @@ impl StateStore {
         Ok(())
     }
 
-    pub fn load_global_toolbar(&self) -> Result<Vec<ToolbarButton>> {
+    /// Load the universal Action Ribbon file. Returns `Ok(None)` when the file
+    /// does not exist (legacy state.json fallback), and `Ok(Some(vec![]))` when
+    /// the file exists but is explicitly empty (the user removed every button).
+    pub fn load_global_toolbar(&self) -> Result<Option<Vec<ToolbarButton>>> {
         if !self.global_toolbar_path.exists() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let text = fs::read_to_string(&self.global_toolbar_path)?;
         let buttons = serde_json::from_str::<Vec<ToolbarButton>>(&text).unwrap_or_default();
-        Ok(buttons)
+        Ok(Some(buttons))
     }
 
     /// Atomically write the latest workspace snapshot (`state.json.tmp` -> `state.json`)
@@ -319,14 +322,15 @@ impl StateStore {
     pub fn load_snapshot(&self) -> Result<Option<PersistedState>> {
         let dir_orchs = self.load_orchestrations().unwrap_or_default();
         let dir_projects = self.load_projects().unwrap_or_default();
-        let dir_global_tb = self.load_global_toolbar().unwrap_or_default();
+        let dir_global_tb = self.load_global_toolbar().unwrap_or(None);
+        let has_dir_global_tb = dir_global_tb.is_some();
         let mut state = if self.snapshot_path.exists() {
             let text = fs::read_to_string(&self.snapshot_path)
                 .with_context(|| format!("cannot read {}", self.snapshot_path.display()))?;
             serde_json::from_str::<PersistedState>(&text).with_context(|| {
                 format!("invalid state snapshot {}", self.snapshot_path.display())
             })?
-        } else if !dir_orchs.is_empty() || !dir_projects.is_empty() || !dir_global_tb.is_empty() {
+        } else if !dir_orchs.is_empty() || !dir_projects.is_empty() || has_dir_global_tb {
             PersistedState {
                 version: PersistedState::CURRENT_VERSION,
                 saved_at: String::new(),
@@ -427,8 +431,8 @@ impl StateStore {
             }
         }
         state.projects = merged_projects;
-        if !dir_global_tb.is_empty() {
-            state.global_toolbar = dir_global_tb;
+        if let Some(buttons) = dir_global_tb {
+            state.global_toolbar = buttons;
         }
         Ok(Some(state))
     }
@@ -564,5 +568,38 @@ mod tests {
         assert!(loaded.orchestrations[0].agents[0].tab_id.is_none());
         assert_eq!(loaded.counters.get("orch"), Some(&3));
         assert_eq!(loaded.counters.get("oa"), Some(&5));
+    }
+    #[test]
+    fn explicitly_empty_toolbar_file_overrides_stale_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::in_dir(tmp.path());
+        let button: ToolbarButton = serde_json::from_value(json!({
+            "id": "stale",
+            "label": "Stale",
+            "icon": [">_"],
+            "action": {"kind": "notify", "message": "old"}
+        }))
+        .unwrap();
+        let state = PersistedState {
+            version: PersistedState::CURRENT_VERSION,
+            saved_at: String::new(),
+            counters: HashMap::new(),
+            tasks: Vec::new(),
+            worktrees: Vec::new(),
+            messages: Vec::new(),
+            activity: Vec::new(),
+            permissions: Vec::new(),
+            orchestrations: Vec::new(),
+            projects: Vec::new(),
+            global_toolbar: vec![button],
+        };
+        store.save_snapshot_only(&state).unwrap();
+        // User removed every global button: toolbar.json exists and is empty [].
+        store.save_global_toolbar(&[]).unwrap();
+        let loaded = store.load_snapshot().unwrap().unwrap();
+        assert!(
+            loaded.global_toolbar.is_empty(),
+            "explicitly empty toolbar.json must override stale state.json buttons"
+        );
     }
 }
