@@ -485,6 +485,9 @@ pub struct App {
     pub panel_selected: [Option<String>; 2],
     pub hits: UiHits,
     pub mcp_url: Option<String>,
+    /// Actual bound port of the running MCP server (may differ from
+    /// `cfg.mcp.port` when the preferred port was busy).
+    pub mcp_actual_port: Option<u16>,
     /// Set by Settings when the user changes MCP enabled state or port; the main
     /// event loop drains this, stops the old server, and restarts it on the new port.
     pub pending_mcp_restart: Option<(bool, String, u16)>,
@@ -561,6 +564,7 @@ impl App {
             panel_selected: [None, None],
             hits: UiHits::default(),
             mcp_url,
+            mcp_actual_port: None,
             pending_mcp_restart: None,
             term_tx,
             acp_tx,

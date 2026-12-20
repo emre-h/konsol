@@ -150,7 +150,8 @@ impl App {
         }
         let changed = self.cfg.mcp.enabled != enabled
             || self.cfg.mcp.port != port
-            || (enabled && self.mcp_url.is_none());
+            || (enabled && (self.mcp_url.is_none() || self.mcp_actual_port != Some(port)))
+            || (!enabled && self.mcp_url.is_some());
         self.cfg.mcp.enabled = enabled;
         self.cfg.mcp.port = port;
         #[cfg(not(test))]
@@ -186,7 +187,46 @@ impl App {
         actual_port: Option<u16>,
         err: Option<String>,
     ) {
+        let previous_url = self.mcp_url.clone();
         self.mcp_url = new_url.clone();
+        self.mcp_actual_port = if enabled && err.is_none() {
+            actual_port
+        } else {
+            None
+        };
+        // Refresh on-disk per-tab MCP config files for future agent launches.
+        // Already-running PTY/ACP processes keep their old env/config URL, so
+        // warn the user when the endpoint changed while agents are alive.
+        if let Some(url) = new_url.as_deref() {
+            let cfg_dir = crate::config::state_dir().join("mcp-configs");
+            if std::fs::create_dir_all(&cfg_dir).is_ok() {
+                let entries: Vec<(String, Option<String>)> = self
+                    .tabs
+                    .iter()
+                    .map(|t| (t.id.clone(), t.terminal.task_id.clone()))
+                    .collect();
+                for (tab_id, task_id) in entries {
+                    if let Some(tab_url) = self.mcp_url_for(task_id.as_deref(), Some(&tab_id)) {
+                        let payload = serde_json::json!({
+                            "mcpServers": {
+                                "konsol": {
+                                    "type": "http",
+                                    "url": tab_url,
+                                }
+                            }
+                        });
+                        let path = cfg_dir.join(format!("{tab_id}.json"));
+                        let _ = std::fs::write(
+                            path,
+                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            let _ = url;
+        }
+        let live_agents = self.tabs.iter().filter(|t| t.terminal.is_alive()).count();
+        let endpoint_changed = previous_url != new_url;
         if let Some(err) = err {
             self.log_activity(
                 "mcp",
@@ -197,17 +237,33 @@ impl App {
             );
             self.toast(format!("MCP server failed: {err}"), Tone::Danger);
         } else if !enabled {
-            self.log_activity("mcp", "MCP & Hooks server stopped", Tone::Info, None, None);
-            self.toast("MCP & Hooks server stopped", Tone::Info);
+            if endpoint_changed && live_agents > 0 {
+                let note = format!(
+                    "MCP & Hooks server stopped; {live_agents} running agent(s) lost their MCP endpoint — restart them to reconnect"
+                );
+                self.log_activity("mcp", note.clone(), Tone::Warning, None, None);
+                self.toast(note, Tone::Warning);
+            } else {
+                self.log_activity("mcp", "MCP & Hooks server stopped", Tone::Info, None, None);
+                self.toast("MCP & Hooks server stopped", Tone::Info);
+            }
         } else if let Some(url) = new_url {
-            let note = match actual_port {
+            let mut note = match actual_port {
                 Some(p) if p != requested_port => {
                     format!("MCP server restarted on {url} (port {requested_port} was busy)")
                 }
                 _ => format!("MCP server restarted on {url}"),
             };
-            self.log_activity("mcp", note.clone(), Tone::Success, None, None);
-            self.toast(note, Tone::Success);
+            if endpoint_changed && live_agents > 0 {
+                note.push_str(&format!(
+                    " — {live_agents} running agent(s) still hold the old endpoint; restart them to reconnect MCP"
+                ));
+                self.log_activity("mcp", note.clone(), Tone::Warning, None, None);
+                self.toast(note, Tone::Warning);
+            } else {
+                self.log_activity("mcp", note.clone(), Tone::Success, None, None);
+                self.toast(note, Tone::Success);
+            }
         }
         self.needs_draw = true;
     }

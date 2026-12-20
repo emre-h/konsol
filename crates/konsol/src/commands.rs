@@ -3003,6 +3003,17 @@ impl App {
                     delivered_count += 1;
                     wrote = true;
                 }
+            } else if task_idx.is_some()
+                && self.tabs[tab_idx].terminal.is_acp()
+                && self.tabs[tab_idx].terminal.is_busy()
+            {
+                // ACP turns cannot be steered mid-prompt; queue follow-ups for
+                // the next idle turn instead of racing session/prompt.
+                if let Some(ti) = task_idx {
+                    self.tasks[ti].queue.push(delivered_text.clone());
+                    delivered_count += 1;
+                    wrote = true;
+                }
             } else {
                 self.write_terminal(tab_idx, &delivered_text, true)?;
                 delivered_count += 1;
@@ -8773,5 +8784,93 @@ time.sleep(2)
             "failed launch must not be reported as started"
         );
         h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn stop_all_cancels_delegated_children_and_start_lead_relaunches_cancelled_lead() {
+        use konsol_core::OrchestrationMode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let orch_id = h
+            .app
+            .create_orchestration("Crew".into(), Some("Ship".into()));
+        h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
+        let _ = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let _ = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let old_lead_task = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
+
+        // Create a delegated child under the Lead; Stop All must cancel it too.
+        let child = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    parent: Some(old_lead_task.clone()),
+                    ..command_task_spec("Child", "cat", None)
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+
+        h.app.stop_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let lead_idx = h.app.resolve_task(&old_lead_task).unwrap();
+        assert_eq!(h.app.tasks[lead_idx].status, TaskStatus::Cancelled);
+        let child_idx = h.app.resolve_task(&child_id).unwrap();
+        assert_eq!(h.app.tasks[child_idx].status, TaskStatus::Cancelled);
+
+        // Start Lead after Stop All must relaunch the cancelled Lead even though
+        // its old tab/process is still alive (no zombie tab reuse).
+        assert!(h.app.tabs.iter().any(|t| t.terminal.is_alive()));
+        h.app.active_orchestration = Some(orch_id.clone());
+        h.app.start_all_orch_agents(&orch_id);
+        h.app.drain_pending().await;
+        let new_lead_task = h.app.orchestrations[0].agents[0]
+            .task_id
+            .clone()
+            .expect("new lead task");
+        assert_ne!(new_lead_task, old_lead_task);
+        assert_eq!(
+            h.app
+                .tasks
+                .iter()
+                .find(|t| t.id == new_lead_task)
+                .unwrap()
+                .status,
+            TaskStatus::Starting
+        );
+        assert!(h.app.active_orchestration.is_none());
+        assert_eq!(
+            h.app.tabs.get(h.app.active).map(|t| t.id.clone()),
+            h.app.orchestrations[0].agents[0].tab_id.clone()
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[test]
+    fn mcp_fallback_port_can_be_restarted_on_requested_port() {
+        let mut h = harness();
+        h.app.cfg.mcp.enabled = true;
+        h.app.cfg.mcp.port = 8080;
+        h.app.mcp_url = Some("http://127.0.0.1:8081/mcp".into());
+        h.app.mcp_actual_port = Some(8081);
+        h.app.on_mcp_server_restarted(
+            true,
+            8080,
+            Some("http://127.0.0.1:8081/mcp".into()),
+            Some(8081),
+            None,
+        );
+        assert_eq!(h.app.mcp_actual_port, Some(8081));
+        // Asking for 8080 again must trigger a restart (actual port differs),
+        // instead of claiming the port is unchanged.
+        h.app.apply_mcp_server_settings(true, 8080).unwrap();
+        assert!(
+            h.app.pending_mcp_restart.is_some(),
+            "fallback actual port must be compared with requested port"
+        );
     }
 }

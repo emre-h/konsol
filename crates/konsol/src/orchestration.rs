@@ -948,12 +948,22 @@ impl App {
             return;
         };
 
-        // If already running with an open, alive tab, jump straight to that tab.
-        // If the previous tab has already exited, close it and restart fresh.
+        // If the member's previous task was cancelled/failed (e.g. Stop All),
+        // its tab may still be alive but the agent is stopped: close it and
+        // relaunch fresh. Otherwise an alive tab is simply opened.
+        let member_status = self.orchestrations[oidx].agents[aidx]
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+            .map(|t| t.status);
+        let restart_stopped = matches!(
+            member_status,
+            Some(TaskStatus::Cancelled | TaskStatus::Failed)
+        );
         if let Some(tab_id) = self.orchestrations[oidx].agents[aidx].tab_id.clone()
             && let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id)
         {
-            if self.tabs[ti].terminal.is_alive() {
+            if self.tabs[ti].terminal.is_alive() && !restart_stopped {
                 if activate {
                     self.active_orchestration = None;
                     self.select_tab(ti);
@@ -1140,20 +1150,24 @@ impl App {
             .agents
             .iter()
             .filter(|a| {
+                let status = a
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .map(|t| t.status);
+                let stopped = matches!(status, Some(TaskStatus::Cancelled | TaskStatus::Failed));
                 let live_tab = a
                     .tab_id
                     .as_deref()
                     .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
                     .is_some_and(|t| t.terminal.is_alive());
-                if live_tab {
+                if live_tab && !stopped {
                     return false;
                 }
-                let is_done = a
-                    .task_id
-                    .as_deref()
-                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
-                    .is_some_and(|t| t.status == TaskStatus::Done);
-                !is_done
+                if status == Some(TaskStatus::Done) {
+                    return false;
+                }
+                true
             })
             .map(|a| a.id.clone())
             .collect();
@@ -1172,16 +1186,21 @@ impl App {
     }
 
     pub fn stop_all_orch_agents(&mut self, orch_id: &str) {
-        let Some(orch) = self.orchestrations.iter().find(|o| o.id == orch_id) else {
+        if !self.orchestrations.iter().any(|o| o.id == orch_id) {
             return;
-        };
-        let task_ids: Vec<String> = orch
-            .agents
-            .iter()
-            .filter_map(|a| a.task_id.clone())
+        }
+        // Include roster agents AND dynamically delegated children/grandchildren.
+        let task_ids: Vec<String> = self
+            .room_task_closure(orch_id)
+            .into_iter()
+            .map(|(tid, _)| tid)
             .collect();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut count = 0usize;
         for tid in task_ids {
+            if !seen.insert(tid.clone()) {
+                continue;
+            }
             if self
                 .tasks
                 .iter()

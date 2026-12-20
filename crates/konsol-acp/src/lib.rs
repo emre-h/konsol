@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
@@ -201,6 +201,10 @@ struct AcpInner {
     exit_code: Mutex<Option<i32>>,
     permission_policy: Mutex<PermissionPolicy>,
     scope: Mutex<Option<TaskScope>>,
+    /// Serializes `session/prompt` turns so concurrent prompt requests queue
+    /// instead of racing on the same ACP session.
+    prompt_lock: tokio::sync::Mutex<()>,
+    prompts_pending: AtomicUsize,
     events: UnboundedSender<AcpEvent>,
 }
 
@@ -278,6 +282,8 @@ impl AcpHandle {
             exit_code: Mutex::new(None),
             permission_policy: Mutex::new(req.permission_policy),
             scope: Mutex::new(req.scope.clone()),
+            prompt_lock: tokio::sync::Mutex::new(()),
+            prompts_pending: AtomicUsize::new(0),
             events,
         });
 
@@ -344,6 +350,7 @@ impl AcpHandle {
 
     pub fn is_busy(&self) -> bool {
         self.inner.busy.load(Ordering::SeqCst)
+            || self.inner.prompts_pending.load(Ordering::SeqCst) > 0
     }
 
     /// Update the effective permission policy / scope used by client-side ACP
@@ -388,10 +395,16 @@ impl AcpHandle {
     /// (no arbitrary sleep needed) and emits `PromptCompleted` / `PromptFailed`.
     pub fn send_prompt(&self, text: String) {
         let h = self.clone();
+        h.inner.prompts_pending.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            // Only one `session/prompt` may be in flight per ACP session; extra
+            // prompts queue behind the current turn. This also prevents two
+            // prompts racing during initial handshake.
+            let _prompt_guard = h.inner.prompt_lock.lock().await;
             let sid = match h.wait_ready().await {
                 Ok(sid) => sid,
                 Err(err) => {
+                    h.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
                     let _ = h.inner.events.send(AcpEvent::PromptFailed {
                         tag: h.inner.tag.clone(),
                         error: format!("{err:#}"),
@@ -408,6 +421,7 @@ impl AcpHandle {
             });
             let result = h.request("session/prompt", params).await;
             h.inner.busy.store(false, Ordering::SeqCst);
+            h.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
             match result {
                 Ok(val) => {
                     let stop_reason = val

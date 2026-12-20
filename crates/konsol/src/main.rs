@@ -41,6 +41,15 @@ use crate::app::{App, AppSignal};
 use crate::config::{Config, InstanceInfo, orchestrations_dir, state_dir};
 use crate::store::StateStore;
 
+struct McpRestartOutcome {
+    enabled: bool,
+    requested_port: u16,
+    server: Option<konsol_mcp::RunningServer>,
+    url: Option<String>,
+    port: Option<u16>,
+    err: Option<String>,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "konsol",
@@ -457,6 +466,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
         acp_tx.clone(),
         signal_tx.clone(),
     );
+    app.mcp_actual_port = running_server.as_ref().map(|s| s.port);
     app.attach_store(StateStore::with_orchestrations_dir(
         &state,
         &orchestrations_dir(),
@@ -510,41 +520,61 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
+    let (mcp_restart_tx, mut mcp_restart_rx) = unbounded_channel::<McpRestartOutcome>();
 
     loop {
         if let Some((enabled, host, port)) = app.pending_mcp_restart.take() {
-            if let Some(old) = running_server.take() {
-                old.stop().await;
-            }
-            if enabled {
-                let mcp_state = McpState::new(bus.clone(), env!("CARGO_PKG_VERSION"))
-                    .with_operator_token(Some(operator_token.clone()));
-                match serve(mcp_state, &host, port).await {
-                    Ok(server) => {
-                        tracing::info!("MCP server restarted on {}", server.url);
-                        let url = server.url.clone();
-                        let actual_port = server.port;
-                        instance.url = Some(url.clone());
-                        instance.port = Some(actual_port);
-                        let _ = instance.write();
-                        running_server = Some(server);
-                        app.on_mcp_server_restarted(true, port, Some(url), Some(actual_port), None);
-                    }
-                    Err(err) => {
-                        tracing::warn!("MCP server restart failed: {err:#}");
-                        instance.url = None;
-                        instance.port = None;
-                        let _ = instance.write();
-                        app.on_mcp_server_restarted(true, port, None, None, Some(err.to_string()));
-                    }
+            // Stop/bind in a background task so the TUI event loop keeps
+            // servicing in-flight MCP commands while the old server drains.
+            let old_server = running_server.take();
+            let tx = mcp_restart_tx.clone();
+            let bus = bus.clone();
+            let operator_token = operator_token.clone();
+            tokio::spawn(async move {
+                if let Some(old) = old_server {
+                    old.stop().await;
                 }
-            } else {
-                tracing::info!("MCP server stopped via Settings");
-                instance.url = None;
-                instance.port = None;
-                let _ = instance.write();
-                app.on_mcp_server_restarted(false, port, None, None, None);
-            }
+                if enabled {
+                    let mcp_state = McpState::new(bus, env!("CARGO_PKG_VERSION"))
+                        .with_operator_token(Some(operator_token));
+                    match serve(mcp_state, &host, port).await {
+                        Ok(server) => {
+                            tracing::info!("MCP server restarted on {}", server.url);
+                            let url = server.url.clone();
+                            let actual_port = server.port;
+                            let _ = tx.send(McpRestartOutcome {
+                                enabled: true,
+                                requested_port: port,
+                                server: Some(server),
+                                url: Some(url),
+                                port: Some(actual_port),
+                                err: None,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!("MCP server restart failed: {err:#}");
+                            let _ = tx.send(McpRestartOutcome {
+                                enabled: true,
+                                requested_port: port,
+                                server: None,
+                                url: None,
+                                port: None,
+                                err: Some(err.to_string()),
+                            });
+                        }
+                    }
+                } else {
+                    tracing::info!("MCP server stopped via Settings");
+                    let _ = tx.send(McpRestartOutcome {
+                        enabled: false,
+                        requested_port: port,
+                        server: None,
+                        url: None,
+                        port: None,
+                        err: None,
+                    });
+                }
+            });
         }
         if app.needs_draw {
             app.needs_draw = false;
@@ -558,6 +588,29 @@ async fn run_tui(cli: Cli) -> Result<()> {
         }
         tokio::select! {
             biased;
+            Some(outcome) = mcp_restart_rx.recv() => {
+                let McpRestartOutcome {
+                    enabled,
+                    requested_port,
+                    server,
+                    url,
+                    port,
+                    err,
+                } = outcome;
+                if let Some(server) = server {
+                    running_server = Some(server);
+                }
+                if enabled && err.is_none() {
+                    instance.url = url.clone();
+                    instance.port = port;
+                } else {
+                    instance.url = None;
+                    instance.port = None;
+                }
+                let _ = instance.write();
+                app.on_mcp_server_restarted(enabled, requested_port, url, port, err);
+                app.needs_draw = true;
+            }
             Some(signal) = signal_rx.recv() => {
                 app.handle_signal(signal);
                 app.drain_pending().await;
