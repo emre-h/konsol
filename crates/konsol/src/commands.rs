@@ -11422,6 +11422,7 @@ for line in sys.stdin:
                 "sftp.example.com".into(),
                 "".into(),
                 "22".into(),
+                "".into(),
             )
             .unwrap();
         assert_eq!(h.app.remotes.len(), 2);
@@ -11453,6 +11454,7 @@ for line in sys.stdin:
             host: "2001:db8::1".into(),
             port: 2222,
             user: Some("deploy".into()),
+            identity_file: None,
         };
         assert_eq!(
             crate::remotes::remote_command(&v6),
@@ -11466,6 +11468,27 @@ for line in sys.stdin:
                 ]
             )
         );
+        let ssh_v6 = RemoteConnection {
+            id: "remote-v6-ssh".into(),
+            name: "v6ssh".into(),
+            kind: RemoteKind::Ssh,
+            host: "[2001:db8::1]".into(),
+            port: 22,
+            user: None,
+            identity_file: Some("/tmp/id_ed25519".into()),
+        };
+        assert_eq!(
+            crate::remotes::remote_command(&ssh_v6),
+            (
+                "ssh".to_string(),
+                vec![
+                    "-i".into(),
+                    "/tmp/id_ed25519".into(),
+                    "--".into(),
+                    "2001:db8::1".into()
+                ]
+            )
+        );
         assert!(
             h.app
                 .save_remote(
@@ -11474,7 +11497,8 @@ for line in sys.stdin:
                     "bad".into(),
                     "a@b".into(),
                     "".into(),
-                    "22".into()
+                    "22".into(),
+                    "".into()
                 )
                 .is_err()
         );
@@ -11577,6 +11601,12 @@ for line in sys.stdin:
             "FOO=1 git push origin main",
             "env BAR=1 rm -rf /",
             "echo ok && bash -c \"sudo true\"",
+            "kubectl -n prod delete pod api",
+            "kubectl --context prod delete pod api",
+            "terraform -chdir=prod destroy",
+            "npm --workspace app publish",
+            "docker --context prod push",
+            "helm --namespace prod uninstall",
         ] {
             assert!(
                 crate::app::permission_command_is_critical(Some(cmd)),
@@ -11591,6 +11621,9 @@ for line in sys.stdin:
             "rm -rf /tmp/konsol-build",
             "git status",
             "FOO=1 echo git push",
+            "kubectl get pods",
+            "npm run build",
+            "echo kubectl -n prod delete",
         ] {
             assert!(
                 !crate::app::permission_command_is_critical(Some(cmd)),

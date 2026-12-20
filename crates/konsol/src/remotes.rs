@@ -1,7 +1,7 @@
 //! Saved Remote (SSH / SFTP) connections shown in the left sidebar and opened
 //! as interactive terminal tabs.
 
-use konsol_core::{EffortLevel, RemoteConnection, RemoteKind, RuntimeKind, Tone};
+use konsol_core::{EffortLevel, RemoteConnection, RemoteKind, RuntimeKind, Tone, expand_tilde};
 use serde_json::json;
 
 use crate::app::{App, Launch, Overlay};
@@ -9,9 +9,18 @@ use crate::config::McpInjectMode;
 
 /// Build the program and safe argument vector for a saved Remote connection.
 pub fn remote_command(remote: &RemoteConnection) -> (String, Vec<String>) {
+    let mut args = Vec::new();
+    if let Some(identity) = remote
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        args.push("-i".to_string());
+        args.push(identity.to_string());
+    }
     match remote.kind {
         RemoteKind::Ssh => {
-            let mut args = Vec::new();
             if remote.port != 22 {
                 args.push("-p".to_string());
                 args.push(remote.port.to_string());
@@ -23,7 +32,6 @@ pub fn remote_command(remote: &RemoteConnection) -> (String, Vec<String>) {
             ("ssh".to_string(), args)
         }
         RemoteKind::Sftp => {
-            let mut args = Vec::new();
             if remote.port != 22 {
                 args.push("-P".to_string());
                 args.push(remote.port.to_string());
@@ -43,6 +51,7 @@ pub struct ValidatedRemoteFields {
     pub host: String,
     pub user: Option<String>,
     pub port: u16,
+    pub identity_file: Option<String>,
 }
 
 pub fn validate_remote_fields(
@@ -50,6 +59,7 @@ pub fn validate_remote_fields(
     host: &str,
     user: &str,
     port: &str,
+    identity_file: &str,
 ) -> Result<ValidatedRemoteFields, (usize, String)> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -88,11 +98,21 @@ pub fn validate_remote_fields(
         return Err((4, "Port must be between 1 and 65535".to_string()));
     }
     let user = if user.is_empty() { None } else { Some(user) };
+    let identity = identity_file.trim();
+    let identity_file = if identity.is_empty() {
+        None
+    } else {
+        if identity.chars().any(char::is_control) {
+            return Err((5, "Identity file contains invalid characters".to_string()));
+        }
+        Some(expand_tilde(identity).to_string_lossy().into_owned())
+    };
     Ok(ValidatedRemoteFields {
         name,
         host,
         user,
         port: port_num,
+        identity_file,
     })
 }
 
@@ -100,29 +120,33 @@ impl App {
     /// Open the Add/Edit overlay for a saved SSH or SFTP connection.
     pub fn open_remote_editor(&mut self, kind: RemoteKind, editing_id: Option<&str>) {
         let existing = editing_id.and_then(|id| self.remotes.iter().find(|r| r.id == id).cloned());
-        let (editing_id, kind, name, host, user, port) = if let Some(remote) = existing {
-            (
-                Some(remote.id),
-                remote.kind,
-                remote.name,
-                remote.host,
-                remote.user.unwrap_or_default(),
-                remote.port.to_string(),
-            )
-        } else {
-            (
-                None,
-                kind,
-                String::new(),
-                String::new(),
-                String::new(),
-                "22".to_string(),
-            )
-        };
+        let (editing_id, kind, name, host, user, port, identity_file) =
+            if let Some(remote) = existing {
+                (
+                    Some(remote.id),
+                    remote.kind,
+                    remote.name,
+                    remote.host,
+                    remote.user.unwrap_or_default(),
+                    remote.port.to_string(),
+                    remote.identity_file.unwrap_or_default(),
+                )
+            } else {
+                (
+                    None,
+                    kind,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "22".to_string(),
+                    String::new(),
+                )
+            };
         let name_cursor = name.chars().count();
         let host_cursor = host.chars().count();
         let user_cursor = user.chars().count();
         let port_cursor = port.chars().count();
+        let identity_file_cursor = identity_file.chars().count();
         self.overlay = Some(Overlay::RemoteEditor {
             editing_id,
             kind,
@@ -134,12 +158,15 @@ impl App {
             user_cursor,
             port,
             port_cursor,
+            identity_file,
+            identity_file_cursor,
             active_field: 1,
             error: None,
         });
     }
 
     /// Validate and persist a saved Remote connection (add or update).
+    #[allow(clippy::too_many_arguments)]
     pub fn save_remote(
         &mut self,
         editing_id: Option<String>,
@@ -148,8 +175,10 @@ impl App {
         host: String,
         user: String,
         port: String,
+        identity_file: String,
     ) -> Result<(), String> {
-        let fields = validate_remote_fields(&name, &host, &user, &port).map_err(|(_, msg)| msg)?;
+        let fields = validate_remote_fields(&name, &host, &user, &port, &identity_file)
+            .map_err(|(_, msg)| msg)?;
         let id = editing_id.unwrap_or_else(|| self.next_id("remote"));
         let remote = RemoteConnection {
             id: id.clone(),
@@ -158,6 +187,7 @@ impl App {
             host: fields.host,
             port: fields.port,
             user: fields.user,
+            identity_file: fields.identity_file,
         };
         if let Some(pos) = self.remotes.iter().position(|r| r.id == id) {
             self.remotes[pos] = remote.clone();

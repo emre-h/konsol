@@ -945,6 +945,9 @@ pub struct RemoteConnection {
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Optional SSH identity file passed via `-i`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
 }
 
 fn default_remote_port() -> u16 {
@@ -955,13 +958,20 @@ impl RemoteConnection {
     pub fn destination(&self) -> String {
         let raw_host = self.host.trim();
         // sftp parses `host:path` on ':', so IPv6 literals must be bracketed.
-        let host = if self.kind == RemoteKind::Sftp
-            && raw_host.contains(':')
-            && !raw_host.starts_with('[')
-        {
-            format!("[{raw_host}]")
-        } else {
-            raw_host.to_string()
+        // ssh rejects brackets around an IPv6 literal, so strip them there.
+        let host = match self.kind {
+            RemoteKind::Ssh => raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_host)
+                .to_string(),
+            RemoteKind::Sftp => {
+                if raw_host.contains(':') && !raw_host.starts_with('[') {
+                    format!("[{raw_host}]")
+                } else {
+                    raw_host.to_string()
+                }
+            }
         };
         match self
             .user

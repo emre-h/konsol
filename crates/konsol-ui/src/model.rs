@@ -567,6 +567,8 @@ pub enum OverlayModel<'a> {
         user_cursor: usize,
         port: &'a str,
         port_cursor: usize,
+        identity_file: &'a str,
+        identity_file_cursor: usize,
         active_field: usize,
         error: Option<&'a str>,
     },

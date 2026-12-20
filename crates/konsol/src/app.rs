@@ -368,7 +368,9 @@ pub enum Overlay {
         user_cursor: usize,
         port: String,
         port_cursor: usize,
-        /// 0 = Kind, 1 = Name, 2 = Host, 3 = User, 4 = Port.
+        identity_file: String,
+        identity_file_cursor: usize,
+        /// 0 = Kind, 1 = Name, 2 = Host, 3 = User, 4 = Port, 5 = Identity file.
         active_field: usize,
         error: Option<String>,
     },
@@ -525,6 +527,7 @@ enum OverlayAction {
         host: String,
         user: String,
         port: String,
+        identity_file: String,
     },
     ConfirmQuit,
 }
@@ -616,6 +619,8 @@ pub struct App {
     #[cfg_attr(test, allow(dead_code))]
     pub last_cwd_poll: Instant,
     pub needs_draw: bool,
+    /// One-shot request for a full synchronized redraw (Ctrl+B L).
+    pub needs_full_redraw: bool,
     pub should_quit: bool,
     pub pending_commands: Vec<AppCommand>,
     pub ready_queued_tasks: Vec<String>,
@@ -703,6 +708,7 @@ impl App {
             selecting_mouse: false,
             last_cwd_poll: Instant::now(),
             needs_draw: true,
+            needs_full_redraw: false,
             should_quit: false,
             pending_commands: Vec::new(),
             ready_queued_tasks: Vec::new(),
@@ -4773,6 +4779,8 @@ impl App {
                 user_cursor,
                 port,
                 port_cursor,
+                identity_file,
+                identity_file_cursor,
                 active_field,
                 error,
                 ..
@@ -4787,6 +4795,7 @@ impl App {
                             cleaned.chars().filter(|c| c.is_ascii_digit()).collect();
                         text_input::insert_str(port, port_cursor, &digits, 5);
                     }
+                    5 => text_input::insert_str(identity_file, identity_file_cursor, &cleaned, 240),
                     _ => {}
                 }
                 *error = None;
@@ -6015,6 +6024,8 @@ impl App {
                 user_cursor,
                 port,
                 port_cursor,
+                identity_file,
+                identity_file_cursor,
                 active_field,
                 error,
             } => {
@@ -6023,12 +6034,12 @@ impl App {
                 match key.code {
                     KeyCode::Esc => keep_open = false,
                     KeyCode::Tab | KeyCode::Down => {
-                        *active_field = (*active_field + 1) % 5;
+                        *active_field = (*active_field + 1) % 6;
                         *error = None;
                     }
                     KeyCode::BackTab | KeyCode::Up => {
                         *active_field = if *active_field == 0 {
-                            4
+                            5
                         } else {
                             *active_field - 1
                         };
@@ -6039,7 +6050,13 @@ impl App {
                         *error = None;
                     }
                     KeyCode::Enter => {
-                        match crate::remotes::validate_remote_fields(name, host, user, port) {
+                        match crate::remotes::validate_remote_fields(
+                            name,
+                            host,
+                            user,
+                            port,
+                            identity_file,
+                        ) {
                             Err((field, msg)) => {
                                 *error = Some(msg);
                                 *active_field = field;
@@ -6052,6 +6069,7 @@ impl App {
                                     host: host.clone(),
                                     user: user.clone(),
                                     port: port.clone(),
+                                    identity_file: identity_file.clone(),
                                 });
                             }
                         }
@@ -6062,6 +6080,7 @@ impl App {
                             2 => text_input::backspace(host, host_cursor),
                             3 => text_input::backspace(user, user_cursor),
                             4 => text_input::backspace(port, port_cursor),
+                            5 => text_input::backspace(identity_file, identity_file_cursor),
                             _ => {}
                         }
                         *error = None;
@@ -6083,6 +6102,9 @@ impl App {
                         4 => {
                             text_input::apply_nav(key.code, port, port_cursor);
                         }
+                        5 => {
+                            text_input::apply_nav(key.code, identity_file, identity_file_cursor);
+                        }
                         _ => {}
                     },
                     KeyCode::Char(c) if !ctrl && !alt => {
@@ -6093,6 +6115,9 @@ impl App {
                             3 => text_input::insert_char(user, user_cursor, c, 60),
                             4 if c.is_ascii_digit() => {
                                 text_input::insert_char(port, port_cursor, c, 5);
+                            }
+                            5 => {
+                                text_input::insert_char(identity_file, identity_file_cursor, c, 240)
                             }
                             _ => {}
                         }
@@ -6434,9 +6459,12 @@ impl App {
                 host,
                 user,
                 port,
+                identity_file,
             }) => {
                 self.overlay = None;
-                if let Err(err) = self.save_remote(editing_id, kind, name, host, user, port) {
+                if let Err(err) =
+                    self.save_remote(editing_id, kind, name, host, user, port, identity_file)
+                {
                     self.toast(err, Tone::Danger);
                 }
             }
@@ -6471,6 +6499,11 @@ impl App {
                     }
                 }
                 'h' => self.set_focus(Focus::Left),
+                'l' if c == 'L' => {
+                    self.needs_full_redraw = true;
+                    self.needs_draw = true;
+                    self.toast("Refreshed screen", Tone::Info);
+                }
                 'l' => {
                     if self.hits.right_rect.is_some() {
                         self.set_focus(Focus::Right);
@@ -7598,6 +7631,7 @@ impl App {
                     host,
                     user,
                     port,
+                    identity_file,
                     ..
                 }) => Some((
                     editing_id.clone(),
@@ -7606,11 +7640,18 @@ impl App {
                     host.clone(),
                     user.clone(),
                     port.clone(),
+                    identity_file.clone(),
                 )),
                 _ => None,
             };
-            if let Some((editing_id, kind, name, host, user, port)) = data {
-                match crate::remotes::validate_remote_fields(&name, &host, &user, &port) {
+            if let Some((editing_id, kind, name, host, user, port, identity_file)) = data {
+                match crate::remotes::validate_remote_fields(
+                    &name,
+                    &host,
+                    &user,
+                    &port,
+                    &identity_file,
+                ) {
                     Err((field, msg)) => {
                         if let Some(Overlay::RemoteEditor {
                             active_field,
@@ -7624,7 +7665,15 @@ impl App {
                     }
                     Ok(_) => {
                         self.overlay = None;
-                        let _ = self.save_remote(editing_id, kind, name, host, user, port);
+                        let _ = self.save_remote(
+                            editing_id,
+                            kind,
+                            name,
+                            host,
+                            user,
+                            port,
+                            identity_file,
+                        );
                     }
                 }
             }
@@ -7641,7 +7690,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *active_field = idx.min(4);
+                *active_field = idx.min(5);
                 if idx == 0 {
                     *kind = kind.next();
                 }
@@ -8028,6 +8077,7 @@ impl App {
                 name,
                 host,
                 port,
+                identity_file,
                 error,
                 ..
             }) => json!({
@@ -8036,6 +8086,7 @@ impl App {
                 "name": name,
                 "host": host,
                 "port": port,
+                "identity_file": identity_file,
                 "error": error,
             }),
             Some(Overlay::ToolbarEditor { scope, label, .. }) => json!({
@@ -8904,6 +8955,8 @@ impl App {
                 user_cursor,
                 port,
                 port_cursor,
+                identity_file,
+                identity_file_cursor,
                 active_field,
                 error,
             }) => Some(OverlayModel::RemoteEditor {
@@ -8917,6 +8970,8 @@ impl App {
                 user_cursor: *user_cursor,
                 port: port.as_str(),
                 port_cursor: *port_cursor,
+                identity_file: identity_file.as_str(),
+                identity_file_cursor: *identity_file_cursor,
                 active_field: *active_field,
                 error: error.as_deref(),
             }),
@@ -9307,6 +9362,30 @@ fn is_env_assignment(token: &ShellToken) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn subcommand_matches(rest: &[ShellToken], targets: &[&str], value_flags: &[&str]) -> bool {
+    let mut j = 0usize;
+    while j < rest.len() {
+        let tok = rest[j].text.as_str();
+        if targets.contains(&tok) {
+            return true;
+        }
+        if tok == "--" {
+            j += 1;
+            continue;
+        }
+        if value_flags.contains(&tok) {
+            j += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            j += 1;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 fn git_rest_is_push(rest: &[ShellToken]) -> bool {
     let mut j = 0;
     while j < rest.len() {
@@ -9485,34 +9564,116 @@ fn permission_command_is_critical_inner(cmd: &str, depth: usize) -> bool {
                     return true;
                 }
             }
-            "npm" | "cargo" | "docker" => {
-                if seg
-                    .get(i + 1)
-                    .is_some_and(|t| matches!(t.text.as_str(), "publish" | "push"))
-                {
+            "npm" => {
+                if subcommand_matches(
+                    &seg[i + 1..],
+                    &["publish"],
+                    &[
+                        "--workspace",
+                        "-w",
+                        "--prefix",
+                        "--registry",
+                        "--userconfig",
+                        "--cache",
+                        "--loglevel",
+                        "--omit",
+                        "--include",
+                    ],
+                ) {
+                    return true;
+                }
+            }
+            "cargo" => {
+                if subcommand_matches(
+                    &seg[i + 1..],
+                    &["publish"],
+                    &[
+                        "-C",
+                        "--manifest-path",
+                        "--package",
+                        "-p",
+                        "--config",
+                        "--target",
+                        "--target-dir",
+                        "--registry",
+                        "--index",
+                        "--token",
+                    ],
+                ) {
+                    return true;
+                }
+            }
+            "docker" => {
+                if subcommand_matches(
+                    &seg[i + 1..],
+                    &["push"],
+                    &[
+                        "--context",
+                        "-c",
+                        "--config",
+                        "--log-level",
+                        "-l",
+                        "--host",
+                        "-H",
+                        "--tlscacert",
+                        "--tlscert",
+                        "--tlskey",
+                    ],
+                ) {
                     return true;
                 }
             }
             "twine" => {
-                if seg.get(i + 1).is_some_and(|t| t.text == "upload") {
+                if subcommand_matches(
+                    &seg[i + 1..],
+                    &["upload"],
+                    &["-r", "--repository", "--repository-url", "-u", "-p"],
+                ) {
                     return true;
                 }
             }
             "terraform" => {
-                if seg
-                    .get(i + 1)
-                    .is_some_and(|t| matches!(t.text.as_str(), "apply" | "destroy"))
-                {
+                if subcommand_matches(&seg[i + 1..], &["apply", "destroy"], &[]) {
                     return true;
                 }
             }
             "kubectl" => {
-                if seg.get(i + 1).is_some_and(|t| t.text == "delete") {
+                if subcommand_matches(
+                    &seg[i + 1..],
+                    &["delete"],
+                    &[
+                        "-n",
+                        "--namespace",
+                        "--context",
+                        "--cluster",
+                        "--user",
+                        "--kubeconfig",
+                        "-s",
+                        "--server",
+                        "--token",
+                        "--as",
+                        "--as-group",
+                        "--request-timeout",
+                        "--cache-dir",
+                    ],
+                ) {
                     return true;
                 }
             }
             "helm" => {
-                if seg.get(i + 1).is_some_and(|t| t.text == "uninstall") {
+                if subcommand_matches(
+                    &seg[i + 1..],
+                    &["uninstall"],
+                    &[
+                        "-n",
+                        "--namespace",
+                        "--kube-context",
+                        "--kubeconfig",
+                        "--registry-config",
+                        "--repository-cache",
+                        "--repository-config",
+                    ],
+                ) {
                     return true;
                 }
             }

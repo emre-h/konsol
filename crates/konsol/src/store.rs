@@ -739,6 +739,7 @@ mod tests {
             host: "example.com".into(),
             port: 22,
             user: None,
+            identity_file: None,
         };
         let state = PersistedState {
             version: PersistedState::CURRENT_VERSION,

@@ -4427,6 +4427,8 @@ fn render_overlay(
             user_cursor,
             port,
             port_cursor,
+            identity_file,
+            identity_file_cursor,
             active_field,
             error,
         } => {
@@ -4472,6 +4474,9 @@ fn render_overlay(
             lines.push(Line::default());
             lines.push(plain_line("Port (default 22):", field_lbl(4)));
             field_value(4, port, *port_cursor, &mut lines);
+            lines.push(Line::default());
+            lines.push(plain_line("Identity file (-i, optional):", field_lbl(5)));
+            field_value(5, identity_file, *identity_file_cursor, &mut lines);
             if let Some(err) = error {
                 lines.push(plain_line(
                     format!("Error: {err}"),
@@ -5091,19 +5096,9 @@ fn render_overlay(
                 }
             }
         }
-        OverlayModel::RemoteEditor {
-            error,
-            active_field,
-            ..
-        } => {
-            for (field, row) in [(0u8, 0u16), (1, 3), (2, 6), (3, 9), (4, 12)] {
+        OverlayModel::RemoteEditor { error, .. } => {
+            for (field, row) in [(0u8, 0u16), (1, 3), (2, 6), (3, 9), (4, 12), (5, 15)] {
                 if row < padded.height {
-                    let marker = if *active_field == field as usize {
-                        "▸ "
-                    } else {
-                        "  "
-                    };
-                    let _ = marker;
                     overlay_hits.push((
                         Rect::new(padded.x, padded.y + row, padded.width, 1),
                         format!("@remote-ed:field:{field}"),
@@ -5111,16 +5106,20 @@ fn render_overlay(
                 }
             }
             let err_rows = usize::from(error.is_some());
-            let btn_row = (14 + err_rows) as u16;
+            let btn_row = (18 + err_rows) as u16;
             if btn_row < padded.height {
-                overlay_hits.push((
-                    Rect::new(padded.x, padded.y + btn_row, 8, 1),
-                    "@remote-ed:save".into(),
-                ));
-                overlay_hits.push((
-                    Rect::new(padded.x + 11, padded.y + btn_row, 8, 1),
-                    "@remote-ed:cancel".into(),
-                ));
+                if padded.x + 8 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + btn_row, 8, 1),
+                        "@remote-ed:save".into(),
+                    ));
+                }
+                if padded.x + 19 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(padded.x + 11, padded.y + btn_row, 8, 1),
+                        "@remote-ed:cancel".into(),
+                    ));
+                }
             }
         }
         OverlayModel::ToolbarEditor { error, .. } => {
@@ -5429,7 +5428,10 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "Ctrl+Esc / Ctrl+Q",
             "Open Quit confirmation dialog from anywhere",
         ),
-        ("Ctrl+B  m / ? / q", "MCP info / help / quit dialog"),
+        (
+            "Ctrl+B  L / m / ? / q",
+            "Force full screen refresh / MCP info / help / quit dialog",
+        ),
     ];
     let mut lines = Vec::new();
     for (key, desc) in HELP {
