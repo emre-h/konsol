@@ -3366,6 +3366,7 @@ fn render_overlay(
             mcp_port_cursor,
             editing_port,
             mcp_active_url,
+            auto_mode,
             selected,
             plugins_installed,
             plugins_total,
@@ -3463,6 +3464,35 @@ fn render_overlay(
                 hex_spans.push(Span::styled(hex_display, Style::new().fg(theme.info)));
             }
             lines.push(Line::from(hex_spans));
+            let auto_idx = hex_idx + 1;
+            let auto_sel = *selected == auto_idx && !editing_any;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if auto_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "Auto mode: ",
+                    if auto_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+                Span::styled(
+                    if *auto_mode {
+                        "[x] ON  — approve permissions automatically (no prompts; ReadOnly stays read-only)"
+                    } else {
+                        "[ ] OFF — ask user when policy requires approval"
+                    },
+                    Style::new()
+                        .fg(if *auto_mode { theme.success } else { theme.warning })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
             lines.push(Line::default());
             let (srv_dot, srv_status, srv_color) = match mcp_active_url {
                 Some(url) => ("● ", url.to_string(), theme.success),
@@ -3476,7 +3506,7 @@ fn render_overlay(
                 Span::styled(srv_dot, Style::new().fg(srv_color)),
                 Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
             ]));
-            let mcp_toggle_idx = hex_idx + 1;
+            let mcp_toggle_idx = hex_idx + 2;
             let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -3507,7 +3537,7 @@ fn render_overlay(
                     }),
                 ),
             ]));
-            let mcp_port_idx = hex_idx + 2;
+            let mcp_port_idx = hex_idx + 3;
             let mcp_port_sel = (*selected == mcp_port_idx && !*editing_hex) || *editing_port;
             let mut port_spans = vec![
                 Span::styled(
@@ -3546,7 +3576,7 @@ fn render_overlay(
             }
             lines.push(Line::from(port_spans));
             lines.push(Line::default());
-            let plug_idx = hex_idx + 3;
+            let plug_idx = hex_idx + 4;
             let plug_sel = *selected == plug_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4211,23 +4241,29 @@ fn render_overlay(
                     "@settings:hex".into(),
                 ));
             }
-            // hex_row + 1 is blank, hex_row + 2 is MCP & Hooks Server header
-            let mcp_toggle_row = hex_row + 3;
+            // hex_row + 1 is Auto mode, +2 blank, +3 MCP header, +4 toggle, +5 port, +6 blank, +7 plugins
+            let auto_row = hex_row + 1;
+            if auto_row < padded.height {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y + auto_row, padded.width, 1),
+                    "@settings:auto-mode".into(),
+                ));
+            }
+            let mcp_toggle_row = hex_row + 4;
             if mcp_toggle_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + mcp_toggle_row, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
-            let mcp_port_row = hex_row + 4;
+            let mcp_port_row = hex_row + 5;
             if mcp_port_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + mcp_port_row, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
-            // hex_row + 5 is blank, hex_row + 6 is ACP Plugins
-            let plug_row = hex_row + 6;
+            let plug_row = hex_row + 7;
             if plug_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + plug_row, padded.width, 1),

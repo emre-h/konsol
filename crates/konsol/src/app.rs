@@ -433,6 +433,7 @@ enum OverlayAction {
     ApplyAccent(String),
     ToggleMcpServer,
     ApplyMcpPort(u16),
+    ToggleAutoMode,
     ChooseProjectFolder(PathBuf),
     SelectProjectById(String),
     OpenFolderPickerFromList,
@@ -931,6 +932,17 @@ impl App {
             self.agent_names_ordered()
         } else {
             agents
+        }
+    }
+
+    /// Effective runtime permission policy: in Auto mode every non-ReadOnly
+    /// policy is treated as AutoAll so agents run without approval prompts.
+    /// ReadOnly tasks stay read-only.
+    pub fn effective_permission_policy(&self, policy: PermissionPolicy) -> PermissionPolicy {
+        if self.cfg.auto_mode && policy != PermissionPolicy::ReadOnly {
+            PermissionPolicy::AutoAll
+        } else {
+            policy
         }
     }
 
@@ -1446,7 +1458,8 @@ impl App {
                     mcp_servers,
                     resume_session_id: launch.resume_session_id.clone(),
                     client_version: env!("CARGO_PKG_VERSION").to_string(),
-                    permission_policy: self.cfg.default_permission_policy,
+                    permission_policy: self
+                        .effective_permission_policy(self.cfg.default_permission_policy),
                     scope: None,
                 },
                 self.acp_tx.clone(),
@@ -3039,9 +3052,11 @@ impl App {
             .iter()
             .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()));
         let task_id = task_idx.map(|i| self.tasks[i].id.clone());
-        let policy = task_idx
-            .map(|i| self.tasks[i].permission_policy)
-            .unwrap_or(self.cfg.default_permission_policy);
+        let policy = self.effective_permission_policy(
+            task_idx
+                .map(|i| self.tasks[i].permission_policy)
+                .unwrap_or(self.cfg.default_permission_policy),
+        );
         let scope = task_idx.and_then(|i| self.tasks[i].scope.clone());
         let worktree_root = task_idx
             .and_then(|i| self.tasks[i].worktree.as_ref())
@@ -5083,9 +5098,10 @@ impl App {
             } => {
                 let preset_count = ThemeAccentPreset::ALL.len();
                 let hex_idx = preset_count;
-                let mcp_toggle_idx = preset_count + 1;
-                let mcp_port_idx = preset_count + 2;
-                let plugins_idx = preset_count + 3;
+                let auto_idx = preset_count + 1;
+                let mcp_toggle_idx = preset_count + 2;
+                let mcp_port_idx = preset_count + 3;
+                let plugins_idx = preset_count + 4;
                 if *editing_hex {
                     match key.code {
                         KeyCode::Esc => {
@@ -5163,9 +5179,15 @@ impl App {
                                 *selected += 1;
                             }
                         }
-                        KeyCode::Char(' ') if *selected == mcp_toggle_idx => {
+                        KeyCode::Char(' ')
+                            if *selected == auto_idx || *selected == mcp_toggle_idx =>
+                        {
                             *error = None;
-                            action = Some(OverlayAction::ToggleMcpServer);
+                            action = Some(if *selected == auto_idx {
+                                OverlayAction::ToggleAutoMode
+                            } else {
+                                OverlayAction::ToggleMcpServer
+                            });
                         }
                         KeyCode::Enter => {
                             if *selected < preset_count {
@@ -5180,6 +5202,9 @@ impl App {
                                 }
                                 *custom_hex_cursor = custom_hex.chars().count();
                                 *error = None;
+                            } else if *selected == auto_idx {
+                                *error = None;
+                                action = Some(OverlayAction::ToggleAutoMode);
                             } else if *selected == mcp_toggle_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleMcpServer);
@@ -5529,6 +5554,7 @@ impl App {
                 | Some(OverlayAction::ApplyAccent(_))
                 | Some(OverlayAction::ToggleMcpServer)
                 | Some(OverlayAction::ApplyMcpPort(_))
+                | Some(OverlayAction::ToggleAutoMode)
         );
         let consumed = action.is_some() && !keep_for_refresh;
         if !consumed {
@@ -5665,6 +5691,13 @@ impl App {
                     && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
                 {
                     *error = Some(err);
+                }
+            }
+            Some(OverlayAction::ToggleAutoMode) => {
+                let next = !self.cfg.auto_mode;
+                self.apply_auto_mode(next);
+                if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
+                    *selected = ThemeAccentPreset::ALL.len() + 1;
                 }
             }
             Some(OverlayAction::ChooseProjectFolder(path)) => {
@@ -6245,7 +6278,7 @@ impl App {
                 editing_port,
                 ..
             } if !*editing_hex && !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 3;
+                let max_idx = ThemeAccentPreset::ALL.len() + 4;
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -6554,6 +6587,22 @@ impl App {
             {
                 *error = Some(err);
             }
+        } else if token == "@settings:auto-mode" {
+            let next = !self.cfg.auto_mode;
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 1;
+                *editing_hex = false;
+                *editing_port = false;
+                *error = None;
+            }
+            self.apply_auto_mode(next);
         } else if token == "@settings:mcp-port" {
             if let Some(Overlay::Settings {
                 selected,
@@ -7041,6 +7090,7 @@ impl App {
                 "default_agent": self.cfg.default_agent,
                 "default_runtime": self.cfg.default_runtime.as_str(),
                 "default_permission_policy": self.cfg.default_permission_policy.as_str(),
+                "auto_mode": self.cfg.auto_mode,
                 "auto_verify": self.cfg.auto_verify,
                 "persist_state": self.cfg.persist_state,
                 "idle_after_ms": self.cfg.idle_after_ms,
@@ -7750,6 +7800,7 @@ impl App {
                 mcp_port_cursor: *mcp_port_cursor,
                 editing_port: *editing_port,
                 mcp_active_url: self.mcp_url.as_deref(),
+                auto_mode: self.cfg.auto_mode,
                 selected: *selected,
                 plugins_installed,
                 plugins_total,
@@ -7890,7 +7941,7 @@ impl App {
                     "↑↓ choose adapter · Enter / click Install · r refresh · Esc close"
                 }
                 Some(Overlay::Settings { .. }) => {
-                    "↑↓ choose accent / ACP Plugins · Enter apply · Esc close"
+                    "↑↓ choose · Enter/Space toggle or apply · Esc close"
                 }
                 Some(Overlay::FolderPicker { .. }) => {
                     "↑↓ select · Enter/→ Go · c/Space Choose · n New Folder · . hidden · Esc"

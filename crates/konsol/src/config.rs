@@ -38,6 +38,10 @@ pub struct Config {
     pub default_runtime: RuntimeKind,
     /// Default ACP permission policy for tasks without an explicit role/policy.
     pub default_permission_policy: PermissionPolicy,
+    /// Global Auto mode (default on): ACP permission requests are approved
+    /// automatically without prompting the user. ReadOnly tasks remain
+    /// read-only; turn this off to fall back to policy-driven AskUser prompts.
+    pub auto_mode: bool,
     /// Shell program; defaults to `$SHELL` or `/bin/sh`.
     pub default_shell: Option<String>,
     /// Root directory for git worktrees (default `~/.konsol/worktrees`).
@@ -72,6 +76,7 @@ impl Default for Config {
             default_agent: "opencode".to_string(),
             default_runtime: RuntimeKind::Auto,
             default_permission_policy: PermissionPolicy::AutoInWorktree,
+            auto_mode: true,
             default_shell: None,
             worktree_root: None,
             scrollback_lines: 5000,

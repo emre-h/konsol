@@ -206,6 +206,26 @@ impl App {
         Ok(())
     }
 
+    pub fn apply_auto_mode(&mut self, enabled: bool) {
+        self.cfg.auto_mode = enabled;
+        #[cfg(not(test))]
+        if let Ok(path) = crate::config::Config::path()
+            && let Err(err) = self.cfg.save_to(&path)
+        {
+            tracing::warn!(
+                "failed to save Auto mode setting to {}: {err:#}",
+                path.display()
+            );
+        }
+        let note = if enabled {
+            "Auto mode ON — permissions auto-approved (ReadOnly tasks stay read-only)"
+        } else {
+            "Auto mode OFF — policies may ask for approval"
+        };
+        self.log_activity("permission", note, Tone::Info, None, None);
+        self.toast(note, Tone::Info);
+    }
+
     pub fn on_mcp_server_restarted(
         &mut self,
         enabled: bool,

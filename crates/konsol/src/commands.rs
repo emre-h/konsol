@@ -1389,7 +1389,7 @@ impl App {
                 .iter()
                 .find(|t| t.id == task_id)
                 .and_then(|t| t.scope.clone());
-            acp.set_fs_policy(permission_policy, scope);
+            acp.set_fs_policy(self.effective_permission_policy(permission_policy), scope);
         }
 
         // Flush any Comms messages queued while this orchestration member was unstarted.
@@ -4053,6 +4053,7 @@ mod tests {
         Config {
             inject_agent_context: false,
             queue_idle_ms: 200,
+            auto_mode: false,
             ..Default::default()
         }
     }
@@ -9243,6 +9244,180 @@ time.sleep(2)
             4,
             "blank bottom margin sits between the action bar and main workspace"
         );
+        h.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn auto_mode_default_on_auto_approves_ask_user_acp_permissions() {
+        use konsol_core::PermissionPolicy;
+
+        // Default config enables Auto mode.
+        assert!(Config::default().auto_mode);
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("mock_acp_auto.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    m = json.loads(line)
+    mid = m.get("id")
+    meth = m.get("method")
+    p = m.get("params") or {}
+    if meth == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock","version":"1"}}})
+    elif meth == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-auto-1"}})
+    elif meth == "session/prompt":
+        sid = p["sessionId"]
+        send({"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{
+            "sessionId":sid,
+            "toolCall":{"toolCallId":"tc-1","title":"Write file","kind":"edit","locations":[{"path":"a.txt"}]},
+            "options":[
+                {"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+                {"optionId":"reject","name":"Reject","kind":"reject_once"}
+            ]
+        }})
+        resp = json.loads(sys.stdin.readline())
+        out = resp["result"]["outcome"]["outcome"]
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"outcome=" + out}}}})
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+"#,
+        )
+        .unwrap();
+        let mut cfg = fast_cfg();
+        cfg.auto_mode = true;
+        cfg.agents.insert(
+            "mockacp".into(),
+            crate::config::AgentConfig {
+                command: "python3".into(),
+                args: vec![],
+                startup_delay_ms: 0,
+                description: "Mock ACP".into(),
+                runtime: RuntimeKind::Acp,
+                acp_command: Some("python3".into()),
+                acp_args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        let mut h = harness_with(cfg, tmp.path().to_path_buf());
+        // Effective policy mapping: every non-ReadOnly policy auto-approves;
+        // ReadOnly stays read-only even in Auto mode.
+        assert_eq!(
+            h.app.effective_permission_policy(PermissionPolicy::AskUser),
+            PermissionPolicy::AutoAll
+        );
+        assert_eq!(
+            h.app
+                .effective_permission_policy(PermissionPolicy::AutoInWorktree),
+            PermissionPolicy::AutoAll
+        );
+        assert_eq!(
+            h.app
+                .effective_permission_policy(PermissionPolicy::ReadOnly),
+            PermissionPolicy::ReadOnly
+        );
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Auto worker".into(),
+                    prompt: Some("edit file".into()),
+                    agent: Some("mockacp".into()),
+                    permission_policy: Some(PermissionPolicy::AskUser),
+                    runtime: Some(RuntimeKind::Acp),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let _task_id = created["task_id"].as_str().unwrap().to_string();
+        // Wait for the permission request record; Auto mode resolves it
+        // immediately without creating a pending approval.
+        let start = Instant::now();
+        let mut approved = false;
+        while start.elapsed() < Duration::from_secs(5) {
+            h.pump();
+            let list = h
+                .app
+                .execute_command(AppCommand::PermissionList {
+                    pending_only: false,
+                })
+                .await
+                .unwrap();
+            if list["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["status"] == "auto_approved")
+            {
+                assert_eq!(
+                    list["pending_count"].as_u64().unwrap_or(0),
+                    0,
+                    "Auto mode must not leave pending approval requests"
+                );
+                approved = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            approved,
+            "AskUser permission should be auto-approved in Auto mode"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn settings_auto_mode_row_toggles_and_defaults_to_on() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(Config::default(), tmp.path().to_path_buf());
+        assert!(h.app.cfg.auto_mode, "Auto mode defaults to ON");
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+        h.app.open_settings();
+        h.app.draw(&mut terminal).unwrap();
+        let row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:auto-mode")
+            .map(|(r, _)| *r)
+            .expect("Settings should expose clickable Auto mode row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 2,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.cfg.auto_mode, "clicking Auto mode toggles it OFF");
+        h.app.draw(&mut terminal).unwrap();
+        let row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:auto-mode")
+            .map(|(r, _)| *r)
+            .expect("Auto mode row still present");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 2,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.cfg.auto_mode, "clicking again toggles Auto mode ON");
         h.app.shutdown_all().await;
     }
 }

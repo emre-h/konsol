@@ -171,6 +171,9 @@ Typical automation loop:
   - `verify_cmd`: shell command run before finalising `done` (e.g. `"cargo test"`);
     failures are fed back automatically up to `max_verify_retries` (default 2)
   - `permission_policy`: `"auto_in_worktree" | "auto_all" | "ask_user" | "read_only"`
+    (Auto mode is ON by default in Konsol settings: non-`read_only` permissions
+    are auto-approved without prompts; `read_only` stays read-only. Turn Auto
+    mode off in Settings to get policy-driven approval prompts.)
 - `delegate_task { parent?, title, prompt, agent?, worktree?, role?, scope?, depends_on?, verify_cmd?, permission_policy?, runtime?, wait?, timeout_ms? }`:
   starts a child agent task under `parent` (auto-filled from your per-task MCP URL).
   With `wait: true` blocks until terminal status; with `wait: false` posts the
@@ -181,7 +184,8 @@ Typical automation loop:
 - `task_verify { task?, command? }`: run or re-run the verification gate.
 - `permission_list { pending_only? }` & `permission_respond { request_id, decision }`:
   inspect and approve/reject pending ACP permission requests (also rendered as
-  clickable sidebar buttons).
+  clickable sidebar buttons). Agent tasks cannot call `permission_respond`
+  themselves; only the user/operator can approve or reject.
 - `task_wait { task, timeout_ms? }` blocks until any task reaches a terminal
   status and returns `{ timed_out, status, task, screen_tail }`.
 - `task_create` (or `task_orchestrate` with a `tasks` array) starts tracked work:

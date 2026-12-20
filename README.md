@@ -263,7 +263,7 @@ Use `ui_update_widget` to update in place (must preserve `kind`; `""` clears `ti
 - **DAG scheduling (`depends_on`):** Tasks with unmet dependencies stay `queued` without spawning a tab/worktree. Once all dependencies reach `done`, Konsol launches the task automatically with a summary of completed dependencies (including branches). If any dependency reaches `failed`/`cancelled`, all transitive blocked dependents (`A → B → C`) are cancelled automatically.
 - **Verification gates (`verify_cmd`):** Every completion path (`task_complete`, `task_set_status("done")`, PTY exit 0, and ACP `PromptCompleted` / `Exited`) routes through the same verification gate (`120 s` timeout, `8 KB` output cap). If `verify_cmd` passes, the task becomes `done`; if it fails, Konsol feeds the failure output back to the agent automatically up to `max_verify_retries` (default 2). Cancelled tasks stay locked and cannot be completed or resurrected by late verification signals. You can also trigger verification manually via `task_verify`.
 - **Structured completion (`task_complete`):** Workers report `summary`, `files_changed`, `verification`, `risks`, and `followups`. This structured handoff + verification gate status is delivered cleanly to the parent's inbox instead of noisy raw screen scrapes.
-- **ACP permission policies (`permission_policy`):** `auto_in_worktree` (auto-allows read-only calls and safe mutations inside the task's worktree/scope, prompts the user in the right sidebar for out-of-scope or destructive operations), `auto_all`, `ask_user`, `read_only`. Manage pending approvals via clickable right-panel buttons or `permission_list` / `permission_respond`.
+- **ACP permission policies (`permission_policy`):** `auto_in_worktree` (auto-allows read-only calls and safe mutations inside the task's worktree/scope, prompts the user in the right sidebar for out-of-scope or destructive operations), `auto_all`, `ask_user`, `read_only`. **Auto mode** (`auto_mode = true`, default, toggleable from Settings → Auto mode) auto-approves all non-`read_only` permission requests without prompting; `read_only` tasks remain read-only. Turn Auto mode off to fall back to policy-driven approvals (manage pending ones via right-panel buttons or `permission_list` / `permission_respond`; agent tasks themselves can never approve permissions).
 - **Worktrees & merge:** `worktree: true` runs `git worktree add -b konsol/<slug> <worktree_root>/<repo>/<slug> HEAD` (or `base`), leaving your main checkout untouched. Merge finished branches cleanly with **`worktree_merge`** (`squash`, `target_branch`, `remove_after`).
 - **Statuses:** `queued` → `starting` → `working` → `waiting` → `done` / `failed` / `cancelled`.
 - **`delegate_task`:** Parent/child lineage tree with `wait: true` (blocks and returns result) or `wait: false` (posts structured result to parent's inbox + queues a wake prompt on the parent).
@@ -293,6 +293,7 @@ See [`examples/orchestrator-prompt.md`](examples/orchestrator-prompt.md) and the
 default_agent = "opencode"
 default_runtime = "auto"                  # auto (ACP when adapter is available, else PTY) | acp | pty
 default_permission_policy = "auto_in_worktree"
+auto_mode = true                          # Auto mode (default): auto-approve ACP permissions; ReadOnly tasks stay read-only
 scrollback_lines = 5000
 idle_after_ms = 8000
 queue_idle_ms = 1500

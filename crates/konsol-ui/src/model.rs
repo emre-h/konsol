@@ -477,6 +477,7 @@ pub enum OverlayModel<'a> {
         mcp_port_cursor: usize,
         editing_port: bool,
         mcp_active_url: Option<&'a str>,
+        auto_mode: bool,
         selected: usize,
         plugins_installed: usize,
         plugins_total: usize,
