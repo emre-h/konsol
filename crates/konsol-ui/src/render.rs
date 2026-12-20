@@ -551,15 +551,38 @@ fn render_toolbar(
     }
     buf.set_style(area, Style::new().bg(theme.bg).fg(theme.text));
 
-    // Right-aligned "+ Action" chip so users can customize the Action Ribbon manually at any time.
+    // Right-aligned "✎" edit-mode toggle (far right) + "+ Action" chip to its left.
+    let edit_label = " ✎ ";
+    let edit_w = str_width(edit_label) as u16;
+    let edit_x = area.right().saturating_sub(edit_w + 1);
     let add_label = if toolbar.buttons.is_empty() {
         " + Add Action "
     } else {
         " + "
     };
     let add_w = str_width(add_label) as u16;
-    let add_x = area.right().saturating_sub(add_w + 1);
+    let add_x = edit_x.saturating_sub(add_w + 1);
     let limit_x = add_x.saturating_sub(1);
+    if edit_w > 0 && edit_x > area.x + 8 {
+        let edit_y = area.y + area.height / 2;
+        let edit_rect = Rect::new(edit_x, edit_y, edit_w, 1);
+        let (bg, fg) = if toolbar.edit_mode {
+            (theme.accent, theme.terminal_bg)
+        } else {
+            (theme.surface_alt, theme.accent)
+        };
+        buf.set_style(edit_rect, Style::new().bg(bg).fg(fg));
+        buf.set_line(
+            edit_x,
+            edit_y,
+            &Line::from(Span::styled(
+                edit_label,
+                Style::new().fg(fg).add_modifier(Modifier::BOLD),
+            )),
+            edit_w,
+        );
+        hits.toolbar_hits.push((edit_rect, "@tb:edit".to_string()));
+    }
     if add_x > area.x + 8 {
         let add_y = area.y + area.height / 2;
         let add_rect = Rect::new(add_x, add_y, add_w, 1);
@@ -603,18 +626,30 @@ fn render_toolbar(
     if !toolbar.multiline || area.height < 3 {
         for btn in &toolbar.buttons {
             let glyph = btn.icon.first().map(String::as_str).unwrap_or("");
-            let text = if glyph.is_empty() {
+            let mut text = if glyph.is_empty() {
                 format!(" {} ", btn.label)
             } else {
                 format!(" {glyph} {} ", btn.label)
             };
+            if toolbar.edit_mode {
+                text = format!("⠿{text}");
+            }
             let w = (str_width(&text) as u16).min(limit_x.saturating_sub(x));
             if w < 3 {
                 break;
             }
             let rect = Rect::new(x, area.y, w, 1);
-            let fg = theme.tone(btn.tone);
-            buf.set_style(rect, Style::new().bg(theme.surface_alt).fg(fg));
+            let fg = if toolbar.edit_mode {
+                theme.bright
+            } else {
+                theme.tone(btn.tone)
+            };
+            let bg = if toolbar.edit_mode {
+                theme.selection_bg
+            } else {
+                theme.surface_alt
+            };
+            buf.set_style(rect, Style::new().bg(bg).fg(fg));
             buf.set_line(
                 x,
                 area.y,
@@ -641,8 +676,17 @@ fn render_toolbar(
                 break;
             }
             let rect = Rect::new(x, area.y, tile_w, 3);
-            let fg = theme.tone(btn.tone);
-            buf.set_style(rect, Style::new().bg(theme.surface_alt).fg(fg));
+            let fg = if toolbar.edit_mode {
+                theme.bright
+            } else {
+                theme.tone(btn.tone)
+            };
+            let bg = if toolbar.edit_mode {
+                theme.selection_bg
+            } else {
+                theme.surface_alt
+            };
+            buf.set_style(rect, Style::new().bg(bg).fg(fg));
 
             let center_text = |s: &str, w: usize| -> String {
                 let sw = str_width(s);
@@ -4662,6 +4706,10 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
         (
             "◀ top bar / drag divider",
             "Collapse or expand the left menu · drag its right border to resize it",
+        ),
+        (
+            "Action bar ✎",
+            "Toggle edit mode · drag buttons to reorder · click a button to edit it",
         ),
         ("SIDEBARS", ""),
         ("↑↓ or j k · Enter", "Select and open a tab, task or action"),

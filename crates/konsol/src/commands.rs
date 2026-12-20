@@ -9511,4 +9511,166 @@ for line in sys.stdin:
         assert_eq!(h.app.hits.left_rect.map(|r| r.width), Some(start_width + 8));
         h.app.shutdown_all().await;
     }
+    #[tokio::test]
+    async fn action_bar_edit_icon_toggles_mode_and_drag_reorders_buttons() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use konsol_core::{ActionSpec, ToolbarButton, ToolbarScope};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::store::StateStore::in_dir(tmp.path());
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        h.app.attach_store(store.clone());
+        for (id, label) in [("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")] {
+            h.app
+                .execute_command(AppCommand::ToolbarUpsertButton {
+                    scope: ToolbarScope::Global,
+                    cwd: None,
+                    button: ToolbarButton {
+                        id: id.into(),
+                        label: label.into(),
+                        icon: vec![">_".into()],
+                        description: None,
+                        tone: Tone::Info,
+                        action: ActionSpec::Notify {
+                            message: label.into(),
+                            level: None,
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(130, 28)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let edit_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:edit")
+            .map(|(r, _)| *r)
+            .expect("far-right edit icon hit");
+        let add_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:add")
+            .map(|(r, _)| *r)
+            .expect("add chip hit");
+        assert!(
+            edit_rect.x > add_rect.x,
+            "edit icon must be the rightmost action bar control"
+        );
+        // Click the edit icon -> enter edit mode.
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: edit_rect.x + 1,
+            row: edit_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.toolbar_edit_mode, "pencil icon enters edit mode");
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app
+                .global_toolbar
+                .iter()
+                .all(|b| b.id == "a" || b.id == "b" || b.id == "c")
+        );
+
+        // Drag Alpha onto Beta's slot -> order becomes Beta, Alpha, Gamma.
+        let rects: Vec<(String, ratatui::layout::Rect)> = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .filter_map(|(r, tok)| {
+                tok.strip_prefix("@tb:global:")
+                    .map(|id| (id.to_string(), *r))
+            })
+            .collect();
+        let rect_a = rects.iter().find(|(id, _)| id == "a").unwrap().1;
+        let rect_b = rects.iter().find(|(id, _)| id == "b").unwrap().1;
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect_a.x + 1,
+            row: rect_a.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: rect_b.x + 1,
+            row: rect_b.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: rect_b.x + 1,
+            row: rect_b.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let order: Vec<&str> = h.app.global_toolbar.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(order, vec!["b", "a", "c"], "drag reorders buttons");
+        assert!(h.app.toolbar_drag.is_none());
+        let saved = store.load_global_toolbar().unwrap().unwrap();
+        assert_eq!(
+            saved.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a", "c"],
+            "new order is persisted"
+        );
+
+        // A plain click on a button in edit mode opens the button editor.
+        h.app.draw(&mut terminal).unwrap();
+        let rect_a = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:global:a")
+            .map(|(r, _)| *r)
+            .unwrap();
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect_a.x + 1,
+            row: rect_a.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: rect_a.x + 1,
+            row: rect_a.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            matches!(
+                h.app.overlay,
+                Some(Overlay::ToolbarEditor {
+                    ref editing_id,
+                    ..
+                }) if editing_id.as_deref() == Some("a")
+            ),
+            "clicking a button in edit mode opens its editor"
+        );
+        h.app.overlay = None;
+        // Toggle edit mode off again.
+        h.app.draw(&mut terminal).unwrap();
+        let edit_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:edit")
+            .map(|(r, _)| *r)
+            .unwrap();
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: edit_rect.x + 1,
+            row: edit_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.toolbar_edit_mode);
+        h.app.shutdown_all().await;
+    }
 }

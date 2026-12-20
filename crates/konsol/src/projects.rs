@@ -875,6 +875,72 @@ impl App {
             project_name,
             buttons,
             multiline,
+            edit_mode: self.toolbar_edit_mode,
+        }
+    }
+
+    /// Move a toolbar button to a new index within its own scope and persist
+    /// the updated order. Returns true when the order actually changed.
+    pub fn reorder_toolbar_button(
+        &mut self,
+        scope: ToolbarScope,
+        id: &str,
+        target_index: usize,
+    ) -> bool {
+        match scope {
+            ToolbarScope::Global => {
+                let Some(from) = self.global_toolbar.iter().position(|b| b.id == id) else {
+                    return false;
+                };
+                let item = self.global_toolbar.remove(from);
+                let to = target_index.min(self.global_toolbar.len());
+                self.global_toolbar.insert(to, item);
+                if to == from {
+                    return false;
+                }
+                if let Some(store) = &self.store {
+                    let _ = store.save_global_toolbar(&self.global_toolbar);
+                }
+                self.needs_draw = true;
+                true
+            }
+            ToolbarScope::Project => {
+                let Some(pi) = self.current_project_index() else {
+                    return false;
+                };
+                let Some(from) = self.projects[pi].toolbar.iter().position(|b| b.id == id) else {
+                    return false;
+                };
+                let item = self.projects[pi].toolbar.remove(from);
+                let to = target_index.min(self.projects[pi].toolbar.len());
+                self.projects[pi].toolbar.insert(to, item);
+                if to == from {
+                    return false;
+                }
+                let snap = self.projects[pi].clone();
+                if let Some(store) = &self.store {
+                    let _ = store.save_project(&snap);
+                }
+                self.needs_draw = true;
+                true
+            }
+        }
+    }
+
+    /// Current ordered button ids for a ribbon scope.
+    pub fn toolbar_scope_ids(&self, scope: ToolbarScope) -> Vec<String> {
+        match scope {
+            ToolbarScope::Global => self.global_toolbar.iter().map(|b| b.id.clone()).collect(),
+            ToolbarScope::Project => self
+                .current_project_index()
+                .map(|pi| {
+                    self.projects[pi]
+                        .toolbar
+                        .iter()
+                        .map(|b| b.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 

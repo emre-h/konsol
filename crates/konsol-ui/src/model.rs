@@ -255,6 +255,8 @@ pub struct ToolbarView<'a> {
     pub project_name: Option<&'a str>,
     pub buttons: Vec<ToolbarButtonView<'a>>,
     pub multiline: bool,
+    /// True while the Action Ribbon is in mouse edit/reorder mode.
+    pub edit_mode: bool,
 }
 
 /// Summary row for one Orchestration inside a Project Overview screen.

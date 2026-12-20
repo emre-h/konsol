@@ -340,6 +340,14 @@ pub enum Overlay {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct ToolbarDrag {
+    pub scope: ToolbarScope,
+    pub id: String,
+    pub start_col: u16,
+    pub moved: bool,
+}
+
 pub struct Toast {
     pub at: String,
     pub message: String,
@@ -457,6 +465,10 @@ pub struct App {
     pub active: usize,
     pub focus: Focus,
     pub zoom: bool,
+    /// Action Ribbon edit mode (toggled by the far-right ✎ icon): buttons
+    /// become drag-reorderable and a plain click opens the button editor.
+    pub toolbar_edit_mode: bool,
+    pub toolbar_drag: Option<ToolbarDrag>,
     /// Left menu collapsed state (toggled by the top-bar ◀/▶ button).
     pub left_collapsed: bool,
     /// Active mouse drag resizing the left menu: (start column, start width).
@@ -545,6 +557,8 @@ impl App {
             active: 0,
             focus: Focus::Center,
             zoom: false,
+            toolbar_edit_mode: false,
+            toolbar_drag: None,
             left_collapsed: false,
             resizing_left: None,
             prefix: false,
@@ -1853,6 +1867,77 @@ impl App {
         };
         let next = (*width as i16 + delta).clamp(16, 46) as u16;
         *width = next;
+    }
+
+    /// Toggle Action Ribbon edit mode from the far-right ✎ icon.
+    pub fn toggle_toolbar_edit_mode(&mut self) {
+        self.toolbar_edit_mode = !self.toolbar_edit_mode;
+        self.toolbar_drag = None;
+        self.needs_draw = true;
+        if self.toolbar_edit_mode {
+            self.toast(
+                "Action bar edit mode: drag buttons to reorder, click one to edit",
+                Tone::Info,
+            );
+        } else {
+            self.toast("Action bar edit mode off", Tone::Muted);
+        }
+    }
+
+    /// While dragging in edit mode, reorder the dragged button within its
+    /// scope based on the hovered button rect.
+    fn drag_toolbar_to(&mut self, column: u16) {
+        let Some(drag) = self.toolbar_drag.clone() else {
+            return;
+        };
+        let prefix = format!("@tb:{}:", drag.scope.as_str());
+        let mut rects: Vec<(u16, u16, String)> = self
+            .hits
+            .toolbar_hits
+            .iter()
+            .filter_map(|(rect, tok)| {
+                tok.strip_prefix(&prefix)
+                    .map(|id| (rect.x, rect.x.saturating_add(rect.width), id.to_string()))
+            })
+            .collect();
+        rects.sort_by_key(|(x0, _, _)| *x0);
+        if rects.is_empty() {
+            return;
+        }
+        let mut target = rects
+            .iter()
+            .find(|(x0, x1, id)| *id != drag.id && column >= *x0 && column < *x1)
+            .map(|(_, _, id)| id.clone());
+        if target.is_none() {
+            if let Some((x0, _, id)) = rects.first()
+                && column < *x0
+            {
+                target = Some(id.clone());
+            } else if let Some((_, x1, id)) = rects.last()
+                && column >= *x1
+            {
+                target = Some(id.clone());
+            }
+        }
+        let Some(target_id) = target else {
+            return;
+        };
+        if target_id == drag.id {
+            return;
+        }
+        let ids = self.toolbar_scope_ids(drag.scope);
+        let Some(from) = ids.iter().position(|id| id == &drag.id) else {
+            return;
+        };
+        let Some(to) = ids.iter().position(|id| id == &target_id) else {
+            return;
+        };
+        if from != to && self.reorder_toolbar_button(drag.scope, &drag.id, to) {
+            if let Some(d) = self.toolbar_drag.as_mut() {
+                d.moved = true;
+            }
+            self.needs_draw = true;
+        }
     }
 
     /// Collapse/expand the left menu from the top-bar toggle or a click.
@@ -6003,6 +6088,29 @@ impl App {
             }
             return;
         }
+        if self.toolbar_drag.is_some() {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(d) = self.toolbar_drag.as_mut()
+                        && mouse.column != d.start_col
+                    {
+                        d.moved = true;
+                    }
+                    self.drag_toolbar_to(mouse.column);
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(drag) = self.toolbar_drag.take()
+                        && !drag.moved
+                        && self.toolbar_edit_mode
+                    {
+                        self.open_toolbar_editor(drag.scope, Some(&drag.id));
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {}
+                _ => {}
+            }
+            return;
+        }
         if let Some((start_col, start_width)) = self.resizing_left {
             match mouse.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -6127,7 +6235,9 @@ impl App {
                     .find(|(rect, _)| rect.contains(pos))
                 {
                     let tok = tok.clone();
-                    if tok == "@tb:add" {
+                    if tok == "@tb:edit" {
+                        self.toggle_toolbar_edit_mode();
+                    } else if tok == "@tb:add" {
                         let scope = if self.current_project_index().is_some() {
                             ToolbarScope::Project
                         } else {
@@ -6138,7 +6248,18 @@ impl App {
                         && let Some((scope_s, id)) = rest.split_once(':')
                         && let Some(scope) = ToolbarScope::parse(scope_s)
                     {
-                        self.invoke_toolbar_button(scope, id);
+                        if self.toolbar_edit_mode {
+                            self.toolbar_drag = Some(ToolbarDrag {
+                                scope,
+                                id: id.to_string(),
+                                start_col: mouse.column,
+                                moved: false,
+                            });
+                            self.selection = None;
+                            self.selecting_mouse = false;
+                        } else {
+                            self.invoke_toolbar_button(scope, id);
+                        }
                     }
                     return;
                 }
