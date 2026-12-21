@@ -3,7 +3,9 @@
 //! the Deployed Tasks manager. Best-effort: any unavailable source becomes
 //! None/empty instead of failing.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcSample {
@@ -24,12 +26,49 @@ pub struct SystemStats {
     pub processes: Vec<ProcSample>,
 }
 
+/// Run a helper command with a hard timeout so a stuck child can never hold
+/// `sys_stats_pending` forever or leak a worker thread.
 fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn collect() -> SystemStats {
@@ -173,35 +212,107 @@ fn collect_processes(stats: &mut SystemStats) {
 }
 
 #[cfg(target_os = "macos")]
-fn collect_memory(stats: &mut SystemStats) {
-    let total = run_cmd("sysctl", &["-n", "hw.memsize"]).and_then(|s| s.trim().parse::<u64>().ok());
-    let mut page_size = 4096u64;
-    let mut free_pages = 0u64;
-    if let Some(out) = run_cmd("vm_stat", &[]) {
-        for line in out.lines() {
-            let low = line.to_ascii_lowercase();
-            if low.contains("page size of")
-                && let Some(num) = line
-                    .split("page size of")
-                    .nth(1)
-                    .and_then(|s| s.split_whitespace().next())
-                    .and_then(|s| s.parse::<u64>().ok())
-            {
-                page_size = num;
-            } else if (low.starts_with("pages free:")
-                || low.starts_with("pages inactive:")
-                || low.starts_with("pages speculative:"))
-                && let Some(num) = line
-                    .split(':')
-                    .nth(1)
-                    .map(|s| s.trim().trim_end_matches('.'))
-                    .and_then(|s| s.parse::<u64>().ok())
-            {
-                free_pages = free_pages.saturating_add(num);
-            }
+#[derive(Debug, Clone)]
+struct VmStatPages {
+    page_size: u64,
+    free: u64,
+    active: u64,
+    inactive: u64,
+    speculative: u64,
+    wired: u64,
+    compressed: u64,
+    purgeable: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for VmStatPages {
+    fn default() -> Self {
+        Self {
+            page_size: 4096,
+            free: 0,
+            active: 0,
+            inactive: 0,
+            speculative: 0,
+            wired: 0,
+            compressed: 0,
+            purgeable: 0,
         }
     }
-    whitelist_memory(stats, total, Some(free_pages.saturating_mul(page_size)));
+}
+
+#[cfg(target_os = "macos")]
+fn parse_vm_stat(out: &str) -> VmStatPages {
+    let mut v = VmStatPages::default();
+    for line in out.lines() {
+        let low = line.to_ascii_lowercase();
+        let pages = line
+            .split(':')
+            .nth(1)
+            .map(|s| s.trim().trim_end_matches('.'))
+            .and_then(|s| s.parse::<u64>().ok());
+        if low.contains("page size of") {
+            if let Some(num) = line
+                .split("page size of")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                v.page_size = num;
+            }
+        } else if low.starts_with("pages free:") {
+            v.free = pages.unwrap_or(0);
+        } else if low.starts_with("pages active:") {
+            v.active = pages.unwrap_or(0);
+        } else if low.starts_with("pages inactive:") {
+            v.inactive = pages.unwrap_or(0);
+        } else if low.starts_with("pages speculative:") {
+            v.speculative = pages.unwrap_or(0);
+        } else if low.starts_with("pages wired down:") {
+            v.wired = pages.unwrap_or(0);
+        } else if low.starts_with("pages occupied by compressor:") {
+            v.compressed = pages.unwrap_or(0);
+        } else if low.starts_with("pages purgeable:") {
+            v.purgeable = pages.unwrap_or(0);
+        }
+    }
+    v
+}
+
+/// Activity Monitor-like usage: active memory (excluding purgeable) + wired +
+/// compressed. Reclaimable inactive/speculative/free pages are not reported as
+/// "used", which avoids inflating usage on macOS.
+#[cfg(target_os = "macos")]
+fn activity_monitor_memory(
+    v: &VmStatPages,
+    total: Option<u64>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let used_pages = v
+        .active
+        .saturating_sub(v.purgeable)
+        .saturating_add(v.wired)
+        .saturating_add(v.compressed);
+    let used = used_pages.saturating_mul(v.page_size);
+    let reclaimable = v
+        .free
+        .saturating_add(v.inactive)
+        .saturating_add(v.speculative)
+        .saturating_add(v.purgeable)
+        .saturating_mul(v.page_size);
+    let free = total.map(|t| t.saturating_sub(used)).unwrap_or(reclaimable);
+    (Some(used), total, Some(free))
+}
+
+#[cfg(target_os = "macos")]
+fn collect_memory(stats: &mut SystemStats) {
+    let total = run_cmd("sysctl", &["-n", "hw.memsize"]).and_then(|s| s.trim().parse::<u64>().ok());
+    let (mut used, mut total_out, mut free) = (None, total, None);
+    if let Some(out) = run_cmd("vm_stat", &[]) {
+        let parsed = parse_vm_stat(&out);
+        (used, total_out, free) = activity_monitor_memory(&parsed, total);
+    }
+    stats.mem_total_bytes = total_out;
+    stats.mem_used_bytes = used;
+    stats.mem_free_bytes = free;
 }
 
 #[cfg(target_os = "linux")]
@@ -258,6 +369,7 @@ fn collect_memory(stats: &mut SystemStats) {
     );
 }
 
+#[cfg(not(target_os = "macos"))]
 fn whitelist_memory(stats: &mut SystemStats, total: Option<u64>, free: Option<u64>) {
     stats.mem_total_bytes = total;
     stats.mem_free_bytes = free;
@@ -268,30 +380,93 @@ fn whitelist_memory(stats: &mut SystemStats, total: Option<u64>, free: Option<u6
 }
 
 #[cfg(target_os = "macos")]
-fn collect_cpu(stats: &mut SystemStats) {
-    if let Some(out) = run_cmd("top", &["-l", "1", "-n", "0", "-s", "0"]) {
-        for line in out.lines() {
-            if let Some(rest) = line.trim().strip_prefix("CPU usage:") {
-                let mut user = None;
-                let mut sys = None;
-                for part in rest.split(',') {
-                    let mut it = part.split_whitespace();
-                    if let (Some(num), Some(kind)) = (it.next(), it.next())
-                        && let Ok(v) = num.trim_end_matches('%').parse::<f32>()
-                    {
-                        if kind == "user" {
-                            user = Some(v);
-                        } else if kind == "sys" {
-                            sys = Some(v);
-                        }
-                    }
-                }
-                if let (Some(u), Some(s)) = (user, sys) {
-                    stats.cpu_percent = Some((u + s).clamp(0.0, 100.0));
-                    return;
-                }
+mod mac_cpu {
+    use std::sync::Mutex;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_processor_info(
+            host: u32,
+            flavor: i32,
+            out_processor_count: *mut u32,
+            out_processor_info: *mut *mut i32,
+            out_processor_info_cnt: *mut u32,
+        ) -> i32;
+        fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
+        static mach_task_self_: u32;
+    }
+
+    const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+    static PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+    pub fn sample() -> Option<f32> {
+        unsafe {
+            let host = mach_host_self();
+            let mut cpu_count = 0u32;
+            let mut info: *mut i32 = std::ptr::null_mut();
+            let mut info_count = 0u32;
+            let kr = host_processor_info(
+                host,
+                PROCESSOR_CPU_LOAD_INFO,
+                &mut cpu_count,
+                &mut info,
+                &mut info_count,
+            );
+            if kr != 0 || info.is_null() || cpu_count == 0 {
+                return None;
             }
+            let arr = std::slice::from_raw_parts(info, info_count as usize);
+            let mut total = 0u64;
+            let mut idle = 0u64;
+            for c in 0..cpu_count as usize {
+                let base = c * 4;
+                if base + 4 > arr.len() {
+                    break;
+                }
+                let get = |idx: usize| arr[base + idx].max(0) as u64;
+                let user = get(0); // CPU_STATE_USER
+                let system = get(1); // CPU_STATE_SYSTEM
+                let idl = get(2); // CPU_STATE_IDLE
+                let nice = get(3); // CPU_STATE_NICE
+                total = total.saturating_add(user + system + idl + nice);
+                idle = idle.saturating_add(idl);
+            }
+            let _ = vm_deallocate(
+                mach_task_self_,
+                info as usize,
+                info_count as usize * std::mem::size_of::<i32>(),
+            );
+            if total == 0 {
+                return None;
+            }
+            let mut guard = PREV.lock().ok()?;
+            let pct = match *guard {
+                Some((prev_total, prev_idle)) if total > prev_total && idle >= prev_idle => {
+                    let dt = total - prev_total;
+                    let di = idle - prev_idle;
+                    let busy = dt.saturating_sub(di) as f64 / dt as f64 * 100.0;
+                    Some(busy.clamp(0.0, 100.0) as f32)
+                }
+                _ => None,
+            };
+            *guard = Some((total, idle));
+            pct
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_cpu(stats: &mut SystemStats) {
+    // host_processor_info returns cumulative CPU ticks; take two samples for
+    // the first delta and reuse the previous ticks on subsequent polls.
+    if let Some(pct) = mac_cpu::sample() {
+        stats.cpu_percent = Some(pct);
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    if let Some(pct) = mac_cpu::sample() {
+        stats.cpu_percent = Some(pct);
+        return;
     }
     fallback_cpu_from_processes(stats);
 }
@@ -342,6 +517,7 @@ fn fallback_cpu_from_processes(stats: &mut SystemStats) {
 }
 
 fn collect_gpu(stats: &mut SystemStats) {
+    #[cfg(not(target_os = "macos"))]
     if let Some(out) = run_cmd(
         "nvidia-smi",
         &[
@@ -388,6 +564,38 @@ fn collect_gpu(stats: &mut SystemStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpu_mach_delta_is_available() {
+        let _ = mac_cpu::sample();
+        std::thread::sleep(Duration::from_millis(120));
+        let pct = mac_cpu::sample().expect("host_processor_info delta");
+        assert!((0.0..=100.0).contains(&pct), "cpu pct out of range: {pct}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_memory_excludes_reclaimable_pages() {
+        let sample = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+Pages free: 1000.\n\
+Pages active: 3000.\n\
+Pages inactive: 4000.\n\
+Pages speculative: 500.\n\
+Pages wired down: 800.\n\
+Pages occupied by compressor: 200.\n\
+Pages purgeable: 100.\n";
+        let v = parse_vm_stat(sample);
+        assert_eq!(v.page_size, 16384);
+        assert_eq!(v.active, 3000);
+        let total = 16384 * 10000;
+        let (used, total_out, free) = activity_monitor_memory(&v, Some(total));
+        let expected_pages = 3000u64 - 100 + 800 + 200;
+        assert_eq!(used, Some(expected_pages * 16384));
+        assert_eq!(total_out, Some(total));
+        assert_eq!(free, Some(total - expected_pages * 16384));
+        assert!(used.unwrap() < total - 16384 * (1000 + 4000 + 500));
+    }
 
     #[test]
     fn tree_usage_sums_descendants_and_formats_stats() {

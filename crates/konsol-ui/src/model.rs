@@ -566,7 +566,16 @@ pub enum OverlayModel<'a> {
         body: String,
         fields: Vec<DialogFieldView>,
         buttons: Vec<DialogButtonView>,
+        action_preview: Option<String>,
+        action_preview_critical: bool,
         error: Option<&'a str>,
+    },
+    ConfirmDialogCommand {
+        dialog_title: &'a str,
+        button_label: &'a str,
+        preview: String,
+        /// 0 = Run once, 1 = Cancel.
+        selected: usize,
     },
     RemoteEditor {
         is_edit: bool,
@@ -595,6 +604,7 @@ pub enum OverlayModel<'a> {
 pub struct DialogFieldView {
     pub label: String,
     pub value: String,
+    pub placeholder: String,
     pub cursor: usize,
     pub focused: bool,
 }

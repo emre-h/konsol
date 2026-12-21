@@ -226,6 +226,11 @@ impl std::fmt::Debug for AcpHandle {
 }
 
 impl AcpHandle {
+    /// OS process id of the ACP adapter subprocess, when known.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.child_pid
+    }
+
     /// Spawn the ACP agent subprocess, start background I/O readers, and run
     /// `initialize` + `session/new` (or `session/load`).
     pub fn spawn(req: AcpSpawnRequest, events: UnboundedSender<AcpEvent>) -> Result<Self> {
@@ -1450,6 +1455,10 @@ for line in sys.stdin:
         )
         .unwrap();
 
+        assert!(
+            handle.pid().is_some(),
+            "ACP handle must expose the adapter subprocess PID for task stats"
+        );
         // Send prompt immediately without any startup delay — AcpHandle waits for ready.
         handle.send_prompt("please ask_perm".into());
 

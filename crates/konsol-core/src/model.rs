@@ -328,6 +328,12 @@ pub struct CustomDialog {
     pub fields: Vec<CustomDialogField>,
     #[serde(default)]
     pub buttons: Vec<CustomDialogButton>,
+    /// Task that registered this dialog (set by the app, not trusted from clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_task_id: Option<String>,
+    /// Workspace that owned the registering caller when the dialog was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_cwd: Option<String>,
 }
 
 impl CustomDialog {
@@ -385,7 +391,23 @@ impl CustomDialog {
             if b.label.chars().count() > 40 {
                 return Err("dialog button label is too long (max 40 chars)".into());
             }
+            if matches!(b.action, ActionSpec::PermissionRespond { .. }) {
+                return Err(
+                    "custom dialog buttons cannot use permission_respond; ask the user directly"
+                        .into(),
+                );
+            }
             b.action.validate()?;
+        }
+        if let Some(v) = &self.creator_task_id
+            && v.chars().count() > 120
+        {
+            return Err("dialog creator_task_id is too long (max 120 chars)".into());
+        }
+        if let Some(v) = &self.workspace_cwd
+            && v.chars().count() > 500
+        {
+            return Err("dialog workspace_cwd is too long (max 500 chars)".into());
         }
         Ok(())
     }

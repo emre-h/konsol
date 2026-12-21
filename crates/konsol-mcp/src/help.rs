@@ -360,8 +360,13 @@ ui_remove_dialog { "dialog_id": "deploy-dialog" }
 ```
 
 Dialogs are persisted in state, accept up to 8 fields and 8 buttons, and run
-button actions with the dialog's originating tab as context. In the dialog use
-`Tab`/`Up`/`Down` to move between fields and buttons, type to edit fields,
+button actions with the dialog's originating tab as context. Agent-owned dialogs
+record their creator task/workspace; read-only tasks cannot manage dialogs, an
+agent may only update/remove its own dialogs, `permission_respond` is forbidden
+in dialog buttons, and opening is refused while another overlay is active or
+from a background tab. The focused button shows an action preview; critical
+`run_command` actions require an explicit one-shot confirmation. In the dialog
+use `Tab`/`Up`/`Down` to move between fields and buttons, type to edit fields,
 `Enter` to activate a button, and `Esc` to close.
 
 ## Tips

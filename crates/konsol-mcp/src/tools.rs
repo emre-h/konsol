@@ -374,7 +374,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "ui_register_dialog",
             title: "Register custom dialog",
-            description: "Register or replace an agent-defined modal dialog. The dialog has a title, optional wrapped body text, optional text input fields and buttons whose actions run with the originating tab. Use `{{field_id}}` in actions to substitute input values. Open it via ui_open_dialog or an ActionSpec open_dialog button.",
+            description: "Register or replace an agent-defined modal dialog. The dialog has a title, optional wrapped body text, optional text input fields and buttons whose actions run with the originating tab. Use `{{field_id}}` in actions to substitute input values. Open it via ui_open_dialog or an ActionSpec open_dialog button. Read-only tasks cannot manage dialogs; dialogs are owned by the creating task, cannot use permission_respond, and critical run_command actions require explicit confirmation.",
             input_schema: obj(
                 json!({
                     "id": {"type": "string", "description": "Dialog id (letters, digits, _ -). Auto-generated when omitted."},

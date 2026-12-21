@@ -2390,7 +2390,7 @@ fn render_orchestration_screen(
 }
 
 /// Clean Agent Communication UI rendered when the Orchestration's `Comms` tab is
-/// active: single-line team/filter strip, colored left-gutter message stream, and
+/// active: single-line team/filter strip, per-agent bordered message boxes, and
 /// a compact 3-line framed composer with target embedded in the top border.
 fn render_orchestration_comms_tab(
     buf: &mut Buffer,
@@ -2593,7 +2593,6 @@ fn render_orchestration_comms_tab(
             ));
         }
     } else {
-        let body_w = content_w.saturating_sub(6).max(16);
         for (mi, msg) in filtered_msgs.iter().enumerate() {
             if mi > 0 {
                 rows.push((Vec::new(), None));
@@ -2623,10 +2622,13 @@ fn render_orchestration_comms_tab(
             } else {
                 None
             };
-            // Stream header: │ HH:MM:SS  from ▸ to  ·  tag
+            // Each agent message lives in its own bordered box so senders are
+            // easy to distinguish visually: ╭─ HH:MM:SS  from ▸ to  ·  tag ─╮
+            let box_w = content_w.max(8);
+            let inner_w = box_w.saturating_sub(4).max(4);
             let mut hdr = vec![
                 HitSpan {
-                    text: "│ ".into(),
+                    text: "╭─ ".into(),
                     style: Style::new().fg(accent_color),
                     hit_id: None,
                 },
@@ -2663,20 +2665,49 @@ fn render_orchestration_comms_tab(
                     hit_id: None,
                 });
             }
+            let used_w: usize = hdr.iter().map(|h| str_width(&h.text)).sum();
+            let closing_w = box_w.saturating_sub(used_w);
+            if closing_w >= 1 {
+                if closing_w > 1 {
+                    hdr.push(HitSpan {
+                        text: "─".repeat(closing_w - 1),
+                        style: Style::new().fg(accent_color),
+                        hit_id: None,
+                    });
+                }
+                hdr.push(HitSpan {
+                    text: "╮".into(),
+                    style: Style::new().fg(accent_color),
+                    hit_id: None,
+                });
+            }
             rows.push((hdr, None));
             for raw_para in msg.text.lines() {
                 if raw_para.trim().is_empty() {
                     rows.push((
-                        vec![HitSpan {
-                            text: "│".into(),
-                            style: Style::new().fg(accent_color),
-                            hit_id: None,
-                        }],
+                        vec![
+                            HitSpan {
+                                text: "│ ".into(),
+                                style: Style::new().fg(accent_color),
+                                hit_id: None,
+                            },
+                            HitSpan {
+                                text: " ".repeat(inner_w),
+                                style: Style::default(),
+                                hit_id: None,
+                            },
+                            HitSpan {
+                                text: " │".into(),
+                                style: Style::new().fg(accent_color),
+                                hit_id: None,
+                            },
+                        ],
                         None,
                     ));
                     continue;
                 }
-                for line in wrap_plain(raw_para, body_w) {
+                for line in wrap_plain(raw_para, inner_w) {
+                    let pad = inner_w.saturating_sub(str_width(&line));
                     rows.push((
                         vec![
                             HitSpan {
@@ -2689,11 +2720,39 @@ fn render_orchestration_comms_tab(
                                 style: Style::new().fg(body_fg),
                                 hit_id: None,
                             },
+                            HitSpan {
+                                text: " ".repeat(pad),
+                                style: Style::default(),
+                                hit_id: None,
+                            },
+                            HitSpan {
+                                text: " │".into(),
+                                style: Style::new().fg(accent_color),
+                                hit_id: None,
+                            },
                         ],
                         None,
                     ));
                 }
             }
+            let mut bottom = vec![HitSpan {
+                text: "╰".into(),
+                style: Style::new().fg(accent_color),
+                hit_id: None,
+            }];
+            if box_w > 2 {
+                bottom.push(HitSpan {
+                    text: "─".repeat(box_w - 2),
+                    style: Style::new().fg(accent_color),
+                    hit_id: None,
+                });
+            }
+            bottom.push(HitSpan {
+                text: "╯".into(),
+                style: Style::new().fg(accent_color),
+                hit_id: None,
+            });
+            rows.push((bottom, None));
         }
     }
 
@@ -2868,6 +2927,48 @@ fn dialog_body_lines(body: &str) -> Vec<String> {
         return Vec::new();
     }
     wrap_plain(trimmed, 72).into_iter().take(8).collect()
+}
+
+fn modal_padded_width(width_pref: u16, area_width: u16) -> u16 {
+    let w = width_pref
+        .min(area_width.saturating_sub(4))
+        .max(30)
+        .min(area_width.max(1));
+    w.saturating_sub(4)
+}
+
+fn focus_follow_scroll(requested: u16, focus_row: u16, max_scroll: u16, view_h: u16) -> u16 {
+    if view_h == 0 || max_scroll == 0 {
+        return 0;
+    }
+    let min_scroll = if focus_row >= view_h {
+        focus_row.saturating_add(1).saturating_sub(view_h)
+    } else {
+        0
+    };
+    let lower = min_scroll.min(max_scroll);
+    let upper = focus_row.min(max_scroll).max(lower);
+    requested.clamp(lower, upper)
+}
+
+fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
+    if selected < preset_count {
+        (3 + selected) as u16
+    } else {
+        match selected - preset_count {
+            0 => (3 + preset_count) as u16,     // custom hex
+            1 => (3 + preset_count + 1) as u16, // auto mode
+            2 => (3 + preset_count + 2) as u16, // system stats
+            3 => (3 + preset_count + 5) as u16, // MCP toggle
+            4 => (3 + preset_count + 6) as u16, // MCP port
+            _ => (3 + preset_count + 8) as u16, // plugins
+        }
+    }
+}
+
+fn task_manager_title_width(avail_width: u16) -> usize {
+    // marker(2) + gaps(3) + status(9) + cpu(5) + ram(7) + stop(6) = 32
+    (avail_width as usize).saturating_sub(32).min(32)
 }
 
 fn render_overlay(
@@ -4455,6 +4556,8 @@ fn render_overlay(
             body,
             fields,
             buttons,
+            action_preview,
+            action_preview_critical,
             error,
         } => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -4472,7 +4575,26 @@ fn render_overlay(
                     },
                 ));
                 if f.focused {
-                    lines.push(dialog_input_line(&f.value, f.cursor, theme));
+                    if f.value.is_empty() && !f.placeholder.is_empty() {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                "▸ ",
+                                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" ", Style::new().bg(theme.selection_bg).fg(theme.bright)),
+                            Span::styled(
+                                f.placeholder.clone(),
+                                Style::new().fg(theme.dim).add_modifier(Modifier::ITALIC),
+                            ),
+                        ]));
+                    } else {
+                        lines.push(dialog_input_line(&f.value, f.cursor, theme));
+                    }
+                } else if f.value.is_empty() && !f.placeholder.is_empty() {
+                    lines.push(plain_line(
+                        format!("  {}", f.placeholder),
+                        Style::new().fg(theme.dim),
+                    ));
                 } else {
                     lines.push(plain_line(
                         format!("  {}", f.value),
@@ -4498,6 +4620,25 @@ fn render_overlay(
                     style,
                 )));
             }
+            if let Some(preview) = action_preview {
+                let style = if *action_preview_critical {
+                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.info)
+                };
+                for line in wrap_plain(&format!("Action preview: {preview}"), 70)
+                    .into_iter()
+                    .take(4)
+                {
+                    lines.push(plain_line(line, style));
+                }
+                if *action_preview_critical {
+                    lines.push(plain_line(
+                        "Critical action · clicking will ask for explicit confirmation",
+                        Style::new().fg(theme.warning),
+                    ));
+                }
+            }
             if let Some(err) = error {
                 lines.push(plain_line(
                     format!("Error: {err}"),
@@ -4510,6 +4651,70 @@ fn render_overlay(
                 Style::new().fg(theme.dim),
             ));
             (title.as_str(), 76, lines)
+        }
+        OverlayModel::ConfirmDialogCommand {
+            dialog_title,
+            button_label,
+            preview,
+            selected,
+        } => {
+            let run_style = if *selected == 0 {
+                Style::new()
+                    .bg(theme.danger)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.danger)
+            };
+            let cancel_style = if *selected == 1 {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().bg(theme.surface_alt).fg(theme.text)
+            };
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Agent dialog ", Style::new().fg(theme.bright)),
+                    Span::styled(
+                        format!("\"{dialog_title}\""),
+                        Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" button ", Style::new().fg(theme.bright)),
+                    Span::styled(
+                        format!("\"{button_label}\""),
+                        Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " wants to run a critical command:",
+                        Style::new().fg(theme.bright),
+                    ),
+                ]),
+                Line::default(),
+                plain_line(
+                    ellipsize(preview, 70),
+                    Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+                ),
+                Line::default(),
+                plain_line(
+                    "This action is not run silently; confirm to execute it once.",
+                    Style::new().fg(theme.muted),
+                ),
+                Line::default(),
+                Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled("  Run once  ", run_style),
+                    Span::raw("    "),
+                    Span::styled("  Cancel  ", cancel_style),
+                ]),
+                Line::default(),
+                plain_line(
+                    "←→ / Tab switch · Enter confirm · y/n · Esc cancel",
+                    Style::new().fg(theme.dim),
+                ),
+            ];
+            ("Critical Action Confirmation", 82, lines)
         }
         OverlayModel::ToolbarInfo => {
             let lines = vec![
@@ -4596,6 +4801,9 @@ fn render_overlay(
                     0
                 };
                 let win_end = (win_start + max_visible).min(view.rows.len());
+                let avail = modal_padded_width(96, area.width);
+                let title_w = task_manager_title_width(avail);
+                let stop_col = avail.saturating_sub(6) as usize;
                 for idx in win_start..win_end {
                     let row = &view.rows[idx];
                     let is_sel = idx == sel;
@@ -4605,10 +4813,20 @@ fn render_overlay(
                         Style::new().fg(theme.text)
                     };
                     let marker = if is_sel { "▸ " } else { "  " };
-                    let title = format!("{:<32}", ellipsize(&row.title, 32));
+                    let title = if title_w > 0 {
+                        format!(
+                            "{:<width$}",
+                            ellipsize(&row.title, title_w),
+                            width = title_w
+                        )
+                    } else {
+                        String::new()
+                    };
                     let status = format!("{:<9}", ellipsize(&row.status, 9));
                     let cpu = format!("{:>5}", ellipsize(&row.cpu, 5));
                     let ram = format!("{:>7}", ellipsize(&row.ram, 7));
+                    let left_w = if title_w > 0 { 26 + title_w } else { 26 };
+                    let pad = stop_col.saturating_sub(left_w);
                     lines.push(Line::from(vec![
                         Span::styled(marker.to_string(), base.fg(theme.accent)),
                         Span::styled(title, base.add_modifier(Modifier::BOLD)),
@@ -4625,8 +4843,9 @@ fn render_overlay(
                         Span::styled(cpu, base.fg(theme.info)),
                         Span::styled(" ", base),
                         Span::styled(ram, base.fg(theme.muted)),
+                        Span::styled(" ".repeat(pad), base),
                         Span::styled(
-                            "  [Stop]",
+                            "[Stop]",
                             if is_sel {
                                 Style::new()
                                     .bg(theme.selection_bg)
@@ -4965,6 +5184,50 @@ fn render_overlay(
             let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
             overlay_scroll.min(max_scroll)
         }
+        OverlayModel::Settings { selected, .. } => {
+            let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
+            let focus_row = settings_selected_row(*selected, ThemeAccentPreset::ALL.len());
+            focus_follow_scroll(overlay_scroll, focus_row, max_scroll, padded.height)
+        }
+        OverlayModel::CustomDialog {
+            body: dialog_body,
+            fields,
+            buttons,
+            action_preview,
+            action_preview_critical,
+            error,
+            ..
+        } => {
+            let body_rows = dialog_body_lines(dialog_body).len() as u16;
+            let fields_start = body_rows + 1;
+            let buttons_start = fields_start + (fields.len() as u16) * 2 + 1;
+            let focus_row = if let Some(i) = fields.iter().position(|f| f.focused) {
+                fields_start + (i as u16) * 2 + 1
+            } else if let Some(i) = buttons.iter().position(|b| b.focused) {
+                buttons_start + i as u16
+            } else {
+                0
+            };
+            let preview_lines = action_preview
+                .as_ref()
+                .map(|p| {
+                    wrap_plain(&format!("Action preview: {p}"), 70).len().min(4)
+                        + usize::from(*action_preview_critical)
+                })
+                .unwrap_or(0);
+            let error_lines = usize::from(error.is_some());
+            let total_lines = body_rows as usize
+                + 1
+                + fields.len() * 2
+                + 1
+                + buttons.len()
+                + preview_lines
+                + error_lines
+                + 1
+                + 1;
+            let max_scroll = total_lines.saturating_sub(padded.height as usize) as u16;
+            focus_follow_scroll(overlay_scroll, focus_row, max_scroll, padded.height)
+        }
         _ => 0,
     };
     frame.render_widget(
@@ -5196,56 +5459,61 @@ fn render_overlay(
             }
         }
         OverlayModel::Settings { .. } => {
+            let visible_y = |row: u16| -> Option<u16> {
+                row.checked_sub(scroll_y)
+                    .filter(|r| *r < padded.height)
+                    .map(|r| padded.y + r)
+            };
             for i in 0..ThemeAccentPreset::ALL.len() {
                 let row = (3 + i) as u16;
-                if row < padded.height {
+                if let Some(y) = visible_y(row) {
                     overlay_hits.push((
-                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        Rect::new(padded.x, y, padded.width, 1),
                         format!("@settings:accent:{i}"),
                     ));
                 }
             }
             let hex_row = (3 + ThemeAccentPreset::ALL.len()) as u16;
-            if hex_row < padded.height {
+            if let Some(y) = visible_y(hex_row) {
                 overlay_hits.push((
-                    Rect::new(padded.x, padded.y + hex_row, padded.width, 1),
+                    Rect::new(padded.x, y, padded.width, 1),
                     "@settings:hex".into(),
                 ));
             }
             // hex_row +1 Auto, +2 System stats, +3 blank, +4 MCP header,
             // +5 toggle, +6 port, +7 blank, +8 plugins.
             let auto_row = hex_row + 1;
-            if auto_row < padded.height {
+            if let Some(y) = visible_y(auto_row) {
                 overlay_hits.push((
-                    Rect::new(padded.x, padded.y + auto_row, padded.width, 1),
+                    Rect::new(padded.x, y, padded.width, 1),
                     "@settings:auto-mode".into(),
                 ));
             }
             let system_row = hex_row + 2;
-            if system_row < padded.height {
+            if let Some(y) = visible_y(system_row) {
                 overlay_hits.push((
-                    Rect::new(padded.x, padded.y + system_row, padded.width, 1),
+                    Rect::new(padded.x, y, padded.width, 1),
                     "@settings:system-stats".into(),
                 ));
             }
             let mcp_toggle_row = hex_row + 5;
-            if mcp_toggle_row < padded.height {
+            if let Some(y) = visible_y(mcp_toggle_row) {
                 overlay_hits.push((
-                    Rect::new(padded.x, padded.y + mcp_toggle_row, padded.width, 1),
+                    Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
             let mcp_port_row = hex_row + 6;
-            if mcp_port_row < padded.height {
+            if let Some(y) = visible_y(mcp_port_row) {
                 overlay_hits.push((
-                    Rect::new(padded.x, padded.y + mcp_port_row, padded.width, 1),
+                    Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
             let plug_row = hex_row + 8;
-            if plug_row < padded.height {
+            if let Some(y) = visible_y(plug_row) {
                 overlay_hits.push((
-                    Rect::new(padded.x, padded.y + plug_row, padded.width, 1),
+                    Rect::new(padded.x, y, padded.width, 1),
                     "@settings:plugins".into(),
                 ));
             }
@@ -5362,17 +5630,14 @@ fn render_overlay(
                     0
                 };
                 let win_end = (win_start + max_visible).min(view.rows.len());
+                let stop_col = padded.width.saturating_sub(6);
                 for (vi, idx) in (win_start..win_end).enumerate() {
                     let row = 3 + vi as u16;
                     if row < padded.height {
-                        // "[Stop]" is rendered at fixed column 60 (2 marker +
-                        // 32 title + 1 + 9 status + 1 + 5 cpu + 1 + 7 ram + 2).
-                        if padded.width >= 66 {
-                            overlay_hits.push((
-                                Rect::new(padded.x + 60, padded.y + row, 6, 1),
-                                format!("@tm:kill:{}", view.rows[idx].task_id),
-                            ));
-                        }
+                        overlay_hits.push((
+                            Rect::new(padded.x + stop_col, padded.y + row, 6, 1),
+                            format!("@tm:kill:{}", view.rows[idx].task_id),
+                        ));
                         overlay_hits.push((
                             Rect::new(padded.x, padded.y + row, padded.width, 1),
                             format!("@tm:open:{}", view.rows[idx].task_id),
@@ -5391,10 +5656,16 @@ fn render_overlay(
             let fields_start = body_rows + 1;
             for i in 0..fields.len() {
                 let label_row = fields_start + (i as u16) * 2;
-                if label_row < padded.height {
-                    let rows = if label_row + 1 < padded.height { 2 } else { 1 };
+                let start = label_row.max(scroll_y);
+                let end = (label_row + 2).min(scroll_y.saturating_add(padded.height));
+                if start < end {
                     overlay_hits.push((
-                        Rect::new(padded.x, padded.y + label_row, padded.width, rows),
+                        Rect::new(
+                            padded.x,
+                            padded.y + (start - scroll_y),
+                            padded.width,
+                            end - start,
+                        ),
                         format!("@dialog:field:{i}"),
                     ));
                 }
@@ -5402,10 +5673,29 @@ fn render_overlay(
             let buttons_start = fields_start + (fields.len() as u16) * 2 + 1;
             for i in 0..buttons.len() {
                 let row = buttons_start + i as u16;
-                if row < padded.height {
+                if row >= scroll_y && row < scroll_y.saturating_add(padded.height) {
                     overlay_hits.push((
-                        Rect::new(padded.x, padded.y + row, padded.width, 1),
+                        Rect::new(padded.x, padded.y + (row - scroll_y), padded.width, 1),
                         format!("@dialog:btn:{i}"),
+                    ));
+                }
+            }
+        }
+        OverlayModel::ConfirmDialogCommand { .. } => {
+            let row = 6u16;
+            if row < padded.height {
+                let run_x = padded.x + 6;
+                let cancel_x = run_x + 12 + 4;
+                if run_x + 12 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(run_x, padded.y + row, 12, 1),
+                        "@dlgcmd:confirm".into(),
+                    ));
+                }
+                if cancel_x + 10 <= padded.right() {
+                    overlay_hits.push((
+                        Rect::new(cancel_x, padded.y + row, 10, 1),
+                        "@dlgcmd:cancel".into(),
                     ));
                 }
             }
@@ -5420,7 +5710,7 @@ fn render_overlay(
                 }
             }
             let err_rows = usize::from(error.is_some());
-            let btn_row = (18 + err_rows) as u16;
+            let btn_row = (17 + err_rows) as u16;
             if btn_row < padded.height {
                 if padded.x + 8 <= padded.right() {
                     overlay_hits.push((

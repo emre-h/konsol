@@ -215,6 +215,14 @@ impl App {
                 .find(|t| t.id == cid)
                 .map(|t| t.cwd.clone())
                 .unwrap_or_default();
+            let dialog_authorized = |app: &App, dialog: &konsol_core::CustomDialog| -> bool {
+                match dialog.creator_task_id.as_deref() {
+                    Some(owner) => app.caller_can_manage_task(cid, owner),
+                    None => dialog.workspace_cwd.as_deref().is_some_and(|w| {
+                        canonical_or_abs(Path::new(w)) == canonical_or_abs(Path::new(&task_cwd))
+                    }),
+                }
+            };
 
             let check_readonly_child = |app: &App,
                                         spec: &mut TaskSpec|
@@ -410,6 +418,74 @@ impl App {
                         }
                         check_readonly_child(self, spec)?;
                         clamp_policy(spec);
+                    }
+                }
+                AppCommand::UiRegisterDialog { dialog } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot manage custom dialogs",
+                        ));
+                    }
+                    if dialog
+                        .buttons
+                        .iter()
+                        .any(|b| matches!(b.action, ActionSpec::PermissionRespond { .. }))
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: custom dialog buttons cannot use permission_respond",
+                        ));
+                    }
+                    if let Some(existing) = self.custom_dialogs.get(&dialog.id)
+                        && !dialog_authorized(self, existing)
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks may only update custom dialogs they created",
+                        ));
+                    }
+                    dialog.creator_task_id = Some(cid.to_string());
+                    dialog.workspace_cwd = Some(task_cwd.clone());
+                }
+                AppCommand::UiRemoveDialog { dialog_id } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot manage custom dialogs",
+                        ));
+                    }
+                    if let Some(existing) = self.custom_dialogs.get(dialog_id)
+                        && !dialog_authorized(self, existing)
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks may only remove custom dialogs they created",
+                        ));
+                    }
+                }
+                AppCommand::UiOpenDialog { dialog_id } => {
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot manage custom dialogs",
+                        ));
+                    }
+                    if self.overlay.is_some() {
+                        return Err(CommandError::new(
+                            "unauthorized: cannot open a custom dialog while another overlay is active",
+                        ));
+                    }
+                    let owns_active = self
+                        .tabs
+                        .get(self.active)
+                        .and_then(|t| t.terminal.task_id.as_deref())
+                        .is_some_and(|owner| self.caller_can_manage_task(cid, owner));
+                    if !owns_active {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks may only open custom dialogs from their active foreground tab",
+                        ));
+                    }
+                    if let Some(existing) = self.custom_dialogs.get(dialog_id)
+                        && !dialog_authorized(self, existing)
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks may only open custom dialogs they created",
+                        ));
                     }
                 }
                 AppCommand::ToolbarUpsertButton { scope, cwd, button } => {
@@ -6076,6 +6152,10 @@ time.sleep(2)
         ] {
             assert!(screen.contains(needle), "Comms UI missing {needle:?}");
         }
+        assert!(
+            screen.matches("╭─").count() >= 2 && screen.matches("╰─").count() >= 2,
+            "each Agent Comms message should be drawn inside its own bordered box: {screen}"
+        );
 
         // Compose and send a message directly from the Comms UI ('i' -> type -> Enter).
         h.app.handle_event(Event::Key(KeyEvent::new(
@@ -11963,6 +12043,8 @@ for line in sys.stdin:
                         },
                         close: true,
                     }],
+                    creator_task_id: None,
+                    workspace_cwd: None,
                 },
             })
             .await
@@ -12065,6 +12147,720 @@ for line in sys.stdin:
             modifiers: KeyModifiers::NONE,
         }));
         assert!(!h.app.left_collapsed);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn custom_dialog_authorization_ownership_and_permission_respond_rejected() {
+        use konsol_core::{CallerIdentity, PermissionDecision, PermissionPolicy};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let notify_btn = || konsol_core::CustomDialogButton {
+            label: "Ping".into(),
+            tone: Some(Tone::Info),
+            action: ActionSpec::Notify {
+                message: "pong".into(),
+                level: None,
+            },
+            close: true,
+        };
+        let make_dialog = |id: &str| konsol_core::CustomDialog {
+            id: id.into(),
+            title: "Agent Panel".into(),
+            body: String::new(),
+            fields: Vec::new(),
+            buttons: vec![notify_btn()],
+            creator_task_id: None,
+            workspace_cwd: None,
+        };
+        async fn create_task(
+            app: &mut crate::app::App,
+            title: &str,
+            policy: PermissionPolicy,
+        ) -> (String, CallerIdentity) {
+            let spec = TaskSpec {
+                permission_policy: Some(policy),
+                ..TaskSpec {
+                    title: title.to_string(),
+                    command: Some("cat".into()),
+                    ..Default::default()
+                }
+            };
+            let v = app
+                .execute_command(AppCommand::TaskCreate {
+                    spec,
+                    activate: false,
+                })
+                .await
+                .unwrap();
+            let id = v["task_id"].as_str().unwrap().to_string();
+            let token = app.task_tokens.get(&id).cloned().unwrap();
+            (
+                id,
+                CallerIdentity {
+                    task_id: None,
+                    tab_id: None,
+                    token: Some(token),
+                    operator: false,
+                },
+            )
+        }
+        let (ro_id, mut ro_caller) =
+            create_task(&mut h.app, "RO Dialog", PermissionPolicy::ReadOnly).await;
+        ro_caller.task_id = Some(ro_id.clone());
+
+        // ReadOnly callers cannot register, remove or open custom dialogs.
+        let err = h
+            .app
+            .execute_command_as(
+                ro_caller.clone(),
+                AppCommand::UiRegisterDialog {
+                    dialog: make_dialog("ro-dlg"),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+        let err = h
+            .app
+            .execute_command_as(
+                ro_caller.clone(),
+                AppCommand::UiRemoveDialog {
+                    dialog_id: "ro-dlg".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+        let err = h
+            .app
+            .execute_command_as(
+                ro_caller.clone(),
+                AppCommand::UiOpenDialog {
+                    dialog_id: "ro-dlg".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
+
+        // PermissionRespond is forbidden for custom dialog buttons at validation
+        // and command authorization time.
+        let mut bad = make_dialog("bad-perm");
+        bad.buttons[0].action = ActionSpec::PermissionRespond {
+            request_id: "req-1".into(),
+            decision: PermissionDecision::AllowOnce,
+        };
+        let err = bad.validate().unwrap_err();
+        assert!(err.contains("permission_respond"), "{err}");
+
+        let (owner_id, mut owner_caller) =
+            create_task(&mut h.app, "Owner Dialog", PermissionPolicy::AutoInWorktree).await;
+        owner_caller.task_id = Some(owner_id.clone());
+        let err = h
+            .app
+            .execute_command_as(
+                owner_caller.clone(),
+                AppCommand::UiRegisterDialog { dialog: bad },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("permission_respond"), "{err}");
+
+        // Registering as task A stamps ownership/workspace metadata.
+        let registered = h
+            .app
+            .execute_command_as(
+                owner_caller.clone(),
+                AppCommand::UiRegisterDialog {
+                    dialog: make_dialog("owned-dialog"),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(registered["dialog"]["creator_task_id"], owner_id);
+        assert!(registered["dialog"]["workspace_cwd"].is_string());
+
+        // Task B cannot update or remove task A's dialog.
+        let (other_id, mut other_caller) =
+            create_task(&mut h.app, "Other Dialog", PermissionPolicy::AutoInWorktree).await;
+        other_caller.task_id = Some(other_id.clone());
+        let err = h
+            .app
+            .execute_command_as(
+                other_caller.clone(),
+                AppCommand::UiRegisterDialog {
+                    dialog: make_dialog("owned-dialog"),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only update custom dialogs"),
+            "{err}"
+        );
+        let err = h
+            .app
+            .execute_command_as(
+                other_caller.clone(),
+                AppCommand::UiRemoveDialog {
+                    dialog_id: "owned-dialog".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only remove custom dialogs"),
+            "{err}"
+        );
+
+        // Dialog opening cannot hijack the UI while an overlay is active, and
+        // background task tabs cannot force a modal onto the user's screen.
+        h.app.overlay = Some(Overlay::Help);
+        let err = h
+            .app
+            .execute_command_as(
+                owner_caller.clone(),
+                AppCommand::UiOpenDialog {
+                    dialog_id: "owned-dialog".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overlay is active"), "{err}");
+        h.app.overlay = None;
+        let err = h
+            .app
+            .execute_command_as(
+                owner_caller.clone(),
+                AppCommand::UiOpenDialog {
+                    dialog_id: "owned-dialog".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("active foreground tab"), "{err}");
+        // Operator UI command path also refuses to stack modals.
+        h.app.overlay = Some(Overlay::Help);
+        let err = h
+            .app
+            .execute_command(AppCommand::UiOpenDialog {
+                dialog_id: "owned-dialog".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overlay is active"), "{err}");
+        h.app.overlay = None;
+
+        // Owner can remove its own dialog.
+        let removed = h
+            .app
+            .execute_command_as(
+                owner_caller,
+                AppCommand::UiRemoveDialog {
+                    dialog_id: "owned-dialog".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed["removed"], true);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn custom_dialog_critical_command_requires_explicit_confirmation_and_preview() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 36)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        h.app
+            .execute_command(AppCommand::UiRegisterDialog {
+                dialog: konsol_core::CustomDialog {
+                    id: "crit-dialog".into(),
+                    title: "Echo Field".into(),
+                    body: "Runs your input.".into(),
+                    fields: vec![konsol_core::CustomDialogField {
+                        id: "target".into(),
+                        label: "Target".into(),
+                        default: "x; rm -rf ~".into(),
+                        placeholder: None,
+                    }],
+                    buttons: vec![konsol_core::CustomDialogButton {
+                        label: "Run".into(),
+                        tone: Some(Tone::Warning),
+                        action: ActionSpec::RunCommand {
+                            title: "Echo {{target}}".into(),
+                            command: "echo {{target}}".into(),
+                            cwd: None,
+                            worktree: false,
+                            activate: true,
+                        },
+                        close: true,
+                    }],
+                    creator_task_id: None,
+                    workspace_cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        h.app.open_custom_dialog("crit-dialog", None);
+        // Tab from the field to the Run button so preview is for that button.
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Action preview:"), "{text}");
+        assert!(text.contains("echo x; rm -rf ~"), "{text}");
+        assert!(
+            text.contains("Critical action") && text.contains("explicit confirmation"),
+            "{text}"
+        );
+        assert!(
+            h.app.pending_commands.is_empty(),
+            "preview must not execute the command"
+        );
+
+        // Clicking Run opens an explicit confirmation overlay instead of
+        // silently queueing a task.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDialogCommand { .. })
+        ));
+        assert!(h.app.pending_commands.is_empty());
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Critical Action Confirmation"), "{text}");
+        assert!(text.contains("echo x; rm -rf ~"), "{text}");
+
+        // Cancel restores the original dialog with its edited state.
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(h.app.overlay, Some(Overlay::CustomDialog { .. })));
+        // Confirm once: only now is the action queued for execution.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDialogCommand { .. })
+        ));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert!(
+            h.app.pending_commands.iter().any(|c| matches!(
+                c,
+                AppCommand::TaskCreate { spec, .. }
+                    if spec.command.as_deref() == Some("echo x; rm -rf ~")
+            )),
+            "confirmed action should be queued exactly once: {:?}",
+            h.app.pending_commands
+        );
+        // Do not drain the intentionally dangerous command in the test.
+        h.app.pending_commands.clear();
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn critical_command_flags_are_case_insensitive_and_value_flags_skip() {
+        assert!(crate::app::permission_command_is_critical(Some(
+            "cargo -C /tmp publish"
+        )));
+        assert!(crate::app::permission_command_is_critical(Some(
+            "docker -H tcp://127.0.0.1:2375 rm old-container"
+        )));
+        assert!(crate::app::permission_command_is_critical(Some(
+            "docker -H tcp://127.0.0.1:2375 push repo/img:latest"
+        )));
+        assert!(!crate::app::permission_command_is_critical(Some(
+            "cargo build"
+        )));
+    }
+
+    #[tokio::test]
+    async fn remote_editor_save_and_cancel_hits_align_with_render_rows() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use konsol_core::RemoteKind;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let key = |app: &mut crate::app::App, code: KeyCode| {
+            app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        let type_text = |app: &mut crate::app::App, text: &str| {
+            for ch in text.chars() {
+                app.handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )));
+            }
+        };
+        h.app.open_remote_editor(RemoteKind::Ssh, None);
+        type_text(&mut h.app, "box-ssh");
+        key(&mut h.app, KeyCode::Tab);
+        type_text(&mut h.app, "example.com");
+        h.app.draw(&mut terminal).unwrap();
+        let save = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@remote-ed:save")
+            .map(|(r, _)| *r)
+            .expect("save hit rect");
+        // Render row at hit-rect y must be the Save/Cancel button row.
+        let row_text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.width)
+                .map(|x| buf[(x, save.y)].symbol().to_string())
+                .collect()
+        };
+        assert!(
+            row_text.contains("Save"),
+            "button row mismatch: {row_text:?}"
+        );
+        assert!(
+            row_text.contains("Cancel"),
+            "button row mismatch: {row_text:?}"
+        );
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: save.x + 2,
+            row: save.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.overlay.is_none());
+        assert_eq!(h.app.remotes.len(), 1);
+        assert_eq!(h.app.remotes[0].name, "box-ssh");
+
+        // Cancel hit rect is aligned too.
+        h.app.open_remote_editor(RemoteKind::Sftp, None);
+        h.app.draw(&mut terminal).unwrap();
+        let cancel = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@remote-ed:cancel")
+            .map(|(r, _)| *r)
+            .expect("cancel hit rect");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cancel.x + 2,
+            row: cancel.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.overlay.is_none());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn ui_register_dialog_without_id_assigns_unique_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let res = h
+                .app
+                .execute_command(AppCommand::UiRegisterDialog {
+                    dialog: konsol_core::CustomDialog {
+                        id: String::new(),
+                        title: "Auto ID".into(),
+                        body: String::new(),
+                        fields: Vec::new(),
+                        buttons: vec![konsol_core::CustomDialogButton {
+                            label: "Ok".into(),
+                            tone: Some(Tone::Info),
+                            action: ActionSpec::Notify {
+                                message: "ok".into(),
+                                level: None,
+                            },
+                            close: true,
+                        }],
+                        creator_task_id: None,
+                        workspace_cwd: None,
+                    },
+                })
+                .await
+                .unwrap();
+            ids.push(res["dialog"]["id"].as_str().unwrap().to_string());
+        }
+        assert_ne!(ids[0], ids[1], "auto IDs must be unique: {ids:?}");
+        assert!(ids.iter().all(|id| id.starts_with("dlg-")), "{ids:?}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn settings_plugins_remain_reachable_on_24_line_terminal() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        h.app.open_settings();
+        if let Some(Overlay::Settings { selected, .. }) = h.app.overlay.as_mut() {
+            *selected = konsol_core::ThemeAccentPreset::ALL.len() + 5;
+        }
+        h.app.draw(&mut terminal).unwrap();
+        let text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text.contains("ACP Plugins"), "{text}");
+        let plug_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:plugins")
+            .map(|(r, _)| *r)
+            .expect("plugins row must be visible in 24-line terminal");
+        assert!(
+            plug_rect.y < 24 && plug_rect.bottom() <= 24,
+            "{plug_rect:?}"
+        );
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: plug_rect.x + 2,
+            row: plug_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::Plugins { .. })));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn custom_dialog_paste_placeholder_and_scroll_keep_focus_visible() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let fields: Vec<_> = (0..8)
+            .map(|i| konsol_core::CustomDialogField {
+                id: format!("f{i}"),
+                label: format!("Field {i}"),
+                default: String::new(),
+                placeholder: Some(format!("placeholder-{i}")),
+            })
+            .collect();
+        let buttons: Vec<_> = (0..8)
+            .map(|i| konsol_core::CustomDialogButton {
+                label: format!("Btn {i}"),
+                tone: Some(Tone::Info),
+                action: ActionSpec::Notify {
+                    message: format!("clicked-{i}"),
+                    level: None,
+                },
+                close: true,
+            })
+            .collect();
+        h.app
+            .execute_command(AppCommand::UiRegisterDialog {
+                dialog: konsol_core::CustomDialog {
+                    id: "tall-dialog".into(),
+                    title: "Tall Dialog".into(),
+                    body: "Long dialog body.".into(),
+                    fields,
+                    buttons,
+                    creator_task_id: None,
+                    workspace_cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        h.app.open_custom_dialog("tall-dialog", None);
+        h.app.open_custom_dialog("tall-dialog", None);
+        // Paste into the active field.
+        h.app.handle_event(Event::Paste("hello\nworld".into()));
+        match &h.app.overlay {
+            Some(Overlay::CustomDialog { values, .. }) => {
+                assert_eq!(values[0], "hello world");
+            }
+            other => panic!("expected custom dialog, got {other:?}"),
+        }
+        // First render shows the placeholder on an empty field.
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text.contains("placeholder-1"), "{text}");
+        // Move focus to the last button; focus-follow scroll must keep it visible.
+        for _ in 0..(8 + 7) {
+            h.app
+                .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        }
+        h.app.draw(&mut terminal).unwrap();
+        let last_btn = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@dialog:btn:7")
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| {
+                panic!(
+                    "last button must be visible after focus-follow scroll: overlay={:?} scroll={} hits={:?}",
+                    h.app.overlay, h.app.overlay_scroll, h.app.hits.overlay_hits
+                )
+            });
+        assert!(last_btn.y < 20 && last_btn.bottom() <= 20, "{last_btn:?}");
+        let text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text.contains("Btn 7"), "{text}");
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert!(h.app.toasts.iter().any(|t| t.message.contains("clicked-7")));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn task_manager_wheel_scrolls_selection_dynamically() {
+        use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        for title in ["One", "Two"] {
+            h.app
+                .execute_command(AppCommand::TaskCreate {
+                    spec: command_task_spec(title, "cat", None),
+                    activate: false,
+                })
+                .await
+                .unwrap();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        h.app.open_task_manager();
+        h.app.draw(&mut terminal).unwrap();
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::TaskManager { selected: 0 })
+        ));
+        // Stop button hits are right-aligned to the overlay's padded width.
+        let stop_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok.starts_with("@tm:kill:"))
+            .map(|(r, _)| *r)
+            .expect("task manager stop hit");
+        let buf = terminal.backend().buffer();
+        let stop_cells: String = (stop_rect.x..stop_rect.x + stop_rect.width)
+            .map(|x| buf[(x, stop_rect.y)].symbol().to_string())
+            .collect();
+        assert_eq!(
+            stop_cells, "[Stop]",
+            "stop hit rect must match rendered text"
+        );
+        let stop_row: String = (0..buf.area.width)
+            .map(|x| buf[(x, stop_rect.y)].symbol().to_string())
+            .collect();
+        assert!(stop_row.contains("[Stop]"), "{stop_row:?}");
+        // Wheel down moves selection down within the task rows.
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::TaskManager { selected: 1 })
+        ));
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::TaskManager { selected: 0 })
+        ));
+        h.app.overlay = None;
+        // Deployed count excludes terminal tasks even if their tab stays open.
+        for task in &mut h.app.tasks {
+            task.status = TaskStatus::Done;
+        }
+        h.app.sys_stats = crate::sysmon::SystemStats::default();
+        h.app.draw(&mut terminal).unwrap();
+        let text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text.contains("Deployed tasks: 0"), "{text}");
+        assert!(
+            !h.app.tasks.is_empty() && h.app.tabs.len() >= 2,
+            "finished tasks and their tabs are still present"
+        );
         h.app.shutdown_all().await;
     }
 }

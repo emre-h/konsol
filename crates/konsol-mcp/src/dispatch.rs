@@ -540,20 +540,15 @@ pub async fn call_tool(
         }
         "ui_register_dialog" => {
             let a: UiRegisterDialogArgs = parse(args)?;
-            let mut dialog = konsol_core::CustomDialog {
+            let dialog = konsol_core::CustomDialog {
                 id: a.id.unwrap_or_default(),
                 title: a.title,
                 body: a.body,
                 fields: a.fields,
                 buttons: a.buttons,
+                creator_task_id: None,
+                workspace_cwd: None,
             };
-            if dialog.id.trim().is_empty() {
-                dialog.id = caller
-                    .tab_id
-                    .clone()
-                    .map(|t| format!("dlg-{t}"))
-                    .unwrap_or_else(|| "dlg-1".to_string());
-            }
             run_as(bus, caller, AppCommand::UiRegisterDialog { dialog }).await
         }
         "ui_remove_dialog" => {

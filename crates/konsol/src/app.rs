@@ -373,6 +373,16 @@ pub enum Overlay {
         active_field: usize,
         error: Option<String>,
     },
+    ConfirmDialogCommand {
+        dialog_title: String,
+        button_label: String,
+        action: ActionSpec,
+        origin_tab: Option<String>,
+        /// 0 = Run once, 1 = Cancel.
+        selected: usize,
+        /// CustomDialog overlay to restore on cancel.
+        restore: Option<Box<Overlay>>,
+    },
     RemoteEditor {
         editing_id: Option<String>,
         kind: RemoteKind,
@@ -522,6 +532,11 @@ enum OverlayAction {
         values: Vec<String>,
         origin_tab: Option<String>,
     },
+    RunDialogCommandConfirmed {
+        action: ActionSpec,
+        origin_tab: Option<String>,
+    },
+    RestoreOverlay(Option<Box<Overlay>>),
     InstallPlugin(usize),
     RefreshPlugins,
     OpenPluginsFromSettings,
@@ -2717,10 +2732,14 @@ impl App {
                 );
             }
             AppSignal::SystemStats(stats) => {
+                let before = crate::sysmon::format_stats_line(&self.sys_stats);
                 self.sys_stats = *stats;
                 self.sys_stats_pending = false;
                 self.sys_stats_at = Instant::now();
-                self.needs_draw = true;
+                let after = crate::sysmon::format_stats_line(&self.sys_stats);
+                if before != after || matches!(self.overlay, Some(Overlay::TaskManager { .. })) {
+                    self.needs_draw = true;
+                }
             }
             AppSignal::PluginInstallFinished { id, ok, message } => {
                 self.refresh_plugins();
@@ -4062,9 +4081,14 @@ impl App {
 
     pub fn on_tick(&mut self) -> bool {
         let now = Instant::now();
-        if (self.cfg.ui.show_system_stats
-            || matches!(self.overlay, Some(Overlay::TaskManager { .. })))
-            && self.sys_stats_at.elapsed() >= Duration::from_secs(2)
+        let task_manager_open = matches!(self.overlay, Some(Overlay::TaskManager { .. }));
+        let interval = if task_manager_open {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        if (self.cfg.ui.show_system_stats || task_manager_open)
+            && self.sys_stats_at.elapsed() >= interval
             && !self.sys_stats_pending
         {
             self.sys_stats_at = now;
@@ -4301,9 +4325,13 @@ impl App {
             if task.status.is_terminal() && !tab_alive {
                 continue;
             }
-            let pid = tab
-                .and_then(|t| t.terminal.handle.as_ref())
-                .and_then(|h| h.pid());
+            let pid = tab.and_then(|t| {
+                t.terminal
+                    .acp
+                    .as_ref()
+                    .and_then(|h| h.pid())
+                    .or_else(|| t.terminal.handle.as_ref().and_then(|h| h.pid()))
+            });
             let (cpu, ram) = if let Some(pid) = pid {
                 let (cpu_pct, rss) = crate::sysmon::tree_usage(&self.sys_stats.processes, pid);
                 (
@@ -4365,6 +4393,7 @@ impl App {
             active_field: 0,
             error: None,
         });
+        self.overlay_scroll = 0;
         self.needs_draw = true;
     }
 
@@ -4403,6 +4432,11 @@ impl App {
                 "custom dialog '{dialog_id}' not found (register it with ui_register_dialog)"
             )));
         }
+        if self.overlay.is_some() {
+            return Err(CommandError::new(
+                "cannot open a custom dialog while another overlay is active",
+            ));
+        }
         let origin_tab = self.tabs.get(self.active).map(|t| t.id.clone());
         self.open_custom_dialog(dialog_id, origin_tab);
         Ok(json!({"ok": true, "opened": dialog_id}))
@@ -4426,9 +4460,57 @@ impl App {
             return;
         };
         let action = substitute_dialog_action(&button.action, &dialog, values);
+        if matches!(action, ActionSpec::PermissionRespond { .. }) {
+            self.toast(
+                "Custom dialog buttons cannot approve permissions",
+                Tone::Danger,
+            );
+            return;
+        }
+        let critical_command = match &action {
+            ActionSpec::RunCommand { command, .. } => {
+                permission_command_is_critical(Some(command.as_str()))
+            }
+            _ => false,
+        };
+        if critical_command {
+            // Keyboard-driven activation happens after the overlay was taken
+            // out of `self.overlay`; reconstruct the dialog state so Cancel
+            // restores it (click activation still finds the live overlay).
+            let restore = if matches!(self.overlay, Some(Overlay::CustomDialog { .. })) {
+                self.overlay.clone().map(Box::new)
+            } else {
+                let cursors = values.iter().map(|v| v.chars().count()).collect();
+                Some(Box::new(Overlay::CustomDialog {
+                    dialog_id: dialog_id.to_string(),
+                    origin_tab: origin_tab.clone(),
+                    values: values.to_vec(),
+                    cursors,
+                    active_field: dialog.fields.len() + button_index,
+                    error: None,
+                }))
+            };
+            self.overlay = Some(Overlay::ConfirmDialogCommand {
+                dialog_title: dialog.title.clone(),
+                button_label: button.label.clone(),
+                action,
+                origin_tab,
+                selected: 0,
+                restore,
+            });
+            self.overlay_scroll = 0;
+            self.needs_draw = true;
+            return;
+        }
         if close || button.close {
             self.overlay = None;
+            self.overlay_scroll = 0;
         }
+        self.execute_dialog_action(action, origin_tab);
+        self.needs_draw = true;
+    }
+
+    pub fn execute_dialog_action(&mut self, action: ActionSpec, origin_tab: Option<String>) {
         let origin = origin_tab
             .as_deref()
             .and_then(|tid| self.tabs.iter().position(|t| t.id == tid))
@@ -4438,7 +4520,6 @@ impl App {
             Ok(PreparedAction::Deferred(cmd)) => self.pending_commands.push(cmd),
             Err(err) => self.toast(err.to_string(), Tone::Danger),
         }
-        self.needs_draw = true;
     }
 
     pub fn open_plugins(&mut self) {
@@ -4824,6 +4905,14 @@ impl App {
                 .filter(|c| !c.is_control())
                 .collect()
         };
+        let custom_field_count = match &self.overlay {
+            Some(Overlay::CustomDialog { dialog_id, .. }) => self
+                .custom_dialogs
+                .get(dialog_id)
+                .map(|d| d.fields.len())
+                .unwrap_or(0),
+            _ => 0,
+        };
         match self.overlay.as_mut() {
             Some(Overlay::NewThread(state)) => {
                 let cleaned = clean_single_line(text);
@@ -5007,6 +5096,25 @@ impl App {
                     _ => {}
                 }
                 *error = None;
+                return;
+            }
+            Some(Overlay::CustomDialog {
+                values,
+                cursors,
+                active_field,
+                error,
+                ..
+            }) => {
+                if *active_field < custom_field_count
+                    && let (Some(v), Some(c)) = (
+                        values.get_mut(*active_field),
+                        cursors.get_mut(*active_field),
+                    )
+                {
+                    let cleaned = clean_single_line(text);
+                    text_input::insert_str(v, c, &cleaned, 500);
+                    *error = None;
+                }
                 return;
             }
             Some(Overlay::RemoteEditor {
@@ -6386,6 +6494,42 @@ impl App {
                     }
                 }
             }
+            Overlay::ConfirmDialogCommand {
+                action: pending_action,
+                origin_tab,
+                selected,
+                restore,
+                ..
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    action = Some(OverlayAction::RestoreOverlay(restore.clone()));
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    action = Some(OverlayAction::RunDialogCommandConfirmed {
+                        action: pending_action.clone(),
+                        origin_tab: origin_tab.clone(),
+                    });
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    *selected = if *selected == 0 { 1 } else { 0 };
+                }
+                KeyCode::Enter => {
+                    if *selected == 0 {
+                        action = Some(OverlayAction::RunDialogCommandConfirmed {
+                            action: pending_action.clone(),
+                            origin_tab: origin_tab.clone(),
+                        });
+                    } else {
+                        action = Some(OverlayAction::RestoreOverlay(restore.clone()));
+                    }
+                }
+                _ => {}
+            },
             Overlay::RemoteEditor {
                 editing_id,
                 kind,
@@ -6762,6 +6906,15 @@ impl App {
                 origin_tab,
             }) => {
                 self.run_custom_dialog_button(&dialog_id, button_index, &values, origin_tab, false);
+            }
+            Some(OverlayAction::RunDialogCommandConfirmed { action, origin_tab }) => {
+                self.overlay = None;
+                self.overlay_scroll = 0;
+                self.execute_dialog_action(action, origin_tab);
+            }
+            Some(OverlayAction::RestoreOverlay(restore)) => {
+                self.overlay = restore.map(|b| *b);
+                self.overlay_scroll = 0;
             }
             Some(OverlayAction::InstallPlugin(idx)) => {
                 self.install_plugin(idx);
@@ -7452,6 +7605,11 @@ impl App {
 
     fn handle_overlay_scroll(&mut self, up: bool) {
         let plugins_len = self.plugins.len();
+        let task_manager_len = if matches!(self.overlay, Some(Overlay::TaskManager { .. })) {
+            self.task_manager_rows().len()
+        } else {
+            0
+        };
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -7596,6 +7754,21 @@ impl App {
                     state.agent_idx = (state.agent_idx + 1).min(max_idx);
                 }
             }
+            Overlay::TaskManager { selected } => {
+                let max_idx = task_manager_len.saturating_sub(1);
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else {
+                    *selected = (*selected + 1).min(max_idx);
+                }
+            }
+            Overlay::CustomDialog { .. } => {
+                if up {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
+                } else {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(1);
+                }
+            }
             Overlay::Help | Overlay::McpInfo => {
                 if up {
                     self.overlay_scroll = self.overlay_scroll.saturating_sub(3);
@@ -7649,6 +7822,20 @@ impl App {
             }
         } else if token == "@del-orch:cancel" {
             self.overlay = None;
+        } else if token == "@dlgcmd:confirm" {
+            if let Some(Overlay::ConfirmDialogCommand {
+                action, origin_tab, ..
+            }) = self.overlay.take()
+            {
+                self.execute_dialog_action(action, origin_tab);
+                self.needs_draw = true;
+            }
+        } else if token == "@dlgcmd:cancel" {
+            if let Some(Overlay::ConfirmDialogCommand { restore, .. }) = self.overlay.take() {
+                self.overlay = restore.map(|b| *b);
+                self.overlay_scroll = 0;
+                self.needs_draw = true;
+            }
         } else if let Some(idx) = token
             .strip_prefix("@dialog:field:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -8546,6 +8733,17 @@ impl App {
                 "values": values,
                 "active_field": active_field,
             }),
+            Some(Overlay::ConfirmDialogCommand {
+                dialog_title,
+                button_label,
+                selected,
+                ..
+            }) => json!({
+                "kind": "confirm_dialog_command",
+                "dialog_title": dialog_title,
+                "button_label": button_label,
+                "selected": if *selected == 0 { "run" } else { "cancel" },
+            }),
             Some(Overlay::RemoteEditor {
                 kind,
                 name,
@@ -9441,9 +9639,13 @@ impl App {
                 ..
             }) => {
                 let dialog = self.custom_dialogs.get(dialog_id);
-                let title = dialog
-                    .map(|d| d.title.clone())
-                    .unwrap_or_else(|| "Custom Dialog".to_string());
+                let title = match dialog {
+                    Some(d) => match d.creator_task_id.as_deref() {
+                        Some(owner) => format!("Agent Dialog · {owner} — {}", d.title),
+                        None => d.title.clone(),
+                    },
+                    None => "Custom Dialog".to_string(),
+                };
                 let body = dialog.map(|d| d.body.clone()).unwrap_or_default();
                 let fields: Vec<konsol_ui::model::DialogFieldView> = dialog
                     .map(|d| {
@@ -9453,6 +9655,7 @@ impl App {
                             .map(|(i, f)| konsol_ui::model::DialogFieldView {
                                 label: f.label.clone(),
                                 value: values.get(i).cloned().unwrap_or_default(),
+                                placeholder: f.placeholder.clone().unwrap_or_default(),
                                 cursor: cursors.get(i).copied().unwrap_or(0),
                                 focused: i == *active_field,
                             })
@@ -9473,12 +9676,44 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default();
+                let preview = dialog.and_then(|d| {
+                    if *active_field >= d.fields.len() {
+                        let bi = *active_field - d.fields.len();
+                        d.buttons.get(bi).map(|b| {
+                            let action = substitute_dialog_action(&b.action, d, values);
+                            format_action_preview(&action)
+                        })
+                    } else {
+                        None
+                    }
+                });
+                let (action_preview, action_preview_critical) = match preview {
+                    Some((text, critical)) => (Some(text), critical),
+                    None => (None, false),
+                };
                 Some(OverlayModel::CustomDialog {
                     title,
                     body,
                     fields,
                     buttons,
+                    action_preview,
+                    action_preview_critical,
                     error: error.as_deref(),
+                })
+            }
+            Some(Overlay::ConfirmDialogCommand {
+                dialog_title,
+                button_label,
+                action,
+                selected,
+                ..
+            }) => {
+                let (preview, _) = format_action_preview(action);
+                Some(OverlayModel::ConfirmDialogCommand {
+                    dialog_title: dialog_title.as_str(),
+                    button_label: button_label.as_str(),
+                    preview,
+                    selected: *selected,
                 })
             }
             Some(Overlay::RemoteEditor {
@@ -9641,6 +9876,9 @@ impl App {
                 Some(Overlay::CustomDialog { .. }) => {
                     "Tab switch field/button · type edit · Enter run · Esc close"
                 }
+                Some(Overlay::ConfirmDialogCommand { .. }) => {
+                    "←→ / Tab choose Run once or Cancel · Enter confirm · y/n · Esc cancel"
+                }
                 Some(Overlay::RemoteEditor { .. }) => {
                     "Tab/Up/Down switch field · Space toggle SSH/SFTP · Enter save · Esc cancel"
                 }
@@ -9690,7 +9928,11 @@ impl App {
         } else {
             String::new()
         };
-        let deployed_tasks = self.task_manager_rows().len();
+        let deployed_tasks = self
+            .tasks
+            .iter()
+            .filter(|t| !t.status.is_terminal())
+            .count();
         let toast = self.toasts.last().map(|t| (t.message.as_str(), t.tone));
 
         let toolbar = self.build_toolbar_view();
@@ -9792,6 +10034,77 @@ fn substitute_dialog_text(text: &str, dialog: &CustomDialog, values: &[String]) 
         out = out.replace(&format!("{{{{{}}}}}", field.id), val);
     }
     out
+}
+
+/// Human-readable preview + `critical` flag for a (substituted) dialog action.
+fn format_action_preview(action: &ActionSpec) -> (String, bool) {
+    match action {
+        ActionSpec::RunCommand {
+            command,
+            cwd,
+            title,
+            ..
+        } => {
+            let mut text = format!("Run command '{title}': {command}");
+            if let Some(cwd) = cwd {
+                text.push_str(&format!("  (cwd: {cwd})"));
+            }
+            (text, permission_command_is_critical(Some(command.as_str())))
+        }
+        ActionSpec::AgentTask {
+            title,
+            prompt,
+            agent,
+            ..
+        } => (
+            format!(
+                "Start agent task '{title}'{}: {}",
+                agent
+                    .as_deref()
+                    .map(|a| format!(" ({a})"))
+                    .unwrap_or_default(),
+                clamp_text(prompt, 200)
+            ),
+            false,
+        ),
+        ActionSpec::OpenTab {
+            title,
+            agent,
+            command,
+            cwd,
+        } => (
+            format!(
+                "Open tab '{}'{}: {}",
+                title.as_deref().unwrap_or("tab"),
+                agent
+                    .as_deref()
+                    .map(|a| format!(" ({a})"))
+                    .unwrap_or_default(),
+                command
+                    .as_deref()
+                    .or(cwd.as_deref())
+                    .unwrap_or("default shell")
+            ),
+            false,
+        ),
+        ActionSpec::TerminalInput { text, submit } => (
+            format!(
+                "Type into terminal{}: {}",
+                if *submit { " and submit" } else { "" },
+                clamp_text(text, 200)
+            ),
+            false,
+        ),
+        ActionSpec::Notify { message, .. } => {
+            (format!("Notify: {}", clamp_text(message, 200)), false)
+        }
+        ActionSpec::SelectTab { tab } => (format!("Select tab: {tab}"), false),
+        ActionSpec::OpenDialog { dialog_id } => (format!("Open dialog: {dialog_id}"), false),
+        ActionSpec::PermissionRespond { .. } => (
+            "Permission approval is not allowed for custom dialog buttons".to_string(),
+            true,
+        ),
+    }
 }
 
 fn substitute_dialog_action(
@@ -10205,7 +10518,7 @@ fn permission_command_is_critical_inner(cmd: &str, depth: usize) -> bool {
                     &seg[i + 1..],
                     &["publish"],
                     &[
-                        "-C",
+                        "-c",
                         "--manifest-path",
                         "--package",
                         "-p",
@@ -10223,7 +10536,7 @@ fn permission_command_is_critical_inner(cmd: &str, depth: usize) -> bool {
             "docker" => {
                 if subcommand_matches(
                     &seg[i + 1..],
-                    &["push"],
+                    &["push", "rm", "rmi", "prune"],
                     &[
                         "--context",
                         "-c",
@@ -10231,7 +10544,7 @@ fn permission_command_is_critical_inner(cmd: &str, depth: usize) -> bool {
                         "--log-level",
                         "-l",
                         "--host",
-                        "-H",
+                        "-h",
                         "--tlscacert",
                         "--tlscert",
                         "--tlskey",
