@@ -154,7 +154,14 @@ pub fn draw(frame: &mut Frame, model: &ScreenModel<'_>) -> UiHits {
     }
 
     if let Some(overlay) = &model.overlay {
-        hits.overlay_hits = render_overlay(frame, overlay, model.overlay_scroll, theme, area);
+        hits.overlay_hits = render_overlay(
+            frame,
+            overlay,
+            model.overlay_scroll,
+            model.overlay_follow_focus,
+            theme,
+            area,
+        );
     }
 
     hits
@@ -2937,18 +2944,28 @@ fn modal_padded_width(width_pref: u16, area_width: u16) -> u16 {
     w.saturating_sub(4)
 }
 
-fn focus_follow_scroll(requested: u16, focus_row: u16, max_scroll: u16, view_h: u16) -> u16 {
+fn focus_follow_scroll(
+    requested: u16,
+    focus_start: u16,
+    focus_end: u16,
+    max_scroll: u16,
+    view_h: u16,
+) -> u16 {
     if view_h == 0 || max_scroll == 0 {
         return 0;
     }
-    let min_scroll = if focus_row >= view_h {
-        focus_row.saturating_add(1).saturating_sub(view_h)
+    // Keep the whole focused block [focus_start, focus_end] visible if it fits;
+    // otherwise align the block's first row at the top.
+    let lower = focus_end
+        .saturating_sub(view_h.saturating_sub(1))
+        .min(max_scroll);
+    let upper = focus_start.min(max_scroll);
+    let (lo, hi) = if lower <= upper {
+        (lower, upper)
     } else {
-        0
+        (upper, upper)
     };
-    let lower = min_scroll.min(max_scroll);
-    let upper = focus_row.min(max_scroll).max(lower);
-    requested.clamp(lower, upper)
+    requested.clamp(lo, hi)
 }
 
 fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
@@ -2975,6 +2992,7 @@ fn render_overlay(
     frame: &mut Frame,
     overlay: &OverlayModel<'_>,
     overlay_scroll: u16,
+    overlay_follow_focus: bool,
     theme: &Theme,
     area: Rect,
 ) -> Vec<(Rect, String)> {
@@ -5187,7 +5205,13 @@ fn render_overlay(
         OverlayModel::Settings { selected, .. } => {
             let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
             let focus_row = settings_selected_row(*selected, ThemeAccentPreset::ALL.len());
-            focus_follow_scroll(overlay_scroll, focus_row, max_scroll, padded.height)
+            focus_follow_scroll(
+                overlay_scroll,
+                focus_row,
+                focus_row,
+                max_scroll,
+                padded.height,
+            )
         }
         OverlayModel::CustomDialog {
             body: dialog_body,
@@ -5226,7 +5250,31 @@ fn render_overlay(
                 + 1
                 + 1;
             let max_scroll = total_lines.saturating_sub(padded.height as usize) as u16;
-            focus_follow_scroll(overlay_scroll, focus_row, max_scroll, padded.height)
+            if !overlay_follow_focus {
+                // Manual wheel scrolling: keep the requested scroll position
+                // instead of snapping back to the focused field.
+                overlay_scroll.min(max_scroll)
+            } else {
+                // When a button is focused, keep its action preview / critical
+                // warning lines visible too, not just the button row.
+                let focus_end = if buttons.iter().any(|b| b.focused) {
+                    buttons_start
+                        .saturating_add(buttons.len() as u16)
+                        .saturating_add(preview_lines as u16)
+                        .saturating_add(error_lines as u16)
+                        .saturating_sub(1)
+                        .max(focus_row)
+                } else {
+                    focus_row
+                };
+                focus_follow_scroll(
+                    overlay_scroll,
+                    focus_row,
+                    focus_end,
+                    max_scroll,
+                    padded.height,
+                )
+            }
         }
         _ => 0,
     };
@@ -6145,6 +6193,7 @@ mod tests {
             toast: None,
             overlay: None,
             overlay_scroll: 0,
+            overlay_follow_focus: true,
             left_width: 26,
             right_width: 30,
             selection: None,

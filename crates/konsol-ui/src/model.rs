@@ -651,6 +651,7 @@ pub struct ScreenModel<'a> {
     pub toast: Option<(&'a str, Tone)>,
     pub overlay: Option<OverlayModel<'a>>,
     pub overlay_scroll: u16,
+    pub overlay_follow_focus: bool,
     pub left_width: u16,
     pub right_width: u16,
     pub selection: Option<TextSelection>,

@@ -389,7 +389,7 @@ mod mac_cpu {
             host: u32,
             flavor: i32,
             out_processor_count: *mut u32,
-            out_processor_info: *mut *mut i32,
+            out_processor_info: *mut *mut u32,
             out_processor_info_cnt: *mut u32,
         ) -> i32;
         fn vm_deallocate(target_task: u32, address: usize, size: usize) -> i32;
@@ -397,13 +397,32 @@ mod mac_cpu {
     }
 
     const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
-    static PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    /// Per-CPU (total ticks, idle ticks), both read as unsigned `natural_t`
+    /// counters (`u32`) because the kernel counters wrap at `u32::MAX`.
+    static PREV: Mutex<Option<Vec<(u32, u32)>>> = Mutex::new(None);
+
+    pub fn cpu_busy_percent(prev: &[(u32, u32)], cur: &[(u32, u32)]) -> Option<f32> {
+        if prev.is_empty() || prev.len() != cur.len() {
+            return None;
+        }
+        let mut delta_total = 0u64;
+        let mut delta_idle = 0u64;
+        for ((prev_total, prev_idle), (cur_total, cur_idle)) in prev.iter().zip(cur.iter()) {
+            delta_total = delta_total.saturating_add(cur_total.wrapping_sub(*prev_total) as u64);
+            delta_idle = delta_idle.saturating_add(cur_idle.wrapping_sub(*prev_idle) as u64);
+        }
+        if delta_total == 0 || delta_idle > delta_total {
+            return None;
+        }
+        let busy = delta_total.saturating_sub(delta_idle) as f64 / delta_total as f64 * 100.0;
+        Some(busy.clamp(0.0, 100.0) as f32)
+    }
 
     pub fn sample() -> Option<f32> {
         unsafe {
             let host = mach_host_self();
             let mut cpu_count = 0u32;
-            let mut info: *mut i32 = std::ptr::null_mut();
+            let mut info: *mut u32 = std::ptr::null_mut();
             let mut info_count = 0u32;
             let kr = host_processor_info(
                 host,
@@ -416,40 +435,35 @@ mod mac_cpu {
                 return None;
             }
             let arr = std::slice::from_raw_parts(info, info_count as usize);
-            let mut total = 0u64;
-            let mut idle = 0u64;
+            let mut current: Vec<(u32, u32)> = Vec::with_capacity(cpu_count as usize);
             for c in 0..cpu_count as usize {
                 let base = c * 4;
                 if base + 4 > arr.len() {
                     break;
                 }
-                let get = |idx: usize| arr[base + idx].max(0) as u64;
-                let user = get(0); // CPU_STATE_USER
-                let system = get(1); // CPU_STATE_SYSTEM
-                let idl = get(2); // CPU_STATE_IDLE
-                let nice = get(3); // CPU_STATE_NICE
-                total = total.saturating_add(user + system + idl + nice);
-                idle = idle.saturating_add(idl);
+                let user = arr[base]; // CPU_STATE_USER
+                let system = arr[base + 1]; // CPU_STATE_SYSTEM
+                let idl = arr[base + 2]; // CPU_STATE_IDLE
+                let nice = arr[base + 3]; // CPU_STATE_NICE
+                let total = user
+                    .wrapping_add(system)
+                    .wrapping_add(idl)
+                    .wrapping_add(nice);
+                current.push((total, idl));
             }
             let _ = vm_deallocate(
                 mach_task_self_,
                 info as usize,
-                info_count as usize * std::mem::size_of::<i32>(),
+                info_count as usize * std::mem::size_of::<u32>(),
             );
-            if total == 0 {
+            if current.is_empty() {
                 return None;
             }
             let mut guard = PREV.lock().ok()?;
-            let pct = match *guard {
-                Some((prev_total, prev_idle)) if total > prev_total && idle >= prev_idle => {
-                    let dt = total - prev_total;
-                    let di = idle - prev_idle;
-                    let busy = dt.saturating_sub(di) as f64 / dt as f64 * 100.0;
-                    Some(busy.clamp(0.0, 100.0) as f32)
-                }
-                _ => None,
-            };
-            *guard = Some((total, idle));
+            let pct = guard
+                .as_deref()
+                .and_then(|prev| cpu_busy_percent(prev, &current));
+            *guard = Some(current);
             pct
         }
     }
@@ -564,6 +578,16 @@ fn collect_gpu(stats: &mut SystemStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpu_tick_counters_wrap_as_u32() {
+        let prev = vec![(u32::MAX - 10, u32::MAX - 5)];
+        let cur = vec![(9, 2)];
+        let pct = mac_cpu::cpu_busy_percent(&prev, &cur).expect("wrapped delta");
+        assert!((pct - 60.0).abs() < 0.01, "expected 60% busy, got {pct}");
+        assert!(mac_cpu::cpu_busy_percent(&prev, &[]).is_none());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

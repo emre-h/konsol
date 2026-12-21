@@ -595,6 +595,10 @@ pub struct App {
     pub prefix: bool,
     pub overlay: Option<Overlay>,
     pub overlay_scroll: u16,
+    /// True when overlay scrolling should follow the focused item; set false
+    /// after manual mouse-wheel scrolling in a CustomDialog so the user can
+    /// inspect lower content without moving focus first.
+    pub overlay_follow_focus: bool,
     pub orchestrations: Vec<Orchestration>,
     pub active_orchestration: Option<String>,
     pub projects: Vec<Project>,
@@ -699,6 +703,7 @@ impl App {
             prefix: false,
             overlay: None,
             overlay_scroll: 0,
+            overlay_follow_focus: true,
             orchestrations: Vec::new(),
             active_orchestration: None,
             projects: Vec::new(),
@@ -4394,6 +4399,7 @@ impl App {
             error: None,
         });
         self.overlay_scroll = 0;
+        self.overlay_follow_focus = true;
         self.needs_draw = true;
     }
 
@@ -4467,12 +4473,7 @@ impl App {
             );
             return;
         }
-        let critical_command = match &action {
-            ActionSpec::RunCommand { command, .. } => {
-                permission_command_is_critical(Some(command.as_str()))
-            }
-            _ => false,
-        };
+        let critical_command = action_critical_command(&action);
         if critical_command {
             // Keyboard-driven activation happens after the overlay was taken
             // out of `self.overlay`; reconstruct the dialog state so Cancel
@@ -4495,10 +4496,11 @@ impl App {
                 button_label: button.label.clone(),
                 action,
                 origin_tab,
-                selected: 0,
+                selected: 1,
                 restore,
             });
             self.overlay_scroll = 0;
+            self.overlay_follow_focus = true;
             self.needs_draw = true;
             return;
         }
@@ -6434,6 +6436,7 @@ impl App {
                         KeyCode::Tab | KeyCode::Down => {
                             *active_field = (*active_field + 1) % total;
                             *error = None;
+                            self.overlay_follow_focus = true;
                         }
                         KeyCode::BackTab | KeyCode::Up => {
                             *active_field = if *active_field == 0 {
@@ -6442,10 +6445,12 @@ impl App {
                                 *active_field - 1
                             };
                             *error = None;
+                            self.overlay_follow_focus = true;
                         }
                         KeyCode::Enter => {
                             if *active_field < field_count {
                                 *active_field = (*active_field + 1) % total;
+                                self.overlay_follow_focus = true;
                             } else {
                                 let button_index = *active_field - field_count;
                                 action = Some(OverlayAction::RunDialogButton {
@@ -7763,6 +7768,7 @@ impl App {
                 }
             }
             Overlay::CustomDialog { .. } => {
+                self.overlay_follow_focus = false;
                 if up {
                     self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
                 } else {
@@ -7843,6 +7849,7 @@ impl App {
             if let Some(Overlay::CustomDialog { active_field, .. }) = self.overlay.as_mut() {
                 *active_field = idx;
             }
+            self.overlay_follow_focus = true;
         } else if let Some(idx) = token
             .strip_prefix("@dialog:btn:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -7857,6 +7864,7 @@ impl App {
                 _ => None,
             };
             if let Some((dialog_id, origin_tab, values)) = data {
+                self.overlay_follow_focus = true;
                 self.run_custom_dialog_button(&dialog_id, idx, &values, origin_tab, false);
             }
         } else if let Some(task_id) = token.strip_prefix("@tm:open:") {
@@ -9954,6 +9962,7 @@ impl App {
             toast,
             overlay: overlay_model,
             overlay_scroll: self.overlay_scroll,
+            overlay_follow_focus: self.overlay_follow_focus,
             left_width: self.left_width,
             right_width: self.right_width,
             selection: self.selection,
@@ -10036,6 +10045,25 @@ fn substitute_dialog_text(text: &str, dialog: &CustomDialog, values: &[String]) 
     out
 }
 
+/// True when a dialog action carries a shell command/text that must not run
+/// without explicit user confirmation. Covers RunCommand, OpenTab command and
+/// TerminalInput text (including values injected via `{{field}}` substitution).
+fn action_critical_command(action: &ActionSpec) -> bool {
+    match action {
+        ActionSpec::RunCommand { command, .. } => {
+            permission_command_is_critical(Some(command.as_str()))
+        }
+        ActionSpec::OpenTab {
+            command: Some(command),
+            ..
+        } => permission_command_is_critical(Some(command.as_str())),
+        ActionSpec::TerminalInput { text, .. } => {
+            permission_command_is_critical(Some(text.as_str()))
+        }
+        _ => false,
+    }
+}
+
 /// Human-readable preview + `critical` flag for a (substituted) dialog action.
 fn format_action_preview(action: &ActionSpec) -> (String, bool) {
     match action {
@@ -10049,7 +10077,7 @@ fn format_action_preview(action: &ActionSpec) -> (String, bool) {
             if let Some(cwd) = cwd {
                 text.push_str(&format!("  (cwd: {cwd})"));
             }
-            (text, permission_command_is_critical(Some(command.as_str())))
+            (text, action_critical_command(action))
         }
         ActionSpec::AgentTask {
             title,
@@ -10085,7 +10113,7 @@ fn format_action_preview(action: &ActionSpec) -> (String, bool) {
                     .or(cwd.as_deref())
                     .unwrap_or("default shell")
             ),
-            false,
+            action_critical_command(action),
         ),
         ActionSpec::TerminalInput { text, submit } => (
             format!(
@@ -10093,7 +10121,7 @@ fn format_action_preview(action: &ActionSpec) -> (String, bool) {
                 if *submit { " and submit" } else { "" },
                 clamp_text(text, 200)
             ),
-            false,
+            action_critical_command(action),
         ),
         ActionSpec::Notify { message, .. } => {
             (format!("Notify: {}", clamp_text(message, 200)), false)

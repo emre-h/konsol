@@ -12443,7 +12443,7 @@ for line in sys.stdin:
         )));
         assert!(matches!(
             h.app.overlay,
-            Some(Overlay::ConfirmDialogCommand { .. })
+            Some(Overlay::ConfirmDialogCommand { selected: 1, .. })
         ));
         assert!(h.app.pending_commands.is_empty());
         h.app.draw(&mut terminal).unwrap();
@@ -12455,14 +12455,30 @@ for line in sys.stdin:
         h.app
             .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(matches!(h.app.overlay, Some(Overlay::CustomDialog { .. })));
-        // Confirm once: only now is the action queued for execution.
+        // Opening confirmation again and pressing Enter immediately (default
+        // is Cancel) must restore the dialog without running the command.
         h.app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )));
         assert!(matches!(
             h.app.overlay,
-            Some(Overlay::ConfirmDialogCommand { .. })
+            Some(Overlay::ConfirmDialogCommand { selected: 1, .. })
+        ));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(h.app.overlay, Some(Overlay::CustomDialog { .. })));
+        assert!(h.app.pending_commands.is_empty());
+        // Confirm explicitly once: only now is the action queued for execution.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDialogCommand { selected: 1, .. })
         ));
         h.app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Char('y'),
@@ -12860,6 +12876,279 @@ for line in sys.stdin:
         assert!(
             !h.app.tasks.is_empty() && h.app.tabs.len() >= 2,
             "finished tasks and their tabs are still present"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn custom_dialog_open_tab_and_terminal_input_critical_require_confirmation() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        h.app
+            .execute_command(AppCommand::UiRegisterDialog {
+                dialog: konsol_core::CustomDialog {
+                    id: "other-critical".into(),
+                    title: "Dangerous Buttons".into(),
+                    body: "Both buttons carry critical shell input.".into(),
+                    fields: Vec::new(),
+                    buttons: vec![
+                        konsol_core::CustomDialogButton {
+                            label: "Type".into(),
+                            tone: Some(Tone::Danger),
+                            action: ActionSpec::TerminalInput {
+                                text: "rm -rf ~".into(),
+                                submit: true,
+                            },
+                            close: true,
+                        },
+                        konsol_core::CustomDialogButton {
+                            label: "Open tab".into(),
+                            tone: Some(Tone::Danger),
+                            action: ActionSpec::OpenTab {
+                                title: Some("Danger".into()),
+                                agent: None,
+                                command: Some("rm -rf ~".into()),
+                                cwd: None,
+                            },
+                            close: true,
+                        },
+                    ],
+                    creator_task_id: None,
+                    workspace_cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        h.app.open_custom_dialog("other-critical", None);
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Action preview:"), "{text}");
+        assert!(text.contains("rm -rf ~"), "{text}");
+        assert!(
+            text.contains("Critical action") && text.contains("explicit confirmation"),
+            "{text}"
+        );
+        // TerminalInput critical: Enter opens confirmation (default Cancel).
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDialogCommand { selected: 1, .. })
+        ));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(h.app.overlay, Some(Overlay::CustomDialog { .. })));
+
+        // Focus "Open tab" and confirm explicit y: only queues a deferred
+        // TabCreate command in pending_commands; it is not spawned here.
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        h.app.draw(&mut terminal).unwrap();
+        assert!(screen_text(&terminal).contains("Critical action"));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::ConfirmDialogCommand { selected: 1, .. })
+        ));
+        assert!(h.app.pending_commands.is_empty());
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert!(
+            h.app.pending_commands.iter().any(|c| matches!(
+                c,
+                AppCommand::TabCreate { spec, .. }
+                    if spec.command.as_deref() == Some("rm -rf ~")
+            )),
+            "confirmed OpenTab critical action should be queued: {:?}",
+            h.app.pending_commands
+        );
+        h.app.pending_commands.clear();
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn custom_dialog_mouse_wheel_scrolls_to_lower_buttons_without_snapping() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let fields: Vec<_> = (0..8)
+            .map(|i| konsol_core::CustomDialogField {
+                id: format!("f{i}"),
+                label: format!("Field {i}"),
+                default: String::new(),
+                placeholder: None,
+            })
+            .collect();
+        let buttons: Vec<_> = (0..8)
+            .map(|i| konsol_core::CustomDialogButton {
+                label: format!("Btn {i}"),
+                tone: Some(Tone::Info),
+                action: ActionSpec::Notify {
+                    message: format!("wheel-{i}"),
+                    level: None,
+                },
+                close: true,
+            })
+            .collect();
+        h.app
+            .execute_command(AppCommand::UiRegisterDialog {
+                dialog: konsol_core::CustomDialog {
+                    id: "wheel-dialog".into(),
+                    title: "Wheel Dialog".into(),
+                    body: "Scroll me.".into(),
+                    fields,
+                    buttons,
+                    creator_task_id: None,
+                    workspace_cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        h.app.open_custom_dialog("wheel-dialog", None);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        // Focus remains on the first field; wheel down must reveal lower buttons.
+        for _ in 0..20 {
+            h.app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 20,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        h.app.draw(&mut terminal).unwrap();
+        assert!(h.app.overlay_scroll > 0);
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::CustomDialog {
+                active_field: 0,
+                ..
+            })
+        ));
+        let last_btn = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@dialog:btn:7")
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| {
+                panic!(
+                    "wheel scrolling must reveal lower buttons: scroll={} hits={:?}",
+                    h.app.overlay_scroll, h.app.hits.overlay_hits
+                )
+            });
+        assert!(last_btn.y < 20 && last_btn.bottom() <= 20, "{last_btn:?}");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: last_btn.x + 2,
+            row: last_btn.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.overlay.is_none());
+        assert!(h.app.toasts.iter().any(|t| t.message.contains("wheel-7")));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn custom_dialog_focus_keeps_preview_lines_visible_in_small_terminal() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let fields: Vec<_> = (0..8)
+            .map(|i| konsol_core::CustomDialogField {
+                id: format!("f{i}"),
+                label: format!("Field {i}"),
+                default: String::new(),
+                placeholder: None,
+            })
+            .collect();
+        let mut buttons: Vec<_> = (0..8)
+            .map(|i| konsol_core::CustomDialogButton {
+                label: format!("Btn {i}"),
+                tone: Some(Tone::Info),
+                action: ActionSpec::Notify {
+                    message: format!("ok-{i}"),
+                    level: None,
+                },
+                close: true,
+            })
+            .collect();
+        buttons[7].action = ActionSpec::RunCommand {
+            title: "Critical".into(),
+            command: "rm -rf ~".into(),
+            cwd: None,
+            worktree: false,
+            activate: true,
+        };
+        h.app
+            .execute_command(AppCommand::UiRegisterDialog {
+                dialog: konsol_core::CustomDialog {
+                    id: "preview-dialog".into(),
+                    title: "Preview Dialog".into(),
+                    body: "Body".into(),
+                    fields,
+                    buttons,
+                    creator_task_id: None,
+                    workspace_cwd: None,
+                },
+            })
+            .await
+            .unwrap();
+        h.app.open_custom_dialog("preview-dialog", None);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        for _ in 0..15 {
+            h.app
+                .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        }
+        h.app.draw(&mut terminal).unwrap();
+        let text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text.contains("Btn 7"), "{text}");
+        assert!(text.contains("Action preview:"), "{text}");
+        assert!(text.contains("rm -rf ~"), "{text}");
+        assert!(
+            text.contains("Critical action"),
+            "critical warning line must be visible with focused button: {text}"
         );
         h.app.shutdown_all().await;
     }
