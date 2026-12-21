@@ -646,6 +646,8 @@ impl App {
             Ok(list) => (list, None),
             Err(err) => (Vec::new(), Some(err)),
         };
+        let path_input = initial.to_string_lossy().into_owned();
+        let path_cursor = path_input.chars().count();
         self.overlay = Some(Overlay::FolderPicker {
             current_dir: initial,
             entries,
@@ -654,6 +656,9 @@ impl App {
             creating_folder: false,
             new_folder_name: String::new(),
             new_folder_name_cursor: 0,
+            path_input,
+            path_cursor,
+            editing_path: false,
             error,
         });
     }

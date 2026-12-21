@@ -544,6 +544,9 @@ pub enum OverlayModel<'a> {
         creating_folder: bool,
         new_folder_name: &'a str,
         new_folder_name_cursor: usize,
+        path_input: &'a str,
+        path_cursor: usize,
+        editing_path: bool,
         error: Option<&'a str>,
     },
     ProjectsList {

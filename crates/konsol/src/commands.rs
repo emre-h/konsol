@@ -9661,6 +9661,112 @@ time.sleep(2)
     }
 
     #[tokio::test]
+    async fn folder_picker_accepts_pasted_and_typed_full_paths() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("projects").join("first-app");
+        let second = tmp.path().join("second-app");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let first_canon = first.canonicalize().unwrap();
+        let second_canon = second.canonicalize().unwrap();
+
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+
+        // Pasting a full path in list mode fills the top Path field and focuses it.
+        h.app.open_folder_picker(Some(tmp.path().to_path_buf()));
+        h.app
+            .handle_event(Event::Paste(first.to_string_lossy().into_owned()));
+        match &h.app.overlay {
+            Some(Overlay::FolderPicker {
+                path_input,
+                editing_path,
+                ..
+            }) => {
+                assert_eq!(path_input, &first.to_string_lossy());
+                assert!(*editing_path);
+            }
+            other => panic!("expected folder picker, got {other:?}"),
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        match &h.app.overlay {
+            Some(Overlay::FolderPicker {
+                current_dir,
+                editing_path,
+                ..
+            }) => {
+                assert_eq!(current_dir, &first_canon);
+                assert!(!*editing_path);
+            }
+            other => panic!("expected folder picker after path apply, got {other:?}"),
+        }
+
+        // Clicking the top Path row enters edit mode; type a full path manually.
+        h.app.draw(&mut terminal).unwrap();
+        let path_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@fp:path")
+            .map(|(r, _)| *r)
+            .expect("folder picker path row should be clickable");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: path_rect.x + 2,
+            row: path_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        // Backspace clears the pre-filled path so we can type a new absolute path.
+        for _ in 0..first_canon.to_string_lossy().chars().count() + 2 {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+            )));
+        }
+        for ch in second.to_string_lossy().chars() {
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        match &h.app.overlay {
+            Some(Overlay::FolderPicker { current_dir, .. }) => {
+                assert_eq!(current_dir, &second_canon);
+            }
+            other => panic!("expected folder picker after typed path, got {other:?}"),
+        }
+
+        // Choosing the entered folder opens it as a project.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert!(
+            h.app
+                .projects
+                .iter()
+                .any(|p| Path::new(&p.path) == second_canon),
+            "typed folder should be selectable as a project"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn folder_picker_does_not_dereference_symlink_targets() {
         #[cfg(unix)]
         {

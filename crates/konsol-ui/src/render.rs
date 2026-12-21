@@ -4529,6 +4529,9 @@ fn render_overlay(
             creating_folder,
             new_folder_name,
             new_folder_name_cursor,
+            path_input,
+            path_cursor,
+            editing_path,
             error,
         } => {
             let max_visible = 12usize;
@@ -4544,14 +4547,32 @@ fn render_overlay(
                 0
             };
             let win_end = (win_start + max_visible).min(total);
-            let mut lines = vec![
+            let path_line = if *editing_path {
+                let mut spans = vec![Span::styled("Path: ", Style::new().fg(theme.muted))];
+                spans.extend(input_spans(
+                    path_input,
+                    *path_cursor,
+                    64,
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.bright)
+                        .add_modifier(Modifier::BOLD),
+                    input_cursor_style(theme),
+                    Style::new().fg(theme.dim),
+                ));
+                Line::from(spans)
+            } else {
                 Line::from(vec![
-                    Span::styled("Folder: ", Style::new().fg(theme.muted)),
+                    Span::styled("Path: ", Style::new().fg(theme.muted)),
                     Span::styled(
-                        ellipsize(current_dir, 66),
+                        ellipsize(current_dir, 54),
                         Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                     ),
-                ]),
+                    Span::styled("  (Tab / click to edit)", Style::new().fg(theme.dim)),
+                ])
+            };
+            let mut lines = vec![
+                path_line,
                 plain_line("─".repeat(74), Style::new().fg(theme.border)),
             ];
             if *creating_folder {
@@ -4648,7 +4669,7 @@ fn render_overlay(
                 ]));
                 lines.push(plain_line(
                     format!(
-                        "↑↓/scroll select · Enter/→ Go · c/Space Choose · n New Folder · . hidden({}) · Esc",
+                        "Tab or /: edit path · ↑↓/scroll select · Enter/→ Go · c/Space Choose · n New Folder · . hidden({}) · Esc",
                         if *show_hidden { "on" } else { "off" }
                     ),
                     Style::new().fg(theme.dim),
@@ -6029,6 +6050,12 @@ fn render_overlay(
             error,
             ..
         } => {
+            if padded.height > 0 {
+                overlay_hits.push((
+                    Rect::new(padded.x, padded.y, padded.width, 1),
+                    "@fp:path".into(),
+                ));
+            }
             let max_visible = 12usize;
             let total = entries.len();
             let sel = if total == 0 {

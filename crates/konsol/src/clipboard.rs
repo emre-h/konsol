@@ -1,7 +1,8 @@
 //! Cross-platform clipboard support (native OS clipboard + OSC 52 fallback).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Copy `text` to the system clipboard.
 ///
@@ -28,6 +29,74 @@ pub fn copy_to_system_clipboard(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Read text from the system clipboard. Used by Ctrl/Cmd+V inside Konsol's
+/// own input fields (terminal paste still arrives via bracketed-paste events).
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_from_system_clipboard() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(text) = capture_cmd("pbpaste", &[]) {
+            return Some(text);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(text) = capture_cmd("wl-paste", &["--no-newline"]) {
+            return Some(text);
+        }
+        if let Some(text) = capture_cmd("xclip", &["-selection", "clipboard", "-o"]) {
+            return Some(text);
+        }
+        if let Some(text) = capture_cmd("xsel", &["--clipboard", "--output"]) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn capture_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_millis(700);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
 }
 
 /// Emit an OSC 52 sequence to stdout so the host terminal (Ghostty, iTerm2,

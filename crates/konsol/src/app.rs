@@ -350,6 +350,9 @@ pub enum Overlay {
         creating_folder: bool,
         new_folder_name: String,
         new_folder_name_cursor: usize,
+        path_input: String,
+        path_cursor: usize,
+        editing_path: bool,
         error: Option<String>,
     },
     ProjectsList {
@@ -5226,6 +5229,20 @@ impl App {
             self.copy_selection_or_visible();
             return;
         }
+        // Ctrl+V / Cmd+V pastes the system clipboard into Konsol-owned input
+        // fields/dialogs. When a raw PTY terminal is focused we keep forwarding
+        // the key to the PTY and rely on the host terminal's paste shortcut.
+        if (is_ctrl || is_super)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+            && self.embedded_input_has_focus()
+        {
+            if let Some(text) = crate::clipboard::read_from_system_clipboard()
+                && !text.is_empty()
+            {
+                self.handle_paste(&text);
+            }
+            return;
+        }
         if self.overlay.is_some() {
             self.handle_overlay_key(key);
             return;
@@ -5266,6 +5283,29 @@ impl App {
             Focus::Left => self.handle_panel_key(Side::Left, key),
             Focus::Right => self.handle_panel_key(Side::Right, key),
         }
+    }
+
+    fn embedded_input_has_focus(&self) -> bool {
+        if self.overlay.is_some() {
+            return true;
+        }
+        if self.focus != Focus::Center {
+            return false;
+        }
+        if let Some(orch_id) = &self.active_orchestration {
+            return self.orch_tab.get(orch_id).copied() == Some(OrchestrationTab::Comms)
+                && self
+                    .orch_comms_composing
+                    .get(orch_id)
+                    .copied()
+                    .unwrap_or(false);
+        }
+        if self.active_project.is_some() {
+            return false;
+        }
+        self.tabs
+            .get(self.active)
+            .is_some_and(|t| t.terminal.is_acp())
     }
 
     fn forward_key_to_terminal(&mut self, key: KeyEvent) {
@@ -5552,6 +5592,35 @@ impl App {
             }) => {
                 let cleaned = clean_single_line(text);
                 text_input::insert_str(new_folder_name, new_folder_name_cursor, &cleaned, 80);
+                *error = None;
+                return;
+            }
+            Some(Overlay::FolderPicker {
+                creating_folder: false,
+                current_dir,
+                path_input,
+                path_cursor,
+                editing_path,
+                error,
+                ..
+            }) => {
+                let cleaned = clean_single_line(text);
+                if cleaned.is_empty() {
+                    return;
+                }
+                let current_text = current_dir.to_string_lossy();
+                let replace_all = !*editing_path
+                    || *path_input == current_text
+                    || path_input.as_str() == "/"
+                    || path_input.as_str() == "~";
+                if replace_all {
+                    path_input.clear();
+                    path_input.push_str(&cleaned);
+                } else {
+                    text_input::insert_str(path_input, path_cursor, &cleaned, 1024);
+                }
+                *path_cursor = path_input.chars().count();
+                *editing_path = true;
                 *error = None;
                 return;
             }
@@ -6748,11 +6817,78 @@ impl App {
                 creating_folder,
                 new_folder_name,
                 new_folder_name_cursor,
+                path_input,
+                path_cursor,
+                editing_path,
                 error,
             } => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
-                if *creating_folder {
+                if *editing_path {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Tab => {
+                            *editing_path = false;
+                            *error = None;
+                        }
+                        KeyCode::Backspace => {
+                            text_input::backspace(path_input, path_cursor);
+                            *error = None;
+                        }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, path_input, path_cursor);
+                        }
+                        KeyCode::Enter => {
+                            let raw = path_input.trim();
+                            if raw.is_empty() {
+                                *error = Some("Enter a full folder path".to_string());
+                            } else {
+                                let expanded = expand_tilde(raw);
+                                let candidate = if expanded.is_absolute() {
+                                    expanded
+                                } else {
+                                    current_dir.join(expanded)
+                                };
+                                let resolved =
+                                    std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                                if !resolved.exists() {
+                                    *error = Some(format!(
+                                        "Path not found: {}",
+                                        display_path(&resolved)
+                                    ));
+                                } else if !resolved.is_dir() {
+                                    *error =
+                                        Some(format!("Not a folder: {}", display_path(&resolved)));
+                                } else {
+                                    match crate::projects::read_folder_entries_safe(
+                                        &resolved,
+                                        *show_hidden,
+                                    ) {
+                                        Ok(list) => {
+                                            *current_dir = resolved;
+                                            *entries = list;
+                                            *selected = 0;
+                                            *editing_path = false;
+                                            *path_input =
+                                                current_dir.to_string_lossy().into_owned();
+                                            *path_cursor = path_input.chars().count();
+                                            *error = None;
+                                        }
+                                        Err(err) => *error = Some(err),
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            text_input::insert_char(path_input, path_cursor, c, 1024);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else if *creating_folder {
                     match key.code {
                         KeyCode::Esc => {
                             *creating_folder = false;
@@ -6876,6 +7012,7 @@ impl App {
                         }
                         KeyCode::Char('n') | KeyCode::Char('N') => {
                             *creating_folder = true;
+                            *editing_path = false;
                             new_folder_name.clear();
                             *new_folder_name_cursor = 0;
                             *error = None;
@@ -6888,6 +7025,35 @@ impl App {
                                 *entries = list;
                                 *selected = 0;
                             }
+                        }
+                        KeyCode::Tab => {
+                            *editing_path = true;
+                            *path_input = current_dir.to_string_lossy().into_owned();
+                            *path_cursor = path_input.chars().count();
+                            *error = None;
+                        }
+                        KeyCode::Char('/') | KeyCode::Char('~') if !ctrl && !alt => {
+                            *editing_path = true;
+                            path_input.clear();
+                            if let KeyCode::Char(c) = key.code {
+                                path_input.push(c);
+                            }
+                            *path_cursor = path_input.chars().count();
+                            *error = None;
+                        }
+                        KeyCode::Char(c)
+                            if !ctrl
+                                && !alt
+                                && !matches!(
+                                    c,
+                                    'h' | 'j' | 'k' | 'l' | 'c' | 'C' | 'n' | 'N' | '.'
+                                ) =>
+                        {
+                            *editing_path = true;
+                            path_input.clear();
+                            path_input.push(c);
+                            *path_cursor = path_input.chars().count();
+                            *error = None;
                         }
                         _ => {}
                     }
@@ -8886,6 +9052,23 @@ impl App {
             }
         } else if token == "@settings:plugins" {
             self.open_plugins();
+        } else if token == "@fp:path" {
+            if let Some(Overlay::FolderPicker {
+                creating_folder,
+                current_dir,
+                path_input,
+                path_cursor,
+                editing_path,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+                && !*creating_folder
+            {
+                *editing_path = true;
+                *path_input = current_dir.to_string_lossy().into_owned();
+                *path_cursor = path_input.chars().count();
+                *error = None;
+            }
         } else if let Some(idx) = token
             .strip_prefix("@fp:row:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -10055,7 +10238,9 @@ impl App {
             .map(|p| display_path(&p))
             .unwrap_or_else(|_| "config.toml".to_string());
         let fp_dir_owned = match &self.overlay {
-            Some(Overlay::FolderPicker { current_dir, .. }) => display_path(current_dir),
+            Some(Overlay::FolderPicker { current_dir, .. }) => {
+                current_dir.to_string_lossy().into_owned()
+            }
             _ => String::new(),
         };
         let plist_items_owned: Vec<(String, String, String, usize, usize, bool)> =
@@ -10371,6 +10556,9 @@ impl App {
                 creating_folder,
                 new_folder_name,
                 new_folder_name_cursor,
+                path_input,
+                path_cursor,
+                editing_path,
                 error,
                 ..
             }) => Some(OverlayModel::FolderPicker {
@@ -10387,6 +10575,9 @@ impl App {
                 creating_folder: *creating_folder,
                 new_folder_name: new_folder_name.as_str(),
                 new_folder_name_cursor: *new_folder_name_cursor,
+                path_input: path_input.as_str(),
+                path_cursor: *path_cursor,
+                editing_path: *editing_path,
                 error: error.as_deref(),
             }),
             Some(Overlay::ProjectsList {
