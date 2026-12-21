@@ -218,6 +218,8 @@ impl App {
 
     pub fn apply_auto_mode(&mut self, enabled: bool) {
         self.cfg.auto_mode = enabled;
+        self.auto_mode_flag
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
         if let Ok(path) = crate::config::Config::path()
             && let Err(err) = self.cfg.save_to(&path)
@@ -228,8 +230,30 @@ impl App {
             );
         }
         self.sync_live_acp_policies();
+        if enabled {
+            // Existing live PTY agent tabs currently blocked on a folder trust
+            // prompt: start the retrying watcher (deduplicated per tab). Task
+            // prompt loops already handle their own trust confirmation.
+            let pending: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| self.is_non_shell_agent(tab.terminal.agent.as_deref()))
+                .filter_map(|(idx, tab)| {
+                    let handle = tab.terminal.handle.as_ref()?;
+                    if !handle.is_alive() {
+                        return None;
+                    }
+                    let screen = handle.screen_text(false, 45);
+                    crate::commands::is_folder_trust_screen(&screen).then_some(idx)
+                })
+                .collect();
+            for idx in pending {
+                self.spawn_auto_trust_watcher(idx);
+            }
+        }
         let note = if enabled {
-            "Auto mode ON — permissions auto-approved (ReadOnly tasks stay read-only)"
+            "Auto mode ON — permissions & folder trust auto-approved (ReadOnly stays read-only)"
         } else {
             "Auto mode OFF — policies may ask for approval"
         };

@@ -641,7 +641,8 @@ pub struct UsageView {
     pub updated_at: String,
 }
 
-/// One row in the Deployed Tasks manager overlay.
+/// One row in the Agent Tasks section of the Deployed Tasks manager overlay.
+#[derive(Debug)]
 pub struct TaskManagerRow {
     pub task_id: String,
     pub title: String,
@@ -652,9 +653,25 @@ pub struct TaskManagerRow {
     pub pid: Option<u32>,
 }
 
+/// One row in the Agent-Started Tasks section (e.g. `localhost:3000` dev
+/// servers or listening child services spawned by an agent/tab).
+#[derive(Debug)]
+pub struct SpawnedTaskRow {
+    pub pid: u32,
+    pub owner_tab_id: String,
+    pub owner_task_id: Option<String>,
+    pub endpoint: String,
+    pub detail: String,
+    pub status: String,
+    pub status_tone: Tone,
+    pub cpu: String,
+    pub ram: String,
+}
+
 /// View model for the top-bar Deployed Tasks / system monitor overlay.
 pub struct TaskManagerView {
     pub rows: Vec<TaskManagerRow>,
+    pub spawned: Vec<SpawnedTaskRow>,
     pub selected: usize,
     pub stats_line: String,
 }

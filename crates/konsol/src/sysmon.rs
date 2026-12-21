@@ -13,6 +13,20 @@ pub struct ProcSample {
     pub ppid: u32,
     pub cpu_percent: f32,
     pub rss_bytes: u64,
+    pub command: String,
+    /// Process start marker from the snapshot (normalized `lstart`), used to
+    /// verify the same process still owns a PID before signaling it.
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListeningPort {
+    pub pid: u32,
+    pub port: u16,
+    /// Normalized display endpoint, e.g. `localhost:3000` or `192.168.1.5:8080`.
+    pub address: String,
+    /// Short process name reported by the listener tool (`node`, `python3`, ...).
+    pub process_name: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -24,6 +38,7 @@ pub struct SystemStats {
     pub gpu_percent: Option<f32>,
     pub gpu_name: Option<String>,
     pub processes: Vec<ProcSample>,
+    pub listening_ports: Vec<ListeningPort>,
 }
 
 /// Run a helper command with a hard timeout so a stuck child can never hold
@@ -74,18 +89,19 @@ fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
 pub fn collect() -> SystemStats {
     let mut stats = SystemStats::default();
     collect_processes(&mut stats);
+    collect_listening_ports(&mut stats);
     collect_memory(&mut stats);
     collect_cpu(&mut stats);
     collect_gpu(&mut stats);
     stats
 }
 
-/// Sum CPU/RSS for a process and all its descendants.
-pub fn tree_usage(processes: &[ProcSample], root_pid: u32) -> (f32, u64) {
-    if root_pid == 0 || processes.is_empty() {
-        return (0.0, 0);
-    }
+/// Collect `root_pid` and all descendant PIDs from a process snapshot.
+pub fn descendants(processes: &[ProcSample], root_pid: u32) -> std::collections::HashSet<u32> {
     let mut wanted = std::collections::HashSet::new();
+    if root_pid == 0 || processes.is_empty() {
+        return wanted;
+    }
     wanted.insert(root_pid);
     let mut changed = true;
     while changed {
@@ -95,6 +111,43 @@ pub fn tree_usage(processes: &[ProcSample], root_pid: u32) -> (f32, u64) {
                 changed = true;
             }
         }
+    }
+    wanted
+}
+
+/// Return how many parent hops separate `target_pid` from `root_pid` (`0` when
+/// equal, `1` for direct child, etc.), or `None` if `target_pid` is not in
+/// `root_pid`'s subtree.
+pub fn depth_from_root(processes: &[ProcSample], root_pid: u32, target_pid: u32) -> Option<usize> {
+    if root_pid == 0 || target_pid == 0 {
+        return None;
+    }
+    if target_pid == root_pid {
+        return Some(0);
+    }
+    let mut cur = target_pid;
+    let mut visited = std::collections::HashSet::new();
+    for depth in 1..=64 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        let parent = processes.iter().find(|p| p.pid == cur).map(|p| p.ppid)?;
+        if parent == root_pid {
+            return Some(depth);
+        }
+        if parent == 0 || parent == cur {
+            return None;
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Sum CPU/RSS for a process and all its descendants.
+pub fn tree_usage(processes: &[ProcSample], root_pid: u32) -> (f32, u64) {
+    let wanted = descendants(processes, root_pid);
+    if wanted.is_empty() {
+        return (0.0, 0);
     }
     let mut cpu = 0.0f32;
     let mut rss = 0u64;
@@ -106,6 +159,416 @@ pub fn tree_usage(processes: &[ProcSample], root_pid: u32) -> (f32, u64) {
     }
     (cpu, rss)
 }
+
+/// Best-effort read of an environment variable from a running process.
+/// Used as a fallback to associate daemonized/reparented listeners (e.g.
+/// `nohup npm run dev &`) back to their owning Konsol tab/task.
+pub fn process_env_var(pid: u32, key: &str) -> Option<String> {
+    if pid <= 1 || key.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let prefix = format!("{key}=");
+        for entry in raw.split(|b| *b == 0) {
+            if let Ok(s) = std::str::from_utf8(entry)
+                && let Some(val) = s.strip_prefix(&prefix)
+            {
+                return Some(val.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid_str = pid.to_string();
+        let out = run_cmd("ps", &["eww", "-o", "command=", "-p", &pid_str])?;
+        let prefix = format!("{key}=");
+        for tok in out.split_whitespace() {
+            if let Some(val) = tok.strip_prefix(&prefix) {
+                return Some(val.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, key);
+        None
+    }
+}
+
+/// Produce a short, readable service label from a full process command line
+/// (e.g. `/usr/bin/node /app/node_modules/.bin/next dev -p 3000` -> `next dev`,
+/// `python3 -m http.server 8000` -> `python3 -m http.server`).
+pub fn short_service_label(command: &str, fallback_name: &str) -> String {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if tokens.is_empty() {
+        return fallback_name.trim().to_string();
+    }
+    let bin = basename(tokens[0]);
+    let rest = &tokens[1..];
+    // For script runtimes, lift the actual script / module name (e.g. vite, next, uvicorn).
+    let bin_lower = bin.to_ascii_lowercase();
+    let is_pkg_runner = matches!(bin_lower.as_str(), "npm" | "pnpm" | "yarn");
+    if is_pkg_runner {
+        if rest.first().is_some_and(|t| *t == "run")
+            && let Some(script) = rest
+                .get(1)
+                .copied()
+                .filter(|s| !s.starts_with('-') && !s.contains('/') && s.len() <= 16)
+        {
+            return format!("{bin} run {script}");
+        }
+        if let Some(sub) = rest
+            .first()
+            .copied()
+            .filter(|s| !s.starts_with('-') && !s.contains('/') && s.len() <= 16)
+        {
+            return format!("{bin} {sub}");
+        }
+    }
+    // For script runtimes, lift the actual script / module name (e.g. vite, next, uvicorn).
+    let is_runtime = matches!(
+        bin_lower.as_str(),
+        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "ruby" | "php" | "npx" | "pnpm" | "yarn" | "uv"
+    );
+    if is_runtime {
+        // `python3 -m http.server 8000` -> `python3 -m http.server`
+        if let Some(m_pos) = rest.iter().position(|t| *t == "-m")
+            && let Some(module) = rest.get(m_pos + 1)
+        {
+            return format!("{bin} -m {}", basename(module));
+        }
+        // `node /path/to/next dev` -> `next dev`
+        if let Some(script_idx) = rest.iter().position(|t| !t.starts_with('-')) {
+            let script = basename(rest[script_idx]);
+            if !script.is_empty() {
+                if let Some(sub) = rest
+                    .get(script_idx + 1)
+                    .copied()
+                    .filter(|s| !s.starts_with('-') && !s.contains('/') && s.len() <= 16)
+                {
+                    return format!("{script} {sub}");
+                }
+                return script.to_string();
+            }
+        }
+    }
+    if let Some(sub) = rest
+        .first()
+        .copied()
+        .filter(|s| !s.starts_with('-') && !s.contains('/') && s.len() <= 16)
+    {
+        return format!("{bin} {sub}");
+    }
+    if !bin.is_empty() {
+        bin.to_string()
+    } else {
+        fallback_name.trim().to_string()
+    }
+}
+
+pub fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).trim()
+}
+
+#[cfg(unix)]
+fn normalize_ps_lstart(raw: &str) -> Option<String> {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// Query the live process start marker for `pid` so kills never hit a reused PID.
+#[cfg(unix)]
+fn process_start_marker(pid: u32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
+    let pid_str = pid.to_string();
+    let out = run_cmd("ps", &["-o", "lstart=", "-p", &pid_str])?;
+    normalize_ps_lstart(&out)
+}
+
+#[cfg(unix)]
+fn verify_process_identity(pid: u32, marker: &str, self_pid: u32) -> bool {
+    if pid <= 1 || pid == self_pid || marker.is_empty() {
+        return false;
+    }
+    process_start_marker(pid).as_deref() == Some(marker)
+}
+
+/// Terminate a spawned process and its descendants cleanly (SIGTERM, followed
+/// by a background SIGKILL fallback if still alive). Never kills PID <= 1 or
+/// Konsol itself, and re-verifies the captured process start marker before
+/// every signal so a reused PID is never killed.
+pub fn kill_process_tree(processes: &[ProcSample], root_pid: u32) -> bool {
+    let self_pid = std::process::id();
+    if root_pid <= 1 || root_pid == self_pid {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut pids: Vec<u32> = descendants(processes, root_pid)
+            .into_iter()
+            .filter(|&p| p > 1 && p != self_pid)
+            .collect();
+        if pids.is_empty() {
+            pids.push(root_pid);
+        }
+        let mut targets: Vec<(u32, String)> = pids
+            .into_iter()
+            .filter_map(|pid| {
+                let marker = processes
+                    .iter()
+                    .find(|p| p.pid == pid)
+                    .and_then(|p| normalize_ps_lstart(&p.started_at))
+                    .or_else(|| process_start_marker(pid))?;
+                verify_process_identity(pid, &marker, self_pid).then_some((pid, marker))
+            })
+            .collect();
+        // Kill children before parents so parents don't respawn or orphan workers.
+        targets.sort_by_key(|(p, _)| {
+            std::cmp::Reverse(depth_from_root(processes, root_pid, *p).unwrap_or(0))
+        });
+
+        let mut any_signaled = false;
+        for (pid, marker) in &targets {
+            if !verify_process_identity(*pid, marker, self_pid) {
+                continue;
+            }
+            let pid_str = pid.to_string();
+            if Command::new("kill")
+                .args(["-TERM", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                any_signaled = true;
+            }
+        }
+        // Best-effort SIGKILL escalation after a short grace window so stuck
+        // dev servers that trap SIGTERM are still guaranteed to exit.
+        if !targets.is_empty() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                for (pid, marker) in targets {
+                    if !verify_process_identity(pid, &marker, self_pid) {
+                        continue;
+                    }
+                    let pid_str = pid.to_string();
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &pid_str])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+        }
+        any_signaled
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let pid_str = root_pid.to_string();
+        Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (processes, root_pid, self_pid);
+        false
+    }
+}
+
+/// Normalize a raw listening socket address into `(display_endpoint, port)`.
+/// Loopback and wildcard addresses (`127.0.0.1`, `0.0.0.0`, `*`, `::`, `::1`,
+/// `[::]`, `[::1]`) are displayed as `localhost:<port>`.
+pub fn normalize_listen_endpoint(raw: &str) -> Option<(String, u16)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (host_raw, port_str) = if let Some(rest) = s.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        let after = rest[close + 1..].strip_prefix(':')?;
+        (host, after)
+    } else {
+        let colon = s.rfind(':')?;
+        (&s[..colon], &s[colon + 1..])
+    };
+    let port = port_str.trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    // Strip Linux scope/interface suffix like `127.0.0.1%lo` or `::1%lo`.
+    let host = host_raw.split('%').next().unwrap_or(host_raw).trim();
+    let is_local = matches!(
+        host,
+        "" | "*" | "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "localhost" | "0:0:0:0:0:0:0:0" | "0:0:0:0:0:0:0:1"
+    ) || host.starts_with("127.");
+    let display = if is_local {
+        format!("localhost:{port}")
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Some((display, port))
+}
+
+/// Parse `ss -H -ltnp` output (Linux) into listening sockets.
+pub fn parse_ss_listeners(out: &str) -> Vec<ListeningPort> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        // `ss -H -ltnp`: State Recv-Q Send-Q LocalAddress:Port PeerAddress:Port Process...
+        let local_col = if cols[0].eq_ignore_ascii_case("LISTEN") {
+            cols[3]
+        } else {
+            continue;
+        };
+        let Some((address, port)) = normalize_listen_endpoint(local_col) else {
+            continue;
+        };
+        let Some(users_pos) = line.find("users:(") else {
+            continue;
+        };
+        let mut rest = &line[users_pos + "users:(".len()..];
+        while let Some(pid_pos) = rest.find("pid=") {
+            let before_pid = &rest[..pid_pos];
+            // Extract process name from the closest `("name",` before `pid=`.
+            let proc_name = before_pid
+                .rsplit('"')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let after_pid = &rest[pid_pos + 4..];
+            let pid_digits: String = after_pid
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(pid) = pid_digits.parse::<u32>()
+                && pid > 0
+                && seen.insert((pid, port))
+            {
+                results.push(ListeningPort {
+                    pid,
+                    port,
+                    address: address.clone(),
+                    process_name: proc_name,
+                });
+            }
+            rest = &after_pid[pid_digits.len()..];
+        }
+    }
+    results
+}
+
+/// Parse `lsof -nP -iTCP -sTCP:LISTEN -F pcn` output (macOS / Linux fallback).
+pub fn parse_lsof_listeners(out: &str) -> Vec<ListeningPort> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur_pid: u32 = 0;
+    let mut cur_name = String::new();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            cur_pid = rest.trim().parse::<u32>().unwrap_or(0);
+            cur_name.clear();
+        } else if let Some(rest) = line.strip_prefix('c') {
+            cur_name = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix('n')
+            && cur_pid > 0
+            && let Some((address, port)) = normalize_listen_endpoint(rest)
+            && seen.insert((cur_pid, port))
+        {
+            results.push(ListeningPort {
+                pid: cur_pid,
+                port,
+                address,
+                process_name: cur_name.clone(),
+            });
+        }
+    }
+    results
+}
+
+#[cfg(any(target_os = "windows", test))]
+/// Parse `netstat -ano -p tcp` output (Windows) into listening sockets.
+pub fn parse_netstat_listeners(out: &str) -> Vec<ListeningPort> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 || !cols[3].eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        let Ok(pid) = cols[4].parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        if let Some((address, port)) = normalize_listen_endpoint(cols[1])
+            && seen.insert((pid, port))
+        {
+            results.push(ListeningPort {
+                pid,
+                port,
+                address,
+                process_name: String::new(),
+            });
+        }
+    }
+    results
+}
+
+#[cfg(target_os = "linux")]
+fn collect_listening_ports(stats: &mut SystemStats) {
+    if let Some(out) = run_cmd("ss", &["-H", "-ltnp"]) {
+        stats.listening_ports = parse_ss_listeners(&out);
+        return;
+    }
+    if let Some(out) = run_cmd("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) {
+        stats.listening_ports = parse_lsof_listeners(&out);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_listening_ports(stats: &mut SystemStats) {
+    if let Some(out) = run_cmd("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) {
+        stats.listening_ports = parse_lsof_listeners(&out);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn collect_listening_ports(stats: &mut SystemStats) {
+    if let Some(out) = run_cmd("netstat", &["-ano", "-p", "tcp"]) {
+        stats.listening_ports = parse_netstat_listeners(&out);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn collect_listening_ports(_stats: &mut SystemStats) {}
 
 pub fn format_bytes(bytes: u64) -> String {
     let b = bytes as f64;
@@ -153,29 +616,37 @@ pub fn format_stats_line(stats: &SystemStats) -> String {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn collect_processes(stats: &mut SystemStats) {
-    let Some(out) = run_cmd("ps", &["-axo", "pid=,ppid=,%cpu=,rss=,comm="]) else {
+    let Some(out) = run_cmd("ps", &["-axo", "pid=,ppid=,%cpu=,rss=,lstart=,args="]) else {
         return;
     };
     for line in out.lines() {
-        let mut it = line.split_whitespace();
-        let Some(pid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
+        let trimmed = line.trim_start();
+        let mut it = trimmed.split_whitespace();
+        let Some(pid_s) = it.next() else { continue };
+        let Some(ppid_s) = it.next() else { continue };
+        let Some(cpu_s) = it.next() else { continue };
+        let Some(rss_s) = it.next() else { continue };
+        let (Ok(pid), Ok(ppid), Ok(cpu), Ok(rss_kb)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            cpu_s.parse::<f32>(),
+            rss_s.parse::<u64>(),
+        ) else {
             continue;
         };
-        let Some(ppid) = it.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Some(cpu) = it.next().and_then(|s| s.parse::<f32>().ok()) else {
-            continue;
-        };
-        let Some(rss_kb) = it.next().and_then(|s| s.parse::<u64>().ok()) else {
-            continue;
-        };
-        let _ = it.count();
+        // `lstart` is 5 whitespace-separated tokens (weekday month day time year).
+        let started_at = (0..5)
+            .filter_map(|_| it.next())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = it.collect::<Vec<_>>().join(" ");
         stats.processes.push(ProcSample {
             pid,
             ppid,
             cpu_percent: cpu,
             rss_bytes: rss_kb.saturating_mul(1024),
+            command,
+            started_at,
         });
     }
 }
@@ -205,6 +676,8 @@ fn collect_processes(stats: &mut SystemStats) {
                     ppid: 0,
                     cpu_percent: 0.0,
                     rss_bytes: mem_kb.saturating_mul(1024),
+                    command: cols[0].to_string(),
+                    started_at: String::new(),
                 });
             }
         }
@@ -629,30 +1102,42 @@ Pages purgeable: 100.\n";
                 ppid: 1,
                 cpu_percent: 5.0,
                 rss_bytes: 1024 * 1024,
+                command: "claude".into(),
+                started_at: String::new(),
             },
             ProcSample {
                 pid: 11,
                 ppid: 10,
                 cpu_percent: 7.5,
                 rss_bytes: 2 * 1024 * 1024,
+                command: "node /app/node_modules/.bin/next dev -p 3000".into(),
+                started_at: String::new(),
             },
             ProcSample {
                 pid: 12,
                 ppid: 11,
                 cpu_percent: 1.0,
                 rss_bytes: 512 * 1024,
+                command: "node worker.js".into(),
+                started_at: String::new(),
             },
             ProcSample {
                 pid: 20,
                 ppid: 1,
                 cpu_percent: 50.0,
                 rss_bytes: 8 * 1024 * 1024,
+                command: "other".into(),
+                started_at: String::new(),
             },
         ];
         let (cpu, rss) = tree_usage(&procs, 10);
         assert!((cpu - 13.5).abs() < 0.01);
         assert_eq!(rss, 3 * 1024 * 1024 + 512 * 1024);
         assert_eq!(tree_usage(&procs, 0), (0.0, 0));
+        assert_eq!(depth_from_root(&procs, 10, 10), Some(0));
+        assert_eq!(depth_from_root(&procs, 10, 11), Some(1));
+        assert_eq!(depth_from_root(&procs, 10, 12), Some(2));
+        assert_eq!(depth_from_root(&procs, 10, 20), None);
         let stats = SystemStats {
             cpu_percent: Some(12.4),
             mem_total_bytes: Some(16 * 1024 * 1024 * 1024),
@@ -661,10 +1146,86 @@ Pages purgeable: 100.\n";
             gpu_percent: Some(33.0),
             gpu_name: Some("GPU".into()),
             processes: Vec::new(),
+            listening_ports: Vec::new(),
         };
         let line = format_stats_line(&stats);
         assert!(line.contains("CPU 12%"), "{line}");
         assert!(line.contains("RAM 12.0G/16.0G (free 4.0G)"), "{line}");
         assert!(line.contains("GPU 33%"), "{line}");
+    }
+
+    #[test]
+    fn parses_ss_lsof_netstat_and_short_service_labels() {
+        assert_eq!(
+            normalize_listen_endpoint("127.0.0.1:3000"),
+            Some(("localhost:3000".into(), 3000))
+        );
+        assert_eq!(
+            normalize_listen_endpoint("[::1]:5173"),
+            Some(("localhost:5173".into(), 5173))
+        );
+        assert_eq!(
+            normalize_listen_endpoint("0.0.0.0:8080"),
+            Some(("localhost:8080".into(), 8080))
+        );
+        assert_eq!(
+            normalize_listen_endpoint("127.0.0.1%lo:3001"),
+            Some(("localhost:3001".into(), 3001))
+        );
+        assert_eq!(
+            normalize_listen_endpoint("*:4000"),
+            Some(("localhost:4000".into(), 4000))
+        );
+        assert_eq!(
+            normalize_listen_endpoint("192.168.1.10:9000"),
+            Some(("192.168.1.10:9000".into(), 9000))
+        );
+
+        let ss_out = "\
+LISTEN 0 511 127.0.0.1:3000 0.0.0.0:* users:((\"next-server\",pid=4242,fd=21))
+LISTEN 0 511 [::1]:3000 [::]:* users:((\"next-server\",pid=4242,fd=22))
+LISTEN 0 128 *:5173 *:* users:((\"node\",pid=5151,fd=18),(\"node\",pid=5152,fd=19))
+LISTEN 0 128 0.0.0.0:8000 0.0.0.0:*
+";
+        let ss = parse_ss_listeners(ss_out);
+        assert_eq!(ss.len(), 3);
+        assert_eq!(ss[0].pid, 4242);
+        assert_eq!(ss[0].port, 3000);
+        assert_eq!(ss[0].address, "localhost:3000");
+        assert_eq!(ss[0].process_name, "next-server");
+        assert_eq!(ss[1].pid, 5151);
+        assert_eq!(ss[1].port, 5173);
+        assert_eq!(ss[2].pid, 5152);
+
+        let lsof_out = "p4242\ncnode\nn127.0.0.1:3000\nn[::1]:3000\np9001\ncpython3\nn*:8000\n";
+        let lsof = parse_lsof_listeners(lsof_out);
+        assert_eq!(lsof.len(), 2);
+        assert_eq!(lsof[0].pid, 4242);
+        assert_eq!(lsof[0].address, "localhost:3000");
+        assert_eq!(lsof[1].pid, 9001);
+        assert_eq!(lsof[1].address, "localhost:8000");
+
+        let netstat_out = "  TCP    0.0.0.0:3000    0.0.0.0:0    LISTENING    7777\n";
+        let ns = parse_netstat_listeners(netstat_out);
+        assert_eq!(ns.len(), 1);
+        assert_eq!(ns[0].pid, 7777);
+        assert_eq!(ns[0].address, "localhost:3000");
+
+        assert_eq!(
+            short_service_label("/usr/bin/node /app/node_modules/.bin/next dev -p 3000", "node"),
+            "next dev"
+        );
+        assert_eq!(
+            short_service_label("python3 -m http.server 8000", "python3"),
+            "python3 -m http.server"
+        );
+        assert_eq!(
+            short_service_label("/usr/local/bin/vite --port 5173", "vite"),
+            "vite"
+        );
+        assert_eq!(
+            short_service_label("npm run dev -- --host", "node"),
+            "npm run dev"
+        );
     }
 }

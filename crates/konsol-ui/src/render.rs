@@ -3013,7 +3013,85 @@ fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
 
 fn task_manager_title_width(avail_width: u16) -> usize {
     // marker(2) + gaps(3) + status(9) + cpu(5) + ram(7) + stop(6) = 32
-    (avail_width as usize).saturating_sub(32).min(32)
+    (avail_width as usize).saturating_sub(32).min(48)
+}
+
+enum TaskManagerEntry {
+    SectionHeader(String),
+    ColumnHeader(&'static str),
+    Empty(&'static str),
+    Blank,
+    AgentRow { idx: usize, selected: bool },
+    SpawnedRow { idx: usize, selected: bool },
+}
+
+const TASK_MANAGER_MAX_BODY: usize = 16;
+
+fn task_manager_layout(view: &TaskManagerView) -> (Vec<TaskManagerEntry>, usize, usize) {
+    let total = view.rows.len() + view.spawned.len();
+    let sel = if total > 0 {
+        Some(view.selected.min(total - 1))
+    } else {
+        None
+    };
+    let mut entries = Vec::new();
+    let mut selected_line: Option<usize> = None;
+
+    entries.push(TaskManagerEntry::SectionHeader(format!(
+        "Agent Tasks ({})",
+        view.rows.len()
+    )));
+    if view.rows.is_empty() {
+        entries.push(TaskManagerEntry::Empty("  No active agent tasks."));
+    } else {
+        entries.push(TaskManagerEntry::ColumnHeader("TASK"));
+        for idx in 0..view.rows.len() {
+            let is_sel = sel == Some(idx);
+            if is_sel {
+                selected_line = Some(entries.len());
+            }
+            entries.push(TaskManagerEntry::AgentRow {
+                idx,
+                selected: is_sel,
+            });
+        }
+    }
+
+    entries.push(TaskManagerEntry::Blank);
+    entries.push(TaskManagerEntry::SectionHeader(format!(
+        "Agent-Started Tasks ({})",
+        view.spawned.len()
+    )));
+    if view.spawned.is_empty() {
+        entries.push(TaskManagerEntry::Empty(
+            "  No agent-started servers or ports (e.g. localhost:3000).",
+        ));
+    } else {
+        entries.push(TaskManagerEntry::ColumnHeader("ENDPOINT / SERVICE"));
+        for idx in 0..view.spawned.len() {
+            let is_sel = sel == Some(view.rows.len() + idx);
+            if is_sel {
+                selected_line = Some(entries.len());
+            }
+            entries.push(TaskManagerEntry::SpawnedRow {
+                idx,
+                selected: is_sel,
+            });
+        }
+    }
+
+    let len = entries.len();
+    if len <= TASK_MANAGER_MAX_BODY {
+        return (entries, 0, len);
+    }
+    let focus = selected_line.unwrap_or(0);
+    let win_start = if focus >= TASK_MANAGER_MAX_BODY {
+        (focus + 1 - TASK_MANAGER_MAX_BODY).min(len.saturating_sub(TASK_MANAGER_MAX_BODY))
+    } else {
+        0
+    };
+    let win_end = (win_start + TASK_MANAGER_MAX_BODY).min(len);
+    (entries, win_start, win_end)
 }
 
 fn render_overlay(
@@ -4981,85 +5059,165 @@ fn render_overlay(
                     )
                 },
                 Line::default(),
-                plain_line(
-                    "  TASK                                STATUS      CPU     RAM  ACTION",
-                    Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
-                ),
             ];
-            if view.rows.is_empty() {
-                lines.push(plain_line(
-                    "  No deployed or running tasks.",
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let max_visible = 10usize;
-                let sel = view.selected.min(view.rows.len().saturating_sub(1));
-                let win_start = if sel >= max_visible {
-                    sel + 1 - max_visible
-                } else {
-                    0
-                };
-                let win_end = (win_start + max_visible).min(view.rows.len());
-                let avail = modal_padded_width(96, area.width);
-                let title_w = task_manager_title_width(avail);
-                let stop_col = avail.saturating_sub(6) as usize;
-                for idx in win_start..win_end {
-                    let row = &view.rows[idx];
-                    let is_sel = idx == sel;
-                    let base = if is_sel {
-                        Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
-                    } else {
-                        Style::new().fg(theme.text)
-                    };
-                    let marker = if is_sel { "▸ " } else { "  " };
-                    let title = if title_w > 0 {
-                        format!(
-                            "{:<width$}",
-                            ellipsize(&row.title, title_w),
-                            width = title_w
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let status = format!("{:<9}", ellipsize(&row.status, 9));
-                    let cpu = format!("{:>5}", ellipsize(&row.cpu, 5));
-                    let ram = format!("{:>7}", ellipsize(&row.ram, 7));
-                    let left_w = if title_w > 0 { 26 + title_w } else { 26 };
-                    let pad = stop_col.saturating_sub(left_w);
-                    lines.push(Line::from(vec![
-                        Span::styled(marker.to_string(), base.fg(theme.accent)),
-                        Span::styled(title, base.add_modifier(Modifier::BOLD)),
-                        Span::styled(" ", base),
-                        Span::styled(
-                            status,
-                            if is_sel {
-                                base
+            let avail = modal_padded_width(96, area.width);
+            let title_w = task_manager_title_width(avail);
+            let stop_col = avail.saturating_sub(6) as usize;
+            let left_w = 26 + title_w;
+            let pad_cols = stop_col.saturating_sub(left_w);
+            let (entries, win_start, win_end) = task_manager_layout(view);
+
+            for entry in &entries[win_start..win_end] {
+                match entry {
+                    TaskManagerEntry::Blank => lines.push(Line::default()),
+                    TaskManagerEntry::SectionHeader(title) => {
+                        lines.push(plain_line(
+                            title.clone(),
+                            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    TaskManagerEntry::ColumnHeader(label) => {
+                        let col_title = ellipsize(label, title_w);
+                        let col_pad = " ".repeat(title_w.saturating_sub(str_width(&col_title)));
+                        lines.push(plain_line(
+                            format!(
+                                "  {col_title}{col_pad} {:<9} {:>5} {:>7}{}ACTION",
+                                "STATUS",
+                                "CPU",
+                                "RAM",
+                                " ".repeat(pad_cols),
+                            ),
+                            Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    TaskManagerEntry::Empty(msg) => {
+                        lines.push(plain_line((*msg).to_string(), Style::new().fg(theme.dim)));
+                    }
+                    TaskManagerEntry::AgentRow { idx, selected } => {
+                        let row = &view.rows[*idx];
+                        let is_sel = *selected;
+                        let base = if is_sel {
+                            Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+                        } else {
+                            Style::new().fg(theme.text)
+                        };
+                        let marker = if is_sel { "▸ " } else { "  " };
+                        let title = if title_w > 0 {
+                            let t = ellipsize(&row.title, title_w);
+                            let t_pad = " ".repeat(title_w.saturating_sub(str_width(&t)));
+                            format!("{t}{t_pad}")
+                        } else {
+                            String::new()
+                        };
+                        let status = format!("{:<9}", ellipsize(&row.status, 9));
+                        let cpu = format!("{:>5}", ellipsize(&row.cpu, 5));
+                        let ram = format!("{:>7}", ellipsize(&row.ram, 7));
+                        lines.push(Line::from(vec![
+                            Span::styled(marker.to_string(), base.fg(theme.accent)),
+                            Span::styled(title, base.add_modifier(Modifier::BOLD)),
+                            Span::styled(" ", base),
+                            Span::styled(
+                                status,
+                                if is_sel {
+                                    base
+                                } else {
+                                    Style::new().fg(theme.tone(row.status_tone))
+                                },
+                            ),
+                            Span::styled(" ", base),
+                            Span::styled(cpu, base.fg(theme.info)),
+                            Span::styled(" ", base),
+                            Span::styled(ram, base.fg(theme.muted)),
+                            Span::styled(" ".repeat(pad_cols), base),
+                            Span::styled(
+                                "[Stop]",
+                                if is_sel {
+                                    Style::new()
+                                        .bg(theme.selection_bg)
+                                        .fg(theme.danger)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD)
+                                },
+                            ),
+                        ]));
+                    }
+                    TaskManagerEntry::SpawnedRow { idx, selected } => {
+                        let row = &view.spawned[*idx];
+                        let is_sel = *selected;
+                        let base = if is_sel {
+                            Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+                        } else {
+                            Style::new().fg(theme.text)
+                        };
+                        let marker = if is_sel { "▸ " } else { "  " };
+                        let mut spans = vec![Span::styled(marker.to_string(), base.fg(theme.accent))];
+                        if title_w > 0 {
+                            let ep = ellipsize(&row.endpoint, title_w);
+                            let ep_w = str_width(&ep);
+                            let ep_style = if is_sel {
+                                base.add_modifier(Modifier::BOLD)
                             } else {
-                                Style::new().fg(theme.tone(row.status_tone))
-                            },
-                        ),
-                        Span::styled(" ", base),
-                        Span::styled(cpu, base.fg(theme.info)),
-                        Span::styled(" ", base),
-                        Span::styled(ram, base.fg(theme.muted)),
-                        Span::styled(" ".repeat(pad), base),
-                        Span::styled(
-                            "[Stop]",
-                            if is_sel {
-                                Style::new()
-                                    .bg(theme.selection_bg)
-                                    .fg(theme.danger)
-                                    .add_modifier(Modifier::BOLD)
+                                base.fg(theme.info).add_modifier(Modifier::BOLD)
+                            };
+                            spans.push(Span::styled(ep, ep_style));
+                            if ep_w + 3 < title_w && !row.detail.is_empty() {
+                                let rest_max = title_w - ep_w - 3;
+                                let det = ellipsize(&row.detail, rest_max);
+                                let used = ep_w + 3 + str_width(&det);
+                                spans.push(Span::styled(
+                                    " · ",
+                                    if is_sel { base } else { base.fg(theme.dim) },
+                                ));
+                                spans.push(Span::styled(det, base));
+                                spans.push(Span::styled(
+                                    " ".repeat(title_w.saturating_sub(used)),
+                                    base,
+                                ));
                             } else {
-                                Style::new().fg(theme.danger).add_modifier(Modifier::BOLD)
-                            },
-                        ),
-                    ]));
+                                spans.push(Span::styled(
+                                    " ".repeat(title_w.saturating_sub(ep_w)),
+                                    base,
+                                ));
+                            }
+                        }
+                        let status = format!("{:<9}", ellipsize(&row.status, 9));
+                        let cpu = format!("{:>5}", ellipsize(&row.cpu, 5));
+                        let ram = format!("{:>7}", ellipsize(&row.ram, 7));
+                        spans.extend([
+                            Span::styled(" ", base),
+                            Span::styled(
+                                status,
+                                if is_sel {
+                                    base
+                                } else {
+                                    Style::new().fg(theme.tone(row.status_tone))
+                                },
+                            ),
+                            Span::styled(" ", base),
+                            Span::styled(cpu, base.fg(theme.info)),
+                            Span::styled(" ", base),
+                            Span::styled(ram, base.fg(theme.muted)),
+                            Span::styled(" ".repeat(pad_cols), base),
+                            Span::styled(
+                                "[Stop]",
+                                if is_sel {
+                                    Style::new()
+                                        .bg(theme.selection_bg)
+                                        .fg(theme.danger)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::new().fg(theme.danger).add_modifier(Modifier::BOLD)
+                                },
+                            ),
+                        ]);
+                        lines.push(Line::from(spans));
+                    }
                 }
             }
             lines.push(Line::default());
             lines.push(plain_line(
-                "↑↓ select · Enter open tab · x/Delete stop & close · r refresh stats · Esc close",
+                "↑↓ select · Enter open tab · x/Delete stop · r refresh stats · Esc close",
                 Style::new().fg(theme.dim),
             ));
             ("Deployed Tasks", 96, lines)
@@ -5857,28 +6015,37 @@ fn render_overlay(
             }
         }
         OverlayModel::TaskManager(view) => {
-            if !view.rows.is_empty() {
-                let max_visible = 10usize;
-                let sel = view.selected.min(view.rows.len().saturating_sub(1));
-                let win_start = if sel >= max_visible {
-                    sel + 1 - max_visible
-                } else {
-                    0
-                };
-                let win_end = (win_start + max_visible).min(view.rows.len());
-                let stop_col = padded.width.saturating_sub(6);
-                for (vi, idx) in (win_start..win_end).enumerate() {
-                    let row = 3 + vi as u16;
-                    if row < padded.height {
+            let (entries, win_start, win_end) = task_manager_layout(view);
+            let stop_col = padded.width.saturating_sub(6);
+            for (vi, entry) in entries[win_start..win_end].iter().enumerate() {
+                let row = 2 + vi as u16;
+                if row >= padded.height {
+                    break;
+                }
+                match entry {
+                    TaskManagerEntry::AgentRow { idx, .. } => {
+                        let task_id = &view.rows[*idx].task_id;
                         overlay_hits.push((
                             Rect::new(padded.x + stop_col, padded.y + row, 6, 1),
-                            format!("@tm:kill:{}", view.rows[idx].task_id),
+                            format!("@tm:kill:{task_id}"),
                         ));
                         overlay_hits.push((
                             Rect::new(padded.x, padded.y + row, padded.width, 1),
-                            format!("@tm:open:{}", view.rows[idx].task_id),
+                            format!("@tm:open:{task_id}"),
                         ));
                     }
+                    TaskManagerEntry::SpawnedRow { idx, .. } => {
+                        let sp = &view.spawned[*idx];
+                        overlay_hits.push((
+                            Rect::new(padded.x + stop_col, padded.y + row, 6, 1),
+                            format!("@tm:spawned:kill:{}", sp.pid),
+                        ));
+                        overlay_hits.push((
+                            Rect::new(padded.x, padded.y + row, padded.width, 1),
+                            format!("@tm:spawned:open:{}", sp.owner_tab_id),
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }

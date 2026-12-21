@@ -1678,6 +1678,9 @@ impl App {
                 let tab_id_c = tab_id.clone();
                 let task_id_c = task_id.clone();
                 let terminal_id_c = terminal_id.clone();
+                let title_c = title.clone();
+                let auto_trust_flag = self.auto_mode_flag.clone();
+                auto_trust_flag.store(self.cfg.auto_mode, std::sync::atomic::Ordering::Relaxed);
                 let delay = Duration::from_millis(startup_delay);
                 let pty_handle = self.tabs[tab_idx].terminal.handle.clone();
                 let ready_re = ready_pattern.as_deref().and_then(|p| Regex::new(p).ok());
@@ -1695,9 +1698,32 @@ impl App {
                         let max_gate_wait = Duration::from_secs(300);
                         let max_ready_wait = Duration::from_millis(startup_delay.max(5_000));
                         let mut blocked_notified = false;
+                        let mut auto_trust_attempts = 0usize;
+                        let mut last_trust_send: Option<std::time::Instant> = None;
+                        let mut auto_trusted = false;
+                        let mut trust_logged = false;
                         while handle.is_alive() {
                             let screen = handle.screen_text(false, 45);
                             if let Some(reason) = detect_interactive_gate(&screen) {
+                                if auto_trust_flag.load(std::sync::atomic::Ordering::Relaxed)
+                                    && reason == FOLDER_TRUST_REASON
+                                    && !blocked_notified
+                                    && auto_trust_attempts < 6
+                                {
+                                    if last_trust_send
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                                    {
+                                        let input =
+                                            folder_trust_confirm_input(&screen, auto_trust_attempts);
+                                        if handle.write(&input).is_ok() {
+                                            auto_trusted = true;
+                                        }
+                                        auto_trust_attempts += 1;
+                                        last_trust_send = Some(std::time::Instant::now());
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    continue;
+                                }
                                 if !blocked_notified {
                                     blocked_notified = true;
                                     let _ = signal_tx.send(AppSignal::PromptBlocked {
@@ -1717,8 +1743,16 @@ impl App {
                                 tokio::time::sleep(Duration::from_millis(250)).await;
                                 continue;
                             }
-                            if blocked_notified {
-                                // User just cleared the trust/setup prompt; let the real
+                            if auto_trusted && !trust_logged {
+                                trust_logged = true;
+                                let _ = signal_tx.send(AppSignal::TrustAutoConfirmed {
+                                    tab_id: tab_id_c.clone(),
+                                    task_id: Some(task_id_c.clone()),
+                                    title: title_c.clone(),
+                                });
+                            }
+                            if blocked_notified || auto_trusted {
+                                // Trust/setup prompt was just cleared; let the real
                                 // agent prompt box finish rendering before typing into it.
                                 tokio::time::sleep(Duration::from_millis(800)).await;
                                 let after = handle.screen_text(false, 45);
@@ -1749,6 +1783,8 @@ impl App {
                     });
                 });
             }
+        } else if effective_runtime == RuntimeKind::Pty {
+            self.spawn_auto_trust_watcher(tab_idx);
         }
 
         let actor = match (&task.agent, &task.command) {
@@ -3684,37 +3720,129 @@ impl App {
     }
 }
 
-/// Inspect the bottom of a PTY screen snapshot for interactive first-run /
-/// workspace trust prompts (Claude Code, Codex CLI, OpenCode, Antigravity) so
-/// Konsol pauses automatic prompt injection until the user confirms instead of
-/// corrupting the dialog.
-pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
-    // Only inspect the bottom 18 non-empty lines so historical agent output
-    // higher up on the screen does not trigger false positives.
+pub(crate) const FOLDER_TRUST_REASON: &str = "folder trust confirmation";
+
+fn recent_screen_lower(screen: &str) -> String {
     let recent: Vec<&str> = screen
         .lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(18)
         .collect();
-    let low = recent
+    recent
         .into_iter()
         .rev()
         .collect::<Vec<_>>()
         .join("\n")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn menu_line_is_focused(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('❯')
+        || trimmed.starts_with('›')
+        || trimmed.starts_with('●')
+        || trimmed.starts_with("->")
+}
+
+fn strip_menu_focus(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("->") {
+        rest.trim_start()
+    } else {
+        trimmed
+            .strip_prefix('❯')
+            .or_else(|| trimmed.strip_prefix('›'))
+            .or_else(|| trimmed.strip_prefix('●'))
+            .unwrap_or(trimmed)
+            .trim_start()
+    }
+}
+
+/// Parse a TUI menu option line like `❯ 1. Yes, proceed` into
+/// `(number, focused, lowercase_text)`.
+fn parse_menu_option(line: &str) -> Option<(u32, bool, String)> {
+    let focused = menu_line_is_focused(line);
+    let rest = strip_menu_focus(line);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    let sep = after.chars().next()?;
+    if !matches!(sep, '.' | ')' | ':') {
+        return None;
+    }
+    let text = after[sep.len_utf8()..].trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some((digits.parse().ok()?, focused, text))
+}
+
+fn screen_has_confirm_affordance(low: &str) -> bool {
+    low.lines().any(|line| {
+        menu_line_is_focused(line) || parse_menu_option(line).is_some()
+    }) || low.contains("[y/n]")
+        || low.contains("(y/n)")
+        || low.contains("[yes/no]")
+        || low.contains("(yes/no)")
+        || low.contains("y/n?")
+}
+
+fn option_is_negative(text: &str) -> bool {
+    text.contains("don't trust")
+        || text.contains("do not trust")
+        || text.contains("deny")
+        || text.contains("exit")
+        || text.trim_start().starts_with("no")
+}
+
+fn option_is_positive(text: &str) -> bool {
+    !option_is_negative(text)
+        && (text.contains("yes")
+            || text.contains("trust")
+            || text.contains("proceed")
+            || text.contains("continue")
+            || text.contains("allow")
+            || text.contains("confirm")
+            || text.contains("accept"))
+}
+
+/// Inspect the bottom of a PTY screen snapshot for interactive first-run /
+/// workspace trust prompts (Claude Code, Codex CLI, OpenCode, Gemini CLI,
+/// Antigravity) so Konsol can pause or (in Auto mode) confirm the dialog
+/// instead of corrupting it with an injected prompt.
+pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
+    // Only inspect the bottom 18 non-empty lines so historical agent output
+    // higher up on the screen does not trigger false positives.
+    let low = recent_screen_lower(screen);
     const TRUST_MARKERS: &[&str] = &[
         "do you trust",
         "trust the files",
+        "trust the contents",
+        "trust the authors",
         "trust this folder",
         "trust this directory",
         "trust this workspace",
+        "trust this project",
+        "trust this repo",
         "quick safety check",
+        "is this a project you created",
         "yes, i trust",
         "allow codex to work",
     ];
-    if TRUST_MARKERS.iter().any(|m| low.contains(m)) {
-        return Some("folder trust confirmation");
+    let has_trust_marker = TRUST_MARKERS.iter().any(|m| low.contains(m))
+        || (low.contains("trust folder")
+            && (low.contains("don't trust")
+                || low.contains("do not trust")
+                || low.contains("trust parent")));
+    // Require an actual prompt affordance (focused/numbered option or y/n
+    // prompt) so ordinary agent output mentioning "trust" never triggers
+    // keystroke injection into the terminal.
+    let direct_codex_prompt = low.contains("allow codex to work");
+    if has_trust_marker && (screen_has_confirm_affordance(&low) || direct_codex_prompt) {
+        return Some(FOLDER_TRUST_REASON);
     }
     const SETUP_MARKERS: &[&str] = &[
         "select login method",
@@ -3728,6 +3856,57 @@ pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
         return Some("CLI setup / login confirmation");
     }
     None
+}
+
+pub(crate) fn is_folder_trust_screen(screen: &str) -> bool {
+    detect_interactive_gate(screen) == Some(FOLDER_TRUST_REASON)
+}
+
+/// Choose the keystroke bytes to confirm a directory/folder trust prompt in
+/// Auto mode across Claude Code, Codex CLI, Gemini/Antigravity, OpenCode, and
+/// generic CLI prompts. Always targets a positive option when the menu focus
+/// is currently on a negative choice.
+pub(crate) fn folder_trust_confirm_input(screen: &str, attempt: usize) -> Vec<u8> {
+    let low = recent_screen_lower(screen);
+    let options: Vec<(u32, bool, String)> = low
+        .lines()
+        .filter_map(parse_menu_option)
+        .collect();
+    let has_numbered = !options.is_empty();
+    let is_yn = !has_numbered
+        && (low.contains("[y/n]")
+            || low.contains("(y/n)")
+            || low.contains("[yes/no]")
+            || low.contains("(yes/no)")
+            || low.contains("y/n?"));
+    if is_yn {
+        return b"y\r".to_vec();
+    }
+    let negative_focused = options
+        .iter()
+        .any(|(_, focused, text)| *focused && option_is_negative(text))
+        || low.lines().any(|line| {
+            menu_line_is_focused(line)
+                && parse_menu_option(line).is_none()
+                && option_is_negative(&strip_menu_focus(line).to_ascii_lowercase())
+        });
+    if negative_focused {
+        if let Some((num, _, _)) = options.iter().find(|(_, _, text)| option_is_positive(text)) {
+            return format!("{num}\r").into_bytes();
+        }
+        return b"\x1b[A\r".to_vec();
+    }
+    // Standard TUI trust menus (Claude Code, Codex, Gemini/Antigravity) pre-select
+    // a positive option. Send bare Enter first so we never leak a stray digit
+    // into the prompt; if a line-buffered CLI ignores bare Enter, fall back to
+    // the positive option's number on retry.
+    if attempt >= 2 && has_numbered {
+        if let Some((num, _, _)) = options.iter().find(|(_, _, text)| option_is_positive(text)) {
+            return format!("{num}\r").into_bytes();
+        }
+        return b"1\r".to_vec();
+    }
+    b"\r".to_vec()
 }
 
 #[cfg(test)]
@@ -11831,6 +12010,7 @@ for line in sys.stdin:
             gpu_percent: Some(17.0),
             gpu_name: Some("Test GPU".into()),
             processes: Vec::new(),
+            listening_ports: Vec::new(),
         };
         let created = h
             .app
@@ -13390,5 +13570,532 @@ for line in sys.stdin:
             "missing claude binary should be excluded"
         );
         h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn deployed_tasks_separates_agent_tasks_and_agent_started_localhost_ports() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.insert(
+            "mockagent".into(),
+            crate::config::AgentConfig {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 30".into()],
+                startup_delay_ms: 50,
+                description: "Mock agent".into(),
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: vec![],
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        let mut h = harness_with(cfg, tmp.path().to_path_buf());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Frontend Agent".into(),
+                    agent: Some("mockagent".into()),
+                    runtime: Some(RuntimeKind::Pty),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_tab = created["tab_id"].as_str().unwrap().to_string();
+        let root_pid = h
+            .app
+            .tabs
+            .iter()
+            .find(|t| t.id == task_tab)
+            .and_then(|t| t.terminal.handle.as_ref())
+            .and_then(|hdl| hdl.pid())
+            .expect("agent task tab has live pid");
+
+        // Spawn a real harmless shell + child sleep process we can safely kill
+        // when clicking [Stop] (all PIDs are real so identity checks are valid).
+        let mut fake_server = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dummy server process");
+        let server_pid = fake_server.id();
+        let mut worker_line = String::new();
+        {
+            use std::io::BufRead;
+            let stdout = fake_server.stdout.take().expect("piped stdout");
+            std::io::BufReader::new(stdout)
+                .read_line(&mut worker_line)
+                .expect("read worker pid");
+        }
+        let worker_pid: u32 = worker_line
+            .trim()
+            .parse()
+            .expect("worker pid is numeric");
+        let unrelated_pid = server_pid + 600_000;
+
+        // Wire process tree + listening ports:
+        // - root_pid listening on 49374 (agent's own internal socket -> must be ignored)
+        // - server_pid (child of root_pid) + worker_pid (child of server_pid) on localhost:3000 -> deduplicated to 1 row
+        // - unrelated_pid (ppid=1) on localhost:5432 -> must be ignored
+        h.app.sys_stats = crate::sysmon::SystemStats {
+            cpu_percent: Some(25.0),
+            mem_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            mem_free_bytes: Some(8 * 1024 * 1024 * 1024),
+            mem_used_bytes: Some(8 * 1024 * 1024 * 1024),
+            gpu_percent: None,
+            gpu_name: None,
+            processes: vec![
+                crate::sysmon::ProcSample {
+                    pid: root_pid,
+                    ppid: 1,
+                    cpu_percent: 3.0,
+                    rss_bytes: 50 * 1024 * 1024,
+                    command: "claude".into(),
+                    started_at: String::new(),
+                },
+                crate::sysmon::ProcSample {
+                    pid: server_pid,
+                    ppid: root_pid,
+                    cpu_percent: 4.0,
+                    rss_bytes: 128 * 1024 * 1024,
+                    command: "/usr/bin/node /app/node_modules/.bin/next dev -p 3000".into(),
+                    started_at: String::new(),
+                },
+                crate::sysmon::ProcSample {
+                    pid: worker_pid,
+                    ppid: server_pid,
+                    cpu_percent: 1.0,
+                    rss_bytes: 32 * 1024 * 1024,
+                    command: "node worker.js".into(),
+                    started_at: String::new(),
+                },
+                crate::sysmon::ProcSample {
+                    pid: unrelated_pid,
+                    ppid: 1,
+                    cpu_percent: 2.0,
+                    rss_bytes: 64 * 1024 * 1024,
+                    command: "postgres".into(),
+                    started_at: String::new(),
+                },
+            ],
+            listening_ports: vec![
+                crate::sysmon::ListeningPort {
+                    pid: root_pid,
+                    port: 49374,
+                    address: "localhost:49374".into(),
+                    process_name: "claude".into(),
+                },
+                crate::sysmon::ListeningPort {
+                    pid: server_pid,
+                    port: 3000,
+                    address: "localhost:3000".into(),
+                    process_name: "node".into(),
+                },
+                crate::sysmon::ListeningPort {
+                    pid: worker_pid,
+                    port: 3000,
+                    address: "localhost:3000".into(),
+                    process_name: "node".into(),
+                },
+                crate::sysmon::ListeningPort {
+                    pid: unrelated_pid,
+                    port: 5432,
+                    address: "localhost:5432".into(),
+                    process_name: "postgres".into(),
+                },
+            ],
+        };
+
+        let spawned = h.app.spawned_task_rows();
+        assert_eq!(spawned.len(), 1, "only agent's child localhost:3000 should appear: {spawned:?}");
+        assert_eq!(spawned[0].pid, server_pid);
+        assert_eq!(spawned[0].endpoint, "localhost:3000");
+        assert!(spawned[0].detail.contains("next dev"), "{}", spawned[0].detail);
+        assert!(spawned[0].detail.contains("Frontend Agent"), "{}", spawned[0].detail);
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        let screen_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(
+            text.contains("Deployed tasks: 2"),
+            "top-bar count includes agent task + spawned localhost:3000: {text}"
+        );
+
+        // Open Deployed Tasks dialog and confirm separate section headings.
+        h.app.open_task_manager();
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Agent Tasks (1)"), "{text}");
+        assert!(text.contains("Agent-Started Tasks (1)"), "{text}");
+        assert!(text.contains("Frontend Agent"), "{text}");
+        assert!(text.contains("localhost:3000"), "{text}");
+        assert!(text.contains("next dev"), "{text}");
+        assert!(!text.contains("5432"), "unrelated port must not be shown: {text}");
+        assert!(!text.contains("49374"), "agent own socket must not be shown: {text}");
+
+        // Arrow down selects the spawned row; Enter jumps to its owning tab.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(h.app.overlay, Some(Overlay::TaskManager { selected: 1 })));
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(h.app.overlay.is_none());
+        assert_eq!(h.app.tabs[h.app.active].id, task_tab);
+
+        // Re-open dialog and click [Stop] on localhost:3000 -> stops server without closing agent tab.
+        h.app.open_task_manager();
+        h.app.draw(&mut terminal).unwrap();
+        let kill_rect = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == &format!("@tm:spawned:kill:{server_pid}"))
+            .map(|(r, _)| *r)
+            .expect("spawned row exposes clickable Stop button");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: kill_rect.x + 1,
+            row: kill_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(
+            h.app.spawned_task_rows().is_empty(),
+            "stopped spawned service removed immediately"
+        );
+        assert!(
+            h.app.tabs.iter().any(|t| t.id == task_tab && t.terminal.is_alive()),
+            "stopping spawned service must keep parent agent tab alive"
+        );
+        // Reap the killed dummy sleep child so no zombie remains.
+        let _ = fake_server.wait();
+
+        h.app.draw(&mut terminal).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Deployed tasks: 1"), "{text}");
+        assert!(text.contains("Agent-Started Tasks (0)"), "{text}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn auto_mode_bypasses_folder_trust_for_tasks_and_manual_agent_tabs_but_not_login() {
+        // Unit checks across Claude, Codex, Gemini/Antigravity, [y/N], and login gates.
+        assert!(is_folder_trust_screen(
+            "Quick safety check: Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit"
+        ));
+        assert!(is_folder_trust_screen(
+            "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No"
+        ));
+        assert!(is_folder_trust_screen(
+            "Trust folder (/home/user/proj)\n● 1. Trust folder\n  2. Trust parent folder\n  3. Don't trust"
+        ));
+        assert!(!is_folder_trust_screen("Select login method to authenticate"));
+        // Plain prose mentioning trust must not trigger keystroke injection.
+        assert!(!is_folder_trust_screen(
+            "The README says: do you trust the authors of this repo?\nThanks for reading."
+        ));
+
+        assert_eq!(
+            folder_trust_confirm_input(
+                "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit",
+                0
+            ),
+            b"\r".to_vec()
+        );
+        assert_eq!(
+            folder_trust_confirm_input(
+                "Do you trust the files in this folder?\n1. Yes, proceed\n2. No, exit",
+                2
+            ),
+            b"1\r".to_vec()
+        );
+        assert_eq!(
+            folder_trust_confirm_input("Do you trust this workspace? [y/N]", 0),
+            b"y\r".to_vec()
+        );
+        assert_eq!(
+            folder_trust_confirm_input(
+                "Do you trust this folder?\n  1. Yes, trust\n❯ 2. No, exit",
+                0
+            ),
+            b"1\r".to_vec()
+        );
+        // Negative choice first in a numbered menu must select the positive option.
+        assert_eq!(
+            folder_trust_confirm_input(
+                "Do you trust this folder?\n❯ 1. No, exit\n  2. Yes, proceed",
+                0
+            ),
+            b"2\r".to_vec()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let trust_script = tmp.path().join("mock_auto_trust.py");
+        std::fs::write(
+            &trust_script,
+            r#"
+import sys, time
+sys.stdout.write("Quick safety check: Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n")
+sys.stdout.flush()
+_ = sys.stdin.readline()
+sys.stdout.write("\x1b[2J\x1b[HREADY_AFTER_TRUST> ")
+sys.stdout.flush()
+prompt = sys.stdin.readline().strip()
+sys.stdout.write(f"\r\nGOT_PROMPT:{prompt}\r\n")
+sys.stdout.flush()
+time.sleep(2)
+"#,
+        )
+        .unwrap();
+
+        let login_script = tmp.path().join("mock_login_gate.py");
+        std::fs::write(
+            &login_script,
+            r#"
+import sys, time
+sys.stdout.write("Select login method to authenticate:\r\n1. Browser\r\n")
+sys.stdout.flush()
+time.sleep(5)
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = fast_cfg();
+        cfg.auto_mode = true;
+        cfg.agents.insert(
+            "mockclaude".into(),
+            crate::config::AgentConfig {
+                command: "python3".into(),
+                args: vec!["-u".into(), trust_script.to_string_lossy().into_owned()],
+                startup_delay_ms: 250,
+                description: "Mock Claude trust CLI".into(),
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: vec![],
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        cfg.agents.insert(
+            "mocklogin".into(),
+            crate::config::AgentConfig {
+                command: "python3".into(),
+                args: vec!["-u".into(), login_script.to_string_lossy().into_owned()],
+                startup_delay_ms: 250,
+                description: "Mock login CLI".into(),
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: vec![],
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        let mut h = harness_with(cfg, tmp.path().to_path_buf());
+
+        // 1. Task with prompt under Auto mode -> auto-bypasses trust and delivers prompt!
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Auto Trust Task".into(),
+                    prompt: Some("hello-auto-trust".into()),
+                    agent: Some("mockclaude".into()),
+                    runtime: Some(RuntimeKind::Pty),
+                    ..Default::default()
+                },
+                activate: true,
+            })
+            .await
+            .unwrap();
+        let task_tab = created["tab_id"].as_str().unwrap().to_string();
+
+        let start = Instant::now();
+        let mut delivered = false;
+        while start.elapsed() < Duration::from_secs(6) {
+            h.pump();
+            let read = h
+                .app
+                .execute_command(AppCommand::TerminalRead {
+                    tab: Some(task_tab.clone()),
+                    include_scrollback: false,
+                    max_lines: 50,
+                })
+                .await
+                .unwrap();
+            if read["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("GOT_PROMPT:hello-auto-trust")
+            {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            delivered,
+            "Auto mode must bypass folder trust and deliver queued prompt automatically"
+        );
+
+        // 2. Manual agent tab opened WITHOUT a prompt -> also auto-bypasses trust!
+        let launch = h
+            .app
+            .launch_for_agent(
+                "mockclaude",
+                Some("Manual Claude".into()),
+                tmp.path().to_path_buf(),
+                Some(RuntimeKind::Pty),
+            )
+            .unwrap();
+        let (_, tab_val) = h.app.create_tab(launch, true, None).unwrap();
+        let manual_tab = tab_val["tab_id"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        let mut manual_ready = false;
+        while start.elapsed() < Duration::from_secs(5) {
+            h.pump();
+            let read = h
+                .app
+                .execute_command(AppCommand::TerminalRead {
+                    tab: Some(manual_tab.clone()),
+                    include_scrollback: false,
+                    max_lines: 50,
+                })
+                .await
+                .unwrap();
+            if read["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("READY_AFTER_TRUST>")
+            {
+                manual_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            manual_ready,
+            "Auto mode must also bypass folder trust on manually opened agent tabs"
+        );
+
+        // 3. Login/setup gate MUST still pause even in Auto mode.
+        let login_task = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Needs Login".into(),
+                    prompt: Some("should-not-auto-bypass-login".into()),
+                    agent: Some("mocklogin".into()),
+                    runtime: Some(RuntimeKind::Pty),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let login_task_id = login_task["task_id"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        let mut login_blocked = false;
+        while start.elapsed() < Duration::from_secs(4) {
+            h.pump();
+            let t = &h.app.tasks[h.app.resolve_task(&login_task_id).unwrap()];
+            if t.status == TaskStatus::Waiting
+                && t.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("CLI setup / login confirmation"))
+            {
+                login_blocked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            login_blocked,
+            "Auto mode must NOT auto-bypass login/setup prompts"
+        );
+
+        h.app.shutdown_all().await;
+
+        // 4. Auto mode OFF must leave folder trust prompts for the user.
+        let mut cfg_off = fast_cfg();
+        cfg_off.auto_mode = false;
+        cfg_off.agents.insert(
+            "mockclaude".into(),
+            crate::config::AgentConfig {
+                command: "python3".into(),
+                args: vec!["-u".into(), trust_script.to_string_lossy().into_owned()],
+                startup_delay_ms: 250,
+                description: "Mock Claude trust CLI".into(),
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: vec![],
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        let mut h_off = harness_with(cfg_off, tmp.path().to_path_buf());
+        let off_task = h_off
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Manual Trust Task".into(),
+                    prompt: Some("must-wait".into()),
+                    agent: Some("mockclaude".into()),
+                    runtime: Some(RuntimeKind::Pty),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let off_task_id = off_task["task_id"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        let mut trust_left_to_user = false;
+        while start.elapsed() < Duration::from_secs(4) {
+            h_off.pump();
+            let t = &h_off.app.tasks[h_off.app.resolve_task(&off_task_id).unwrap()];
+            if t.status == TaskStatus::Waiting
+                && t.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("folder trust confirmation"))
+            {
+                trust_left_to_user = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            trust_left_to_user,
+            "Auto mode OFF must leave folder trust prompt blocking the task"
+        );
+        h_off.app.shutdown_all().await;
     }
 }

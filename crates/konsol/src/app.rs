@@ -2,6 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -61,6 +64,11 @@ pub enum AppSignal {
         tab_id: String,
         task_id: String,
         reason: String,
+    },
+    TrustAutoConfirmed {
+        tab_id: String,
+        task_id: Option<String>,
+        title: String,
     },
     PluginInstallFinished {
         id: String,
@@ -654,6 +662,11 @@ pub struct App {
     pub term_tx: UnboundedSender<TerminalEvent>,
     pub acp_tx: UnboundedSender<AcpEvent>,
     pub signal_tx: UnboundedSender<AppSignal>,
+    /// Shared live Auto-mode flag so background trust watchers/prompt loops
+    /// stop auto-confirming immediately when the user turns Auto mode off.
+    pub auto_mode_flag: Arc<AtomicBool>,
+    /// Tabs with an active auto-trust watcher (prevents duplicate watchers).
+    pub auto_trust_active: Arc<Mutex<HashSet<String>>>,
     pub store: Option<StateStore>,
     pub state_dirty: bool,
     pub task_tokens: HashMap<String, String>,
@@ -695,6 +708,7 @@ impl App {
         let left_width = cfg.ui.left_width.clamp(16, 44);
         let right_width = cfg.ui.right_width.clamp(16, 44);
         let theme = Theme::with_accent(&cfg.ui.accent);
+        let auto_mode_flag = Arc::new(AtomicBool::new(cfg.auto_mode));
         Self {
             cfg,
             cwd,
@@ -755,6 +769,8 @@ impl App {
             term_tx,
             acp_tx,
             signal_tx,
+            auto_mode_flag,
+            auto_trust_active: Arc::new(Mutex::new(HashSet::new())),
             store: None,
             state_dirty: false,
             task_tokens: HashMap::new(),
@@ -1878,8 +1894,11 @@ impl App {
             format!("Opened tab '{}' ({})", title, launch.label),
             Tone::Info,
             Some(tab_id.clone()),
-            task_id,
+            task_id.clone(),
         );
+        if task_id.is_none() {
+            self.spawn_auto_trust_watcher(idx);
+        }
         let value = json!({
             "tab_id": tab_id,
             "terminal_id": term_id,
@@ -2748,6 +2767,29 @@ impl App {
                     Some(task_id),
                 );
             }
+            AppSignal::TrustAutoConfirmed {
+                tab_id,
+                task_id,
+                title,
+            } => {
+                if let Some(tid) = task_id.as_deref()
+                    && let Some(task) = self.tasks.iter_mut().find(|t| t.id == tid)
+                    && task
+                        .note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("folder trust"))
+                {
+                    task.note = None;
+                    task.updated_at = clock_now();
+                }
+                self.log_activity(
+                    "trust",
+                    format!("Auto-confirmed folder trust for '{title}'"),
+                    Tone::Info,
+                    Some(tab_id),
+                    task_id,
+                );
+            }
             AppSignal::UsageSnapshot(snapshot) => {
                 self.usage_snapshot = *snapshot;
                 self.usage_loading = false;
@@ -2758,11 +2800,15 @@ impl App {
             }
             AppSignal::SystemStats(stats) => {
                 let before = crate::sysmon::format_stats_line(&self.sys_stats);
+                let before_ports = self.sys_stats.listening_ports.clone();
                 self.sys_stats = *stats;
                 self.sys_stats_pending = false;
                 self.sys_stats_at = Instant::now();
                 let after = crate::sysmon::format_stats_line(&self.sys_stats);
-                if before != after || matches!(self.overlay, Some(Overlay::TaskManager { .. })) {
+                if before != after
+                    || before_ports != self.sys_stats.listening_ports
+                    || matches!(self.overlay, Some(Overlay::TaskManager { .. }))
+                {
                     self.needs_draw = true;
                 }
             }
@@ -4385,6 +4431,306 @@ impl App {
             });
         }
         rows
+    }
+
+    pub(crate) fn is_non_shell_agent(&self, agent: Option<&str>) -> bool {
+        let Some(name) = agent.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("shell") {
+            return false;
+        }
+        self.cfg
+            .agents
+            .get(name)
+            .is_none_or(|preset| !preset.is_shell_like())
+    }
+
+    /// In Auto mode, watch a newly opened PTY agent tab during startup and
+    /// automatically confirm interactive directory/folder trust prompts (Claude
+    /// Code, Codex CLI, Gemini/Antigravity, OpenCode, etc.). Stops immediately
+    /// if Auto mode is turned off while watching.
+    pub(crate) fn spawn_auto_trust_watcher(&self, tab_idx: usize) {
+        self.auto_mode_flag
+            .store(self.cfg.auto_mode, Ordering::Relaxed);
+        if !self.cfg.auto_mode {
+            return;
+        }
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        if !self.is_non_shell_agent(tab.terminal.agent.as_deref()) {
+            return;
+        }
+        let Some(handle) = tab.terminal.handle.clone() else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let signal_tx = self.signal_tx.clone();
+        let auto_flag = self.auto_mode_flag.clone();
+        let active = self.auto_trust_active.clone();
+        let tab_id = tab.id.clone();
+        {
+            let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(tab_id.clone()) {
+                return;
+            }
+        }
+        let task_id = tab.terminal.task_id.clone();
+        let title = tab.title.clone();
+        rt.spawn(async move {
+            let start = Instant::now();
+            let max_watch = Duration::from_secs(20);
+            let mut attempts = 0usize;
+            let mut last_send: Option<Instant> = None;
+            let mut confirmed = false;
+            while handle.is_alive() && start.elapsed() < max_watch {
+                if !auto_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let screen = handle.screen_text(false, 45);
+                if crate::commands::is_folder_trust_screen(&screen) {
+                    if attempts < 6
+                        && last_send.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        let input = crate::commands::folder_trust_confirm_input(&screen, attempts);
+                        if handle.write(&input).is_ok() {
+                            confirmed = true;
+                        }
+                        attempts += 1;
+                        last_send = Some(Instant::now());
+                    }
+                } else if confirmed {
+                    let _ = signal_tx.send(AppSignal::TrustAutoConfirmed {
+                        tab_id: tab_id.clone(),
+                        task_id,
+                        title,
+                    });
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&tab_id);
+        });
+    }
+
+    /// Detect listening TCP servers / ports (e.g. `localhost:3000`) started by
+    /// live Konsol agents or tabs, deduplicated per `(owning tab, port)`.
+    pub fn spawned_task_rows(&self) -> Vec<konsol_ui::model::SpawnedTaskRow> {
+        if self.sys_stats.listening_ports.is_empty() {
+            return Vec::new();
+        }
+        struct LiveTabMeta {
+            tab_id: String,
+            task_id: Option<String>,
+            owner_label: String,
+            root_pid: Option<u32>,
+            is_agent_tab: bool,
+        }
+        let live_tabs: Vec<LiveTabMeta> = self
+            .tabs
+            .iter()
+            .filter(|t| t.terminal.is_alive())
+            .map(|t| {
+                let task_title = t
+                    .terminal
+                    .task_id
+                    .as_deref()
+                    .and_then(|tid| self.tasks.iter().find(|task| task.id == tid))
+                    .map(|task| task.title.clone());
+                let root_pid = t
+                    .terminal
+                    .acp
+                    .as_ref()
+                    .and_then(|h| h.pid())
+                    .or_else(|| t.terminal.handle.as_ref().and_then(|h| h.pid()));
+                LiveTabMeta {
+                    tab_id: t.id.clone(),
+                    task_id: t.terminal.task_id.clone(),
+                    owner_label: task_title.unwrap_or_else(|| t.title.clone()),
+                    root_pid,
+                    is_agent_tab: self.is_non_shell_agent(t.terminal.agent.as_deref()),
+                }
+            })
+            .collect();
+        if live_tabs.is_empty() {
+            return Vec::new();
+        }
+
+        const AGENT_RUNTIME_BINS: &[&str] = &[
+            "konsol",
+            "opencode",
+            "claude",
+            "claude-agent-acp",
+            "codex",
+            "codex-acp",
+            "agy",
+        ];
+
+        let self_pid = std::process::id();
+        // Deduplicate by (owner_tab_id, port), keeping shallowest ancestor in process tree.
+        let mut best: HashMap<(String, u16), (usize, u32, usize, &crate::sysmon::ListeningPort)> =
+            HashMap::new();
+
+        for listener in &self.sys_stats.listening_ports {
+            if listener.pid <= 1 || listener.pid == self_pid {
+                continue;
+            }
+            let proc_sample = self
+                .sys_stats
+                .processes
+                .iter()
+                .find(|p| p.pid == listener.pid);
+            let bin_name = proc_sample
+                .and_then(|p| p.command.split_whitespace().next())
+                .map(crate::sysmon::basename)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(listener.process_name.as_str())
+                .to_ascii_lowercase();
+            if AGENT_RUNTIME_BINS.iter().any(|b| *b == bin_name) {
+                continue;
+            }
+
+            // 1. Primary: match via parent-child process tree of live tabs.
+            let mut matched: Option<(usize, usize)> = None; // (tab_idx, depth)
+            for (ti, tab) in live_tabs.iter().enumerate() {
+                let Some(root_pid) = tab.root_pid else {
+                    continue;
+                };
+                if let Some(depth) =
+                    crate::sysmon::depth_from_root(&self.sys_stats.processes, root_pid, listener.pid)
+                {
+                    if depth == 0 && tab.is_agent_tab {
+                        continue;
+                    }
+                    if matched.is_none_or(|(_, best_d)| depth < best_d) {
+                        matched = Some((ti, depth));
+                    }
+                }
+            }
+
+            // 2. Fallback: detached/daemonized processes (`nohup ... &`, `setsid`)
+            // inherit `KONSOL_TAB_ID` / `KONSOL_TASK_ID` even after reparenting to PID 1.
+            if matched.is_none() {
+                if let Some(tab_env) = crate::sysmon::process_env_var(listener.pid, "KONSOL_TAB_ID")
+                    && let Some(ti) = live_tabs.iter().position(|t| t.tab_id == tab_env)
+                {
+                    matched = Some((ti, usize::MAX));
+                } else if let Some(task_env) =
+                    crate::sysmon::process_env_var(listener.pid, "KONSOL_TASK_ID")
+                    && let Some(ti) = live_tabs
+                        .iter()
+                        .position(|t| t.task_id.as_deref() == Some(task_env.as_str()))
+                {
+                    matched = Some((ti, usize::MAX));
+                }
+            }
+
+            let Some((ti, depth)) = matched else {
+                continue;
+            };
+            let key = (live_tabs[ti].tab_id.clone(), listener.port);
+            let replace = match best.get(&key) {
+                None => true,
+                Some(&(prev_depth, prev_pid, _, _)) => {
+                    depth < prev_depth || (depth == prev_depth && listener.pid < prev_pid)
+                }
+            };
+            if replace {
+                best.insert(key, (depth, listener.pid, ti, listener));
+            }
+        }
+
+        let mut entries: Vec<(u16, String, u32, konsol_ui::model::SpawnedTaskRow)> = best
+            .into_values()
+            .map(|(_, pid, ti, listener)| {
+                let tab = &live_tabs[ti];
+                let proc_sample = self.sys_stats.processes.iter().find(|p| p.pid == pid);
+                let (cpu_pct, rss) = crate::sysmon::tree_usage(&self.sys_stats.processes, pid);
+                let (cpu, ram) = if proc_sample.is_some() || rss > 0 || cpu_pct > 0.0 {
+                    (
+                        format!("{:.0}%", cpu_pct.clamp(0.0, 999.0)),
+                        crate::sysmon::format_bytes(rss),
+                    )
+                } else {
+                    ("-".to_string(), "-".to_string())
+                };
+                let cmd_str = proc_sample.map(|p| p.command.as_str()).unwrap_or("");
+                let short_cmd =
+                    crate::sysmon::short_service_label(cmd_str, &listener.process_name);
+                let detail = if short_cmd.is_empty() {
+                    tab.owner_label.clone()
+                } else {
+                    format!("{short_cmd} ({})", tab.owner_label)
+                };
+                let row = konsol_ui::model::SpawnedTaskRow {
+                    pid,
+                    owner_tab_id: tab.tab_id.clone(),
+                    owner_task_id: tab.task_id.clone(),
+                    endpoint: listener.address.clone(),
+                    detail,
+                    status: "listening".to_string(),
+                    status_tone: Tone::Success,
+                    cpu,
+                    ram,
+                };
+                (listener.port, tab.owner_label.clone(), pid, row)
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        entries.into_iter().map(|(_, _, _, row)| row).collect()
+    }
+
+    pub fn task_manager_total_rows(&self) -> usize {
+        self.task_manager_rows().len() + self.spawned_task_rows().len()
+    }
+
+    /// Jump to the tab owning an agent-started server/task from the Deployed Tasks overlay.
+    pub fn open_spawned_task_tab(&mut self, tab_id: &str) {
+        self.overlay = None;
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.select_tab(idx);
+        }
+        self.needs_draw = true;
+    }
+
+    /// Stop an agent-started server/process (and its descendants) from the Deployed Tasks overlay
+    /// without closing the parent agent tab.
+    pub fn stop_spawned_task_from_manager(&mut self, pid: u32) {
+        let Some(row) = self.spawned_task_rows().into_iter().find(|r| r.pid == pid) else {
+            self.toast(format!("Process {pid} is no longer active"), Tone::Warning);
+            self.request_system_stats();
+            self.needs_draw = true;
+            return;
+        };
+        let killed_pids = crate::sysmon::descendants(&self.sys_stats.processes, pid);
+        let ok = crate::sysmon::kill_process_tree(&self.sys_stats.processes, pid);
+        if ok {
+            self.sys_stats
+                .listening_ports
+                .retain(|lp| lp.pid != pid && !killed_pids.contains(&lp.pid));
+            self.toast(
+                format!("Stopped {} (pid {pid})", row.endpoint),
+                Tone::Warning,
+            );
+            self.log_activity(
+                "task",
+                format!("Stopped agent-started task {} (pid {pid})", row.endpoint),
+                Tone::Warning,
+                Some(row.owner_tab_id),
+                row.owner_task_id,
+            );
+        } else {
+            self.toast(
+                format!("Could not stop {} (pid {pid})", row.endpoint),
+                Tone::Danger,
+            );
+        }
+        self.request_system_stats();
+        self.needs_draw = true;
     }
 
     /// Installed agent presets (excluding the plain shell) that should appear
@@ -6506,8 +6852,10 @@ impl App {
             },
             Overlay::TaskManager { selected } => {
                 let rows = self.task_manager_rows();
-                if *selected >= rows.len() {
-                    *selected = rows.len().saturating_sub(1);
+                let spawned = self.spawned_task_rows();
+                let total = rows.len() + spawned.len();
+                if *selected >= total {
+                    *selected = total.saturating_sub(1);
                 }
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => keep_open = false,
@@ -6515,7 +6863,7 @@ impl App {
                         *selected = selected.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if *selected + 1 < rows.len() {
+                        if *selected + 1 < total {
                             *selected += 1;
                         }
                     }
@@ -6529,12 +6877,24 @@ impl App {
                             let _ = self.activate_nav_pseudo(&target);
                             self.needs_draw = true;
                             return;
+                        } else if let Some(sp) =
+                            selected.checked_sub(rows.len()).and_then(|i| spawned.get(i))
+                        {
+                            let owner_tab = sp.owner_tab_id.clone();
+                            self.open_spawned_task_tab(&owner_tab);
+                            return;
                         }
                     }
                     KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
                         if let Some(row) = rows.get(*selected) {
                             self.stop_task_from_manager(&row.task_id);
-                            let remaining = self.task_manager_rows().len();
+                            let remaining = self.task_manager_total_rows();
+                            *selected = (*selected).min(remaining.saturating_sub(1));
+                        } else if let Some(sp) =
+                            selected.checked_sub(rows.len()).and_then(|i| spawned.get(i))
+                        {
+                            self.stop_spawned_task_from_manager(sp.pid);
+                            let remaining = self.task_manager_total_rows();
                             *selected = (*selected).min(remaining.saturating_sub(1));
                         }
                     }
@@ -7756,7 +8116,7 @@ impl App {
     fn handle_overlay_scroll(&mut self, up: bool) {
         let plugins_len = self.plugins.len();
         let task_manager_len = if matches!(self.overlay, Some(Overlay::TaskManager { .. })) {
-            self.task_manager_rows().len()
+            self.task_manager_total_rows()
         } else {
             0
         };
@@ -8026,6 +8386,13 @@ impl App {
             self.needs_draw = true;
         } else if let Some(task_id) = token.strip_prefix("@tm:kill:") {
             self.stop_task_from_manager(task_id);
+        } else if let Some(tab_id) = token.strip_prefix("@tm:spawned:open:") {
+            self.open_spawned_task_tab(tab_id);
+        } else if let Some(pid) = token
+            .strip_prefix("@tm:spawned:kill:")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.stop_spawned_task_from_manager(pid);
         } else if token == "@remote-del:confirm" {
             if let Some(Overlay::ConfirmDeleteRemote { remote_id, .. }) = self.overlay.take() {
                 self.remove_remote(&remote_id);
@@ -9524,6 +9891,12 @@ impl App {
             Some(Overlay::OrchNextGoal { orch_id, .. }) => self.orchestration_next_summary(orch_id),
             _ => String::new(),
         };
+        // Compute agent-started task rows once per draw and reuse them for both
+        // the Deployed Tasks overlay and the top-bar count.
+        let (spawned_rows_count, mut spawned_rows_for_overlay) = {
+            let rows = self.spawned_task_rows();
+            (rows.len(), Some(rows))
+        };
         let overlay_model = match &self.overlay {
             None => None,
             Some(Overlay::Help) => Some(OverlayModel::Help),
@@ -9812,10 +10185,13 @@ impl App {
             }
             Some(Overlay::TaskManager { selected }) => {
                 let rows = self.task_manager_rows();
-                let selected = (*selected).min(rows.len().saturating_sub(1));
+                let spawned = spawned_rows_for_overlay.take().unwrap_or_default();
+                let total = rows.len() + spawned.len();
+                let selected = (*selected).min(total.saturating_sub(1));
                 Some(OverlayModel::TaskManager(
                     konsol_ui::model::TaskManagerView {
                         rows,
+                        spawned,
                         selected,
                         stats_line: crate::sysmon::format_stats_line(&self.sys_stats),
                     },
@@ -10163,7 +10539,8 @@ impl App {
             .tasks
             .iter()
             .filter(|t| !t.status.is_terminal())
-            .count();
+            .count()
+            + spawned_rows_count;
         let toast = self.toasts.last().map(|t| (t.message.as_str(), t.tone));
 
         let toolbar = self.build_toolbar_view();
