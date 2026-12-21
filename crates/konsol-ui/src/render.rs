@@ -3,6 +3,7 @@
 
 use konsol_core::{
     AgentColor, Side, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry, TranscriptKind,
+    parse_hex_rgb,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -3000,13 +3001,15 @@ fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
         (3 + selected) as u16
     } else {
         match selected - preset_count {
-            0 => (3 + preset_count) as u16,     // custom hex
-            1 => (3 + preset_count + 1) as u16, // auto mode
-            2 => (3 + preset_count + 2) as u16, // system stats
-            3 => (3 + preset_count + 3) as u16, // usage button
-            4 => (3 + preset_count + 6) as u16, // MCP toggle
-            5 => (3 + preset_count + 7) as u16, // MCP port
-            _ => (3 + preset_count + 9) as u16, // plugins
+            0 => (3 + preset_count) as u16,      // custom hex
+            1 => (3 + preset_count + 1) as u16,  // navigation color
+            2 => (3 + preset_count + 2) as u16,  // general background
+            3 => (3 + preset_count + 3) as u16,  // auto mode
+            4 => (3 + preset_count + 4) as u16,  // system stats
+            5 => (3 + preset_count + 5) as u16,  // usage button
+            6 => (3 + preset_count + 8) as u16,  // MCP toggle
+            7 => (3 + preset_count + 9) as u16,  // MCP port
+            _ => (3 + preset_count + 11) as u16, // plugins
         }
     }
 }
@@ -4107,6 +4110,14 @@ fn render_overlay(
             custom_hex,
             custom_hex_cursor,
             editing_hex,
+            nav_color,
+            nav_hex,
+            nav_hex_cursor,
+            editing_nav_hex,
+            bg_color,
+            bg_hex,
+            bg_hex_cursor,
+            editing_bg_hex,
             mcp_enabled,
             mcp_host,
             mcp_port_input,
@@ -4140,7 +4151,7 @@ fn render_overlay(
                     Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                 ),
             ];
-            let editing_any = *editing_hex || *editing_port;
+            let editing_any = *editing_hex || *editing_nav_hex || *editing_bg_hex || *editing_port;
             for (i, &preset) in ThemeAccentPreset::ALL.iter().enumerate() {
                 let is_sel = *selected == i && !editing_any;
                 let is_active = ThemeAccentPreset::parse(accent) == Some(preset);
@@ -4176,7 +4187,7 @@ fn render_overlay(
                 ]));
             }
             let hex_idx = ThemeAccentPreset::ALL.len();
-            let hex_sel = (*selected == hex_idx && !*editing_port) || *editing_hex;
+            let hex_sel = (*selected == hex_idx && !editing_any) || *editing_hex;
             let hex_marker = if hex_sel { "▸ " } else { "  " };
             let mut hex_spans = vec![
                 Span::styled(hex_marker, Style::new().fg(theme.accent)),
@@ -4213,7 +4224,91 @@ fn render_overlay(
                 hex_spans.push(Span::styled(hex_display, Style::new().fg(theme.info)));
             }
             lines.push(Line::from(hex_spans));
-            let auto_idx = hex_idx + 1;
+            let nav_idx = hex_idx + 1;
+            let nav_sel = (*selected == nav_idx && !editing_any) || *editing_nav_hex;
+            let mut nav_spans = vec![
+                Span::styled(
+                    if nav_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "Navigation color: ",
+                    if nav_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+            ];
+            if *editing_nav_hex {
+                nav_spans.extend(input_spans(
+                    nav_hex,
+                    *nav_hex_cursor,
+                    16,
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.bright)
+                        .add_modifier(Modifier::BOLD),
+                    input_cursor_style(theme),
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                let swatch = parse_hex_rgb(nav_color)
+                    .map(|(r, g, b)| Color::Rgb(r, g, b))
+                    .unwrap_or(theme.surface);
+                nav_spans.push(Span::styled("██ ", Style::new().fg(swatch)));
+                nav_spans.push(Span::styled(
+                    format!("{nav_color}  (Enter to edit)"),
+                    Style::new().fg(theme.info),
+                ));
+            }
+            lines.push(Line::from(nav_spans));
+            let bg_idx = hex_idx + 2;
+            let bg_sel = (*selected == bg_idx && !editing_any) || *editing_bg_hex;
+            let mut bg_spans = vec![
+                Span::styled(
+                    if bg_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "General background: ",
+                    if bg_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+            ];
+            if *editing_bg_hex {
+                bg_spans.extend(input_spans(
+                    bg_hex,
+                    *bg_hex_cursor,
+                    16,
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.bright)
+                        .add_modifier(Modifier::BOLD),
+                    input_cursor_style(theme),
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                let swatch = parse_hex_rgb(bg_color)
+                    .map(|(r, g, b)| Color::Rgb(r, g, b))
+                    .unwrap_or(theme.bg);
+                bg_spans.push(Span::styled("██ ", Style::new().fg(swatch)));
+                bg_spans.push(Span::styled(
+                    format!("{bg_color}  (Enter to edit)"),
+                    Style::new().fg(theme.info),
+                ));
+            }
+            lines.push(Line::from(bg_spans));
+            let auto_idx = hex_idx + 3;
             let auto_sel = *selected == auto_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4321,7 +4416,7 @@ fn render_overlay(
                 Span::styled(srv_dot, Style::new().fg(srv_color)),
                 Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
             ]));
-            let mcp_toggle_idx = hex_idx + 4;
+            let mcp_toggle_idx = hex_idx + 6;
             let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4352,8 +4447,8 @@ fn render_overlay(
                     }),
                 ),
             ]));
-            let mcp_port_idx = hex_idx + 5;
-            let mcp_port_sel = (*selected == mcp_port_idx && !*editing_hex) || *editing_port;
+            let mcp_port_idx = hex_idx + 7;
+            let mcp_port_sel = (*selected == mcp_port_idx && !editing_any) || *editing_port;
             let mut port_spans = vec![
                 Span::styled(
                     if mcp_port_sel { "▸ " } else { "  " },
@@ -4391,7 +4486,7 @@ fn render_overlay(
             }
             lines.push(Line::from(port_spans));
             lines.push(Line::default());
-            let plug_idx = hex_idx + 6;
+            let plug_idx = hex_idx + 8;
             let plug_sel = *selected == plug_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -5151,7 +5246,8 @@ fn render_overlay(
                             Style::new().fg(theme.text)
                         };
                         let marker = if is_sel { "▸ " } else { "  " };
-                        let mut spans = vec![Span::styled(marker.to_string(), base.fg(theme.accent))];
+                        let mut spans =
+                            vec![Span::styled(marker.to_string(), base.fg(theme.accent))];
                         if title_w > 0 {
                             let ep = ellipsize(&row.endpoint, title_w);
                             let ep_w = str_width(&ep);
@@ -5867,44 +5963,58 @@ fn render_overlay(
                     "@settings:hex".into(),
                 ));
             }
-            // hex_row +1 Auto, +2 System stats, +3 Usage button, +4 blank,
-            // +5 MCP header, +6 toggle, +7 port, +8 blank, +9 plugins.
-            let auto_row = hex_row + 1;
+            let nav_row = hex_row + 1;
+            if let Some(y) = visible_y(nav_row) {
+                overlay_hits.push((
+                    Rect::new(padded.x, y, padded.width, 1),
+                    "@settings:nav-color".into(),
+                ));
+            }
+            let bg_row = hex_row + 2;
+            if let Some(y) = visible_y(bg_row) {
+                overlay_hits.push((
+                    Rect::new(padded.x, y, padded.width, 1),
+                    "@settings:bg-color".into(),
+                ));
+            }
+            // hex_row +3 Auto, +4 System stats, +5 Usage button, +6 blank,
+            // +7 MCP header, +8 toggle, +9 port, +10 blank, +11 plugins.
+            let auto_row = hex_row + 3;
             if let Some(y) = visible_y(auto_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:auto-mode".into(),
                 ));
             }
-            let system_row = hex_row + 2;
+            let system_row = hex_row + 4;
             if let Some(y) = visible_y(system_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:system-stats".into(),
                 ));
             }
-            let usage_row = hex_row + 3;
+            let usage_row = hex_row + 5;
             if let Some(y) = visible_y(usage_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:usage-button".into(),
                 ));
             }
-            let mcp_toggle_row = hex_row + 6;
+            let mcp_toggle_row = hex_row + 8;
             if let Some(y) = visible_y(mcp_toggle_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
-            let mcp_port_row = hex_row + 7;
+            let mcp_port_row = hex_row + 9;
             if let Some(y) = visible_y(mcp_port_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
-            let plug_row = hex_row + 9;
+            let plug_row = hex_row + 11;
             if let Some(y) = visible_y(plug_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),

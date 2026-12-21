@@ -136,6 +136,10 @@ impl App {
             self.cfg.ui.accent.clone()
         };
         let custom_hex_cursor = custom_hex.chars().count();
+        let nav_hex_input = self.cfg.ui.nav_color.clone();
+        let nav_hex_cursor = nav_hex_input.chars().count();
+        let bg_hex_input = self.cfg.ui.bg_color.clone();
+        let bg_hex_cursor = bg_hex_input.chars().count();
         let mcp_port_input = self.cfg.mcp.port.to_string();
         let mcp_port_cursor = mcp_port_input.chars().count();
         self.overlay = Some(Overlay::Settings {
@@ -143,6 +147,12 @@ impl App {
             custom_hex,
             custom_hex_cursor,
             editing_hex: false,
+            nav_hex_input,
+            nav_hex_cursor,
+            editing_nav_hex: false,
+            bg_hex_input,
+            bg_hex_cursor,
+            editing_bg_hex: false,
             mcp_port_input,
             mcp_port_cursor,
             editing_port: false,
@@ -160,14 +170,50 @@ impl App {
             return Err("Enter a valid #RRGGBB hex color (e.g. #FF8800)".to_string());
         };
         self.cfg.ui.accent = canonical.clone();
-        self.theme = konsol_ui::Theme::with_accent(&canonical);
-        #[cfg(not(test))]
-        if let Ok(path) = crate::config::Config::path()
-            && let Err(err) = self.cfg.save_to(&path)
-        {
-            tracing::warn!("failed to save theme accent to {}: {err:#}", path.display());
-        }
+        self.rebuild_theme();
+        self.persist_config();
         self.toast(format!("Theme accent set to {canonical}"), Tone::Success);
+        Ok(())
+    }
+
+    fn rebuild_theme(&mut self) {
+        self.theme = konsol_ui::Theme::with_colors(
+            &self.cfg.ui.accent,
+            &self.cfg.ui.nav_color,
+            &self.cfg.ui.bg_color,
+        );
+    }
+
+    fn parse_theme_hex(spec: &str) -> Result<String, String> {
+        let cleaned = spec.trim();
+        if let Some((r, g, b)) = parse_hex_rgb(cleaned) {
+            Ok(format!("#{r:02X}{g:02X}{b:02X}"))
+        } else {
+            Err("Enter a valid #RRGGBB hex color (e.g. #131822)".to_string())
+        }
+    }
+
+    pub fn apply_nav_color(&mut self, spec: &str) -> Result<(), String> {
+        let canonical = Self::parse_theme_hex(spec)?;
+        self.cfg.ui.nav_color = canonical.clone();
+        self.rebuild_theme();
+        self.persist_config();
+        self.toast(
+            format!("Navigation color set to {canonical}"),
+            Tone::Success,
+        );
+        Ok(())
+    }
+
+    pub fn apply_bg_color(&mut self, spec: &str) -> Result<(), String> {
+        let canonical = Self::parse_theme_hex(spec)?;
+        self.cfg.ui.bg_color = canonical.clone();
+        self.rebuild_theme();
+        self.persist_config();
+        self.toast(
+            format!("General background set to {canonical}"),
+            Tone::Success,
+        );
         Ok(())
     }
 

@@ -331,6 +331,12 @@ pub enum Overlay {
         custom_hex: String,
         custom_hex_cursor: usize,
         editing_hex: bool,
+        nav_hex_input: String,
+        nav_hex_cursor: usize,
+        editing_nav_hex: bool,
+        bg_hex_input: String,
+        bg_hex_cursor: usize,
+        editing_bg_hex: bool,
         mcp_port_input: String,
         mcp_port_cursor: usize,
         editing_port: bool,
@@ -553,6 +559,8 @@ enum OverlayAction {
     RefreshPlugins,
     OpenPluginsFromSettings,
     ApplyAccent(String),
+    ApplyNavColor(String),
+    ApplyBgColor(String),
     ToggleMcpServer,
     ApplyMcpPort(u16),
     ToggleAutoMode,
@@ -707,7 +715,7 @@ impl App {
     ) -> Self {
         let left_width = cfg.ui.left_width.clamp(16, 44);
         let right_width = cfg.ui.right_width.clamp(16, 44);
-        let theme = Theme::with_accent(&cfg.ui.accent);
+        let theme = Theme::with_colors(&cfg.ui.accent, &cfg.ui.nav_color, &cfg.ui.bg_color);
         let auto_mode_flag = Arc::new(AtomicBool::new(cfg.auto_mode));
         Self {
             cfg,
@@ -4600,9 +4608,11 @@ impl App {
                 let Some(root_pid) = tab.root_pid else {
                     continue;
                 };
-                if let Some(depth) =
-                    crate::sysmon::depth_from_root(&self.sys_stats.processes, root_pid, listener.pid)
-                {
+                if let Some(depth) = crate::sysmon::depth_from_root(
+                    &self.sys_stats.processes,
+                    root_pid,
+                    listener.pid,
+                ) {
                     if depth == 0 && tab.is_agent_tab {
                         continue;
                     }
@@ -4659,8 +4669,7 @@ impl App {
                     ("-".to_string(), "-".to_string())
                 };
                 let cmd_str = proc_sample.map(|p| p.command.as_str()).unwrap_or("");
-                let short_cmd =
-                    crate::sysmon::short_service_label(cmd_str, &listener.process_name);
+                let short_cmd = crate::sysmon::short_service_label(cmd_str, &listener.process_name);
                 let detail = if short_cmd.is_empty() {
                     tab.owner_label.clone()
                 } else {
@@ -4680,7 +4689,11 @@ impl App {
                 (listener.port, tab.owner_label.clone(), pid, row)
             })
             .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        entries.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         entries.into_iter().map(|(_, _, _, row)| row).collect()
     }
 
@@ -5487,6 +5500,12 @@ impl App {
                 custom_hex,
                 custom_hex_cursor,
                 editing_hex,
+                nav_hex_input,
+                nav_hex_cursor,
+                editing_nav_hex,
+                bg_hex_input,
+                bg_hex_cursor,
+                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -5499,6 +5518,20 @@ impl App {
                         .filter(|c| *c == '#' || c.is_ascii_hexdigit())
                         .collect();
                     text_input::insert_str(custom_hex, custom_hex_cursor, &cleaned, 7);
+                    *error = None;
+                } else if *editing_nav_hex {
+                    let cleaned: String = clean_single_line(text)
+                        .chars()
+                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
+                        .collect();
+                    text_input::insert_str(nav_hex_input, nav_hex_cursor, &cleaned, 7);
+                    *error = None;
+                } else if *editing_bg_hex {
+                    let cleaned: String = clean_single_line(text)
+                        .chars()
+                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
+                        .collect();
+                    text_input::insert_str(bg_hex_input, bg_hex_cursor, &cleaned, 7);
                     *error = None;
                 } else if *editing_port {
                     let cleaned: String = clean_single_line(text)
@@ -6477,6 +6510,12 @@ impl App {
                 custom_hex,
                 custom_hex_cursor,
                 editing_hex,
+                nav_hex_input,
+                nav_hex_cursor,
+                editing_nav_hex,
+                bg_hex_input,
+                bg_hex_cursor,
+                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -6484,12 +6523,14 @@ impl App {
             } => {
                 let preset_count = ThemeAccentPreset::ALL.len();
                 let hex_idx = preset_count;
-                let auto_idx = preset_count + 1;
-                let system_idx = preset_count + 2;
-                let usage_idx = preset_count + 3;
-                let mcp_toggle_idx = preset_count + 4;
-                let mcp_port_idx = preset_count + 5;
-                let plugins_idx = preset_count + 6;
+                let nav_idx = preset_count + 1;
+                let bg_idx = preset_count + 2;
+                let auto_idx = preset_count + 3;
+                let system_idx = preset_count + 4;
+                let usage_idx = preset_count + 5;
+                let mcp_toggle_idx = preset_count + 6;
+                let mcp_port_idx = preset_count + 7;
+                let plugins_idx = preset_count + 8;
                 if *editing_hex {
                     match key.code {
                         KeyCode::Esc => {
@@ -6518,6 +6559,70 @@ impl App {
                         }
                         KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
                             text_input::insert_char(custom_hex, custom_hex_cursor, c, 7);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else if *editing_nav_hex {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *editing_nav_hex = false;
+                            *error = None;
+                        }
+                        KeyCode::Backspace => {
+                            text_input::backspace(nav_hex_input, nav_hex_cursor);
+                            *error = None;
+                        }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, nav_hex_input, nav_hex_cursor);
+                        }
+                        KeyCode::Enter => {
+                            if konsol_core::parse_hex_rgb(nav_hex_input).is_some() {
+                                *editing_nav_hex = false;
+                                *error = None;
+                                action = Some(OverlayAction::ApplyNavColor(nav_hex_input.clone()));
+                            } else {
+                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
+                            }
+                        }
+                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
+                            text_input::insert_char(nav_hex_input, nav_hex_cursor, c, 7);
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                } else if *editing_bg_hex {
+                    match key.code {
+                        KeyCode::Esc => {
+                            *editing_bg_hex = false;
+                            *error = None;
+                        }
+                        KeyCode::Backspace => {
+                            text_input::backspace(bg_hex_input, bg_hex_cursor);
+                            *error = None;
+                        }
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::Delete => {
+                            text_input::apply_nav(key.code, bg_hex_input, bg_hex_cursor);
+                        }
+                        KeyCode::Enter => {
+                            if konsol_core::parse_hex_rgb(bg_hex_input).is_some() {
+                                *editing_bg_hex = false;
+                                *error = None;
+                                action = Some(OverlayAction::ApplyBgColor(bg_hex_input.clone()));
+                            } else {
+                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
+                            }
+                        }
+                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
+                            text_input::insert_char(bg_hex_input, bg_hex_cursor, c, 7);
                             *error = None;
                         }
                         _ => {}
@@ -6596,6 +6701,20 @@ impl App {
                                     custom_hex.push('#');
                                 }
                                 *custom_hex_cursor = custom_hex.chars().count();
+                                *error = None;
+                            } else if *selected == nav_idx {
+                                *editing_nav_hex = true;
+                                if nav_hex_input.is_empty() {
+                                    nav_hex_input.push('#');
+                                }
+                                *nav_hex_cursor = nav_hex_input.chars().count();
+                                *error = None;
+                            } else if *selected == bg_idx {
+                                *editing_bg_hex = true;
+                                if bg_hex_input.is_empty() {
+                                    bg_hex_input.push('#');
+                                }
+                                *bg_hex_cursor = bg_hex_input.chars().count();
                                 *error = None;
                             } else if *selected == auto_idx {
                                 *error = None;
@@ -6877,8 +6996,9 @@ impl App {
                             let _ = self.activate_nav_pseudo(&target);
                             self.needs_draw = true;
                             return;
-                        } else if let Some(sp) =
-                            selected.checked_sub(rows.len()).and_then(|i| spawned.get(i))
+                        } else if let Some(sp) = selected
+                            .checked_sub(rows.len())
+                            .and_then(|i| spawned.get(i))
                         {
                             let owner_tab = sp.owner_tab_id.clone();
                             self.open_spawned_task_tab(&owner_tab);
@@ -6890,8 +7010,9 @@ impl App {
                             self.stop_task_from_manager(&row.task_id);
                             let remaining = self.task_manager_total_rows();
                             *selected = (*selected).min(remaining.saturating_sub(1));
-                        } else if let Some(sp) =
-                            selected.checked_sub(rows.len()).and_then(|i| spawned.get(i))
+                        } else if let Some(sp) = selected
+                            .checked_sub(rows.len())
+                            .and_then(|i| spawned.get(i))
                         {
                             self.stop_spawned_task_from_manager(sp.pid);
                             let remaining = self.task_manager_total_rows();
@@ -7273,6 +7394,8 @@ impl App {
                 | Some(OverlayAction::InstallPlugin(_))
                 | Some(OverlayAction::RefreshPlugins)
                 | Some(OverlayAction::ApplyAccent(_))
+                | Some(OverlayAction::ApplyNavColor(_))
+                | Some(OverlayAction::ApplyBgColor(_))
                 | Some(OverlayAction::ToggleMcpServer)
                 | Some(OverlayAction::ApplyMcpPort(_))
                 | Some(OverlayAction::ToggleAutoMode)
@@ -7434,6 +7557,20 @@ impl App {
                     *error = Some(err);
                 }
             }
+            Some(OverlayAction::ApplyNavColor(spec)) => {
+                if let Err(err) = self.apply_nav_color(&spec)
+                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
+                {
+                    *error = Some(err);
+                }
+            }
+            Some(OverlayAction::ApplyBgColor(spec)) => {
+                if let Err(err) = self.apply_bg_color(&spec)
+                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
+                {
+                    *error = Some(err);
+                }
+            }
             Some(OverlayAction::ToggleMcpServer) => {
                 let next_enabled = !self.cfg.mcp.enabled;
                 let port = self.cfg.mcp.port;
@@ -7454,7 +7591,7 @@ impl App {
                 let next = !self.cfg.auto_mode;
                 self.apply_auto_mode(next);
                 if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
-                    *selected = ThemeAccentPreset::ALL.len() + 1;
+                    *selected = ThemeAccentPreset::ALL.len() + 3;
                 }
             }
             Some(OverlayAction::ToggleSystemStats) => {
@@ -8197,10 +8334,12 @@ impl App {
             Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 ..
-            } if !*editing_hex && !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 6;
+            } if !*editing_hex && !*editing_nav_hex && !*editing_bg_hex && !*editing_port => {
+                let max_idx = ThemeAccentPreset::ALL.len() + 8;
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -8554,6 +8693,8 @@ impl App {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 error,
                 ..
@@ -8561,6 +8702,8 @@ impl App {
             {
                 *selected = idx;
                 *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
@@ -8569,6 +8712,8 @@ impl App {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 custom_hex,
                 custom_hex_cursor,
@@ -8578,6 +8723,8 @@ impl App {
             {
                 *selected = ThemeAccentPreset::ALL.len();
                 *editing_hex = true;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = false;
                 if custom_hex.is_empty() {
                     custom_hex.push('#');
@@ -8585,17 +8732,69 @@ impl App {
                 *custom_hex_cursor = custom_hex.chars().count();
                 *error = None;
             }
-        } else if token == "@settings:system-stats" {
+        } else if token == "@settings:nav-color" {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
+                nav_hex_input,
+                nav_hex_cursor,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 1;
+                *editing_hex = false;
+                *editing_nav_hex = true;
+                *editing_bg_hex = false;
+                *editing_port = false;
+                if nav_hex_input.is_empty() {
+                    nav_hex_input.push('#');
+                }
+                *nav_hex_cursor = nav_hex_input.chars().count();
+                *error = None;
+            }
+        } else if token == "@settings:bg-color" {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
+                editing_port,
+                bg_hex_input,
+                bg_hex_cursor,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
                 *selected = ThemeAccentPreset::ALL.len() + 2;
                 *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = true;
+                *editing_port = false;
+                if bg_hex_input.is_empty() {
+                    bg_hex_input.push('#');
+                }
+                *bg_hex_cursor = bg_hex_input.chars().count();
+                *error = None;
+            }
+        } else if token == "@settings:system-stats" {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 4;
+                *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
@@ -8604,13 +8803,17 @@ impl App {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 3;
+                *selected = ThemeAccentPreset::ALL.len() + 5;
                 *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
@@ -8621,13 +8824,17 @@ impl App {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 4;
+                *selected = ThemeAccentPreset::ALL.len() + 6;
                 *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
@@ -8641,13 +8848,17 @@ impl App {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 1;
+                *selected = ThemeAccentPreset::ALL.len() + 3;
                 *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
@@ -8656,6 +8867,8 @@ impl App {
             if let Some(Overlay::Settings {
                 selected,
                 editing_hex,
+                editing_nav_hex,
+                editing_bg_hex,
                 editing_port,
                 mcp_port_input,
                 mcp_port_cursor,
@@ -8663,8 +8876,10 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 5;
+                *selected = ThemeAccentPreset::ALL.len() + 7;
                 *editing_hex = false;
+                *editing_nav_hex = false;
+                *editing_bg_hex = false;
                 *editing_port = true;
                 *mcp_port_cursor = mcp_port_input.chars().count();
                 *error = None;
@@ -10110,6 +10325,12 @@ impl App {
                 custom_hex,
                 custom_hex_cursor,
                 editing_hex,
+                nav_hex_input,
+                nav_hex_cursor,
+                editing_nav_hex,
+                bg_hex_input,
+                bg_hex_cursor,
+                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -10121,6 +10342,14 @@ impl App {
                 custom_hex: custom_hex.as_str(),
                 custom_hex_cursor: *custom_hex_cursor,
                 editing_hex: *editing_hex,
+                nav_color: self.cfg.ui.nav_color.as_str(),
+                nav_hex: nav_hex_input.as_str(),
+                nav_hex_cursor: *nav_hex_cursor,
+                editing_nav_hex: *editing_nav_hex,
+                bg_color: self.cfg.ui.bg_color.as_str(),
+                bg_hex: bg_hex_input.as_str(),
+                bg_hex_cursor: *bg_hex_cursor,
+                editing_bg_hex: *editing_bg_hex,
                 mcp_enabled: self.cfg.mcp.enabled,
                 mcp_host: self.cfg.mcp.host.as_str(),
                 mcp_port_input: mcp_port_input.as_str(),

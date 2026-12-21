@@ -131,6 +131,11 @@ pub struct UiConfig {
     /// (preset name like "blue", "cyan", "orange", "purple", "green", "rose",
     /// "amber", "mono", or a custom `#RRGGBB` hex string).
     pub accent: String,
+    /// Navigation / chrome background color (`#RRGGBB`): top bar, footer and
+    /// sidebar panels (defaults to the built-in dark slate `#131822`).
+    pub nav_color: String,
+    /// General app + terminal background color (`#RRGGBB`, defaults to `#0D1017`).
+    pub bg_color: String,
     /// Show total CPU / RAM / GPU usage and per-task process stats.
     #[serde(default = "default_show_system_stats")]
     pub show_system_stats: bool,
@@ -156,6 +161,8 @@ impl Default for UiConfig {
             close_shell_on_exit: true,
             close_task_tabs_on_exit: false,
             accent: "blue".to_string(),
+            nav_color: "#131822".to_string(),
+            bg_color: "#0D1017".to_string(),
             show_system_stats: true,
             show_usage_button: true,
         }

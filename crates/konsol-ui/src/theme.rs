@@ -1,6 +1,6 @@
 //! Colour palette for the Konsol TUI.
 
-use konsol_core::{Tone, resolve_accent_rgb};
+use konsol_core::{Tone, parse_hex_rgb, resolve_accent_rgb};
 use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Debug, Clone)]
@@ -39,17 +39,28 @@ impl Theme {
     }
 
     pub fn with_accent(accent_spec: &str) -> Self {
+        Self::with_colors(accent_spec, "#131822", "#0D1017")
+    }
+
+    /// Build the palette with configurable accent, navigation/chrome background
+    /// (`nav_spec`) and general/terminal background (`bg_spec`).
+    pub fn with_colors(accent_spec: &str, nav_spec: &str, bg_spec: &str) -> Self {
         let (r, g, b) = resolve_accent_rgb(accent_spec);
         let accent = Color::Rgb(r, g, b);
         let accent_soft = Color::Rgb(r / 2, g / 2, b / 2);
-        // Subtle selection background blending ~24% accent over dark surface (19, 24, 34).
+        let (nr, ng, nb) = parse_hex_rgb(nav_spec).unwrap_or((19, 24, 34));
+        let (br, bg_g, bb) = parse_hex_rgb(bg_spec).unwrap_or((13, 16, 23));
+        // Subtle selection background blending ~24% accent over the nav surface.
         let blend =
             |base: u8, top: u8| -> u8 { ((base as u16 * 76 + top as u16 * 24) / 100) as u8 };
-        let selection_bg = Color::Rgb(blend(19, r), blend(24, g), blend(34, b));
+        let selection_bg = Color::Rgb(blend(nr, r), blend(ng, g), blend(nb, b));
+        // Slightly lifted navigation surface for chips/buttons (matches the
+        // built-in #131822 -> #1C2331 relationship at 5% white blend).
+        let lift = |v: u8| -> u8 { ((v as u16 * 95 + 255 * 5) / 100) as u8 };
         Self {
-            bg: Color::Rgb(13, 16, 23),
-            surface: Color::Rgb(19, 24, 34),
-            surface_alt: Color::Rgb(28, 35, 49),
+            bg: Color::Rgb(br, bg_g, bb),
+            surface: Color::Rgb(nr, ng, nb),
+            surface_alt: Color::Rgb(lift(nr), lift(ng), lift(nb)),
             border: Color::Rgb(48, 60, 80),
             border_focus: accent,
             text: Color::Rgb(214, 222, 235),
@@ -65,7 +76,7 @@ impl Theme {
             purple: Color::Rgb(187, 154, 247),
             selection_bg,
             selection_fg: Color::Rgb(240, 244, 251),
-            terminal_bg: Color::Rgb(13, 16, 23),
+            terminal_bg: Color::Rgb(br, bg_g, bb),
             terminal_fg: Color::Rgb(214, 222, 235),
         }
     }

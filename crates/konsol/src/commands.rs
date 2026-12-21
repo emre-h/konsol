@@ -1713,8 +1713,10 @@ impl App {
                                     if last_trust_send
                                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
                                     {
-                                        let input =
-                                            folder_trust_confirm_input(&screen, auto_trust_attempts);
+                                        let input = folder_trust_confirm_input(
+                                            &screen,
+                                            auto_trust_attempts,
+                                        );
                                         if handle.write(&input).is_ok() {
                                             auto_trusted = true;
                                         }
@@ -3781,9 +3783,9 @@ fn parse_menu_option(line: &str) -> Option<(u32, bool, String)> {
 }
 
 fn screen_has_confirm_affordance(low: &str) -> bool {
-    low.lines().any(|line| {
-        menu_line_is_focused(line) || parse_menu_option(line).is_some()
-    }) || low.contains("[y/n]")
+    low.lines()
+        .any(|line| menu_line_is_focused(line) || parse_menu_option(line).is_some())
+        || low.contains("[y/n]")
         || low.contains("(y/n)")
         || low.contains("[yes/no]")
         || low.contains("(yes/no)")
@@ -3868,10 +3870,7 @@ pub(crate) fn is_folder_trust_screen(screen: &str) -> bool {
 /// is currently on a negative choice.
 pub(crate) fn folder_trust_confirm_input(screen: &str, attempt: usize) -> Vec<u8> {
     let low = recent_screen_lower(screen);
-    let options: Vec<(u32, bool, String)> = low
-        .lines()
-        .filter_map(parse_menu_option)
-        .collect();
+    let options: Vec<(u32, bool, String)> = low.lines().filter_map(parse_menu_option).collect();
     let has_numbered = !options.is_empty();
     let is_yn = !has_numbered
         && (low.contains("[y/n]")
@@ -9871,6 +9870,80 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn settings_navigation_and_general_background_colors_apply() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(Config::default(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        h.app.open_settings();
+        h.app.draw(&mut terminal).unwrap();
+
+        let click_token = |h: &mut Harness, token: &str| {
+            let rect = h
+                .app
+                .hits
+                .overlay_hits
+                .iter()
+                .find(|(_, tok)| tok == token)
+                .map(|(r, _)| *r)
+                .unwrap_or_else(|| panic!("missing settings row {token}"));
+            h.app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 2,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let replace_hex = |h: &mut Harness, value: &str| {
+            for _ in 0..8 {
+                h.app.handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::Backspace,
+                    KeyModifiers::NONE,
+                )));
+            }
+            for ch in value.chars() {
+                h.app.handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )));
+            }
+            h.app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+        };
+
+        click_token(&mut h, "@settings:nav-color");
+        replace_hex(&mut h, "112233");
+        assert_eq!(h.app.cfg.ui.nav_color, "#112233");
+        assert_eq!(h.app.theme.surface, Color::Rgb(0x11, 0x22, 0x33));
+
+        h.app.draw(&mut terminal).unwrap();
+        click_token(&mut h, "@settings:bg-color");
+        replace_hex(&mut h, "#202020");
+        assert_eq!(h.app.cfg.ui.bg_color, "#202020");
+        assert_eq!(h.app.theme.bg, Color::Rgb(0x20, 0x20, 0x20));
+        assert_eq!(h.app.theme.terminal_bg, Color::Rgb(0x20, 0x20, 0x20));
+
+        // Invalid hex keeps the existing colors and shows an error.
+        h.app.draw(&mut terminal).unwrap();
+        click_token(&mut h, "@settings:bg-color");
+        replace_hex(&mut h, "ZZZ");
+        assert_eq!(h.app.cfg.ui.bg_color, "#202020");
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::Settings { error: Some(_), .. })
+        ));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn settings_auto_mode_row_toggles_and_defaults_to_on() {
         use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         use ratatui::Terminal;
@@ -12824,7 +12897,7 @@ for line in sys.stdin:
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         h.app.open_settings();
         if let Some(Overlay::Settings { selected, .. }) = h.app.overlay.as_mut() {
-            *selected = konsol_core::ThemeAccentPreset::ALL.len() + 6;
+            *selected = konsol_core::ThemeAccentPreset::ALL.len() + 8;
         }
         h.app.draw(&mut terminal).unwrap();
         let text: String = {
@@ -13637,10 +13710,7 @@ for line in sys.stdin:
                 .read_line(&mut worker_line)
                 .expect("read worker pid");
         }
-        let worker_pid: u32 = worker_line
-            .trim()
-            .parse()
-            .expect("worker pid is numeric");
+        let worker_pid: u32 = worker_line.trim().parse().expect("worker pid is numeric");
         let unrelated_pid = server_pid + 600_000;
 
         // Wire process tree + listening ports:
@@ -13717,11 +13787,23 @@ for line in sys.stdin:
         };
 
         let spawned = h.app.spawned_task_rows();
-        assert_eq!(spawned.len(), 1, "only agent's child localhost:3000 should appear: {spawned:?}");
+        assert_eq!(
+            spawned.len(),
+            1,
+            "only agent's child localhost:3000 should appear: {spawned:?}"
+        );
         assert_eq!(spawned[0].pid, server_pid);
         assert_eq!(spawned[0].endpoint, "localhost:3000");
-        assert!(spawned[0].detail.contains("next dev"), "{}", spawned[0].detail);
-        assert!(spawned[0].detail.contains("Frontend Agent"), "{}", spawned[0].detail);
+        assert!(
+            spawned[0].detail.contains("next dev"),
+            "{}",
+            spawned[0].detail
+        );
+        assert!(
+            spawned[0].detail.contains("Frontend Agent"),
+            "{}",
+            spawned[0].detail
+        );
 
         let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
         let screen_text = |terminal: &Terminal<TestBackend>| -> String {
@@ -13752,15 +13834,22 @@ for line in sys.stdin:
         assert!(text.contains("Frontend Agent"), "{text}");
         assert!(text.contains("localhost:3000"), "{text}");
         assert!(text.contains("next dev"), "{text}");
-        assert!(!text.contains("5432"), "unrelated port must not be shown: {text}");
-        assert!(!text.contains("49374"), "agent own socket must not be shown: {text}");
+        assert!(
+            !text.contains("5432"),
+            "unrelated port must not be shown: {text}"
+        );
+        assert!(
+            !text.contains("49374"),
+            "agent own socket must not be shown: {text}"
+        );
 
         // Arrow down selects the spawned row; Enter jumps to its owning tab.
-        h.app.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Down,
-            KeyModifiers::NONE,
-        )));
-        assert!(matches!(h.app.overlay, Some(Overlay::TaskManager { selected: 1 })));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(matches!(
+            h.app.overlay,
+            Some(Overlay::TaskManager { selected: 1 })
+        ));
         h.app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -13790,7 +13879,10 @@ for line in sys.stdin:
             "stopped spawned service removed immediately"
         );
         assert!(
-            h.app.tabs.iter().any(|t| t.id == task_tab && t.terminal.is_alive()),
+            h.app
+                .tabs
+                .iter()
+                .any(|t| t.id == task_tab && t.terminal.is_alive()),
             "stopping spawned service must keep parent agent tab alive"
         );
         // Reap the killed dummy sleep child so no zombie remains.
@@ -13815,7 +13907,9 @@ for line in sys.stdin:
         assert!(is_folder_trust_screen(
             "Trust folder (/home/user/proj)\n● 1. Trust folder\n  2. Trust parent folder\n  3. Don't trust"
         ));
-        assert!(!is_folder_trust_screen("Select login method to authenticate"));
+        assert!(!is_folder_trust_screen(
+            "Select login method to authenticate"
+        ));
         // Plain prose mentioning trust must not trigger keystroke injection.
         assert!(!is_folder_trust_screen(
             "The README says: do you trust the authors of this repo?\nThanks for reading."
