@@ -544,10 +544,16 @@ fn render_toolbar(
     }
     buf.set_style(area, Style::new().bg(theme.bg).fg(theme.text));
 
-    // Right-aligned "✎" edit-mode toggle (far right) + "+ Action" chip to its left.
+    // Far-right Usage button (default visible; hideable from Settings), then
+    // the "✎" edit-mode toggle and "+ Action" chip to its left.
+    let usage_label = " Usage ";
+    let usage_w = str_width(usage_label) as u16;
+    let usage_x = area.right().saturating_sub(usage_w + 1);
+    let usage_visible = toolbar.show_usage && usage_w > 0 && usage_x > area.x + 8;
+    let right_edge = if usage_visible { usage_x } else { area.right() };
     let edit_label = " ✎ ";
     let edit_w = str_width(edit_label) as u16;
-    let edit_x = area.right().saturating_sub(edit_w + 1);
+    let edit_x = right_edge.saturating_sub(edit_w + 1);
     let add_label = if toolbar.buttons.is_empty() {
         " + Add Action "
     } else {
@@ -561,10 +567,31 @@ fn render_toolbar(
         add_x
     } else if edit_visible {
         edit_x
+    } else if usage_visible {
+        usage_x
     } else {
         area.right()
     };
     let limit_x = controls_x.saturating_sub(1);
+    if usage_visible {
+        let usage_y = area.y + area.height / 2;
+        let usage_rect = Rect::new(usage_x, usage_y, usage_w, 1);
+        buf.set_style(
+            usage_rect,
+            Style::new().bg(theme.surface_alt).fg(theme.info),
+        );
+        buf.set_line(
+            usage_x,
+            usage_y,
+            &Line::from(Span::styled(
+                usage_label,
+                Style::new().fg(theme.info).add_modifier(Modifier::BOLD),
+            )),
+            usage_w,
+        );
+        hits.toolbar_hits
+            .push((usage_rect, "@tb:usage".to_string()));
+    }
     if edit_visible {
         let edit_y = area.y + area.height / 2;
         let edit_rect = Rect::new(edit_x, edit_y, edit_w, 1);
@@ -2976,9 +3003,10 @@ fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
             0 => (3 + preset_count) as u16,     // custom hex
             1 => (3 + preset_count + 1) as u16, // auto mode
             2 => (3 + preset_count + 2) as u16, // system stats
-            3 => (3 + preset_count + 5) as u16, // MCP toggle
-            4 => (3 + preset_count + 6) as u16, // MCP port
-            _ => (3 + preset_count + 8) as u16, // plugins
+            3 => (3 + preset_count + 3) as u16, // usage button
+            4 => (3 + preset_count + 6) as u16, // MCP toggle
+            5 => (3 + preset_count + 7) as u16, // MCP port
+            _ => (3 + preset_count + 9) as u16, // plugins
         }
     }
 }
@@ -4009,6 +4037,7 @@ fn render_overlay(
             mcp_active_url,
             auto_mode,
             show_system_stats,
+            show_usage_button,
             selected,
             plugins_installed,
             plugins_total,
@@ -4168,6 +4197,39 @@ fn render_overlay(
                         .add_modifier(Modifier::BOLD),
                 ),
             ]));
+            let usage_idx = system_idx + 1;
+            let usage_sel = *selected == usage_idx && !editing_any;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if usage_sel { "▸ " } else { "  " },
+                    Style::new().fg(theme.accent),
+                ),
+                Span::styled(
+                    "Usage button: ",
+                    if usage_sel {
+                        Style::new()
+                            .bg(theme.selection_bg)
+                            .fg(theme.selection_fg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(theme.muted)
+                    },
+                ),
+                Span::styled(
+                    if *show_usage_button {
+                        "[x] ON  — show Usage at the far right of the Action Ribbon"
+                    } else {
+                        "[ ] OFF — hide Usage button from the Action Ribbon"
+                    },
+                    Style::new()
+                        .fg(if *show_usage_button {
+                            theme.success
+                        } else {
+                            theme.warning
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
             lines.push(Line::default());
             let (srv_dot, srv_status, srv_color) = match mcp_active_url {
                 Some(url) => ("● ", url.to_string(), theme.success),
@@ -4181,7 +4243,7 @@ fn render_overlay(
                 Span::styled(srv_dot, Style::new().fg(srv_color)),
                 Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
             ]));
-            let mcp_toggle_idx = hex_idx + 3;
+            let mcp_toggle_idx = hex_idx + 4;
             let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4212,7 +4274,7 @@ fn render_overlay(
                     }),
                 ),
             ]));
-            let mcp_port_idx = hex_idx + 4;
+            let mcp_port_idx = hex_idx + 5;
             let mcp_port_sel = (*selected == mcp_port_idx && !*editing_hex) || *editing_port;
             let mut port_spans = vec![
                 Span::styled(
@@ -4251,7 +4313,7 @@ fn render_overlay(
             }
             lines.push(Line::from(port_spans));
             lines.push(Line::default());
-            let plug_idx = hex_idx + 5;
+            let plug_idx = hex_idx + 6;
             let plug_sel = *selected == plug_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4789,6 +4851,125 @@ fn render_overlay(
             ];
             ("Action Ribbon Info", 84, lines)
         }
+        OverlayModel::Usage(view) => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            let header = if view.loading {
+                "Refreshing usage limits...".to_string()
+            } else if !view.updated_at.is_empty() {
+                format!("Updated {}  ·  press r to refresh", view.updated_at)
+            } else {
+                "Press r to refresh".to_string()
+            };
+            lines.push(plain_line(
+                header,
+                Style::new().fg(if view.loading { theme.info } else { theme.dim }),
+            ));
+            lines.push(Line::default());
+            if view.agents.is_empty() {
+                lines.push(plain_line(
+                    "No installed agent presets found.",
+                    Style::new().fg(theme.muted).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::default());
+                lines.push(plain_line(
+                    "Install an agent CLI (claude, codex, opencode, antigravity) and refresh.",
+                    Style::new().fg(theme.dim),
+                ));
+            } else {
+                for (i, agent) in view.agents.iter().enumerate() {
+                    if i > 0 {
+                        lines.push(Line::default());
+                    }
+                    let mut head = vec![
+                        Span::styled(
+                            "▍ ",
+                            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            agent.name.clone(),
+                            Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if !agent.subtitle.trim().is_empty() {
+                        head.push(Span::styled(
+                            format!("  ·  {}", agent.subtitle),
+                            Style::new().fg(theme.muted),
+                        ));
+                    }
+                    lines.push(Line::from(head));
+                    for w in &agent.windows {
+                        let pct = w.percent.max(0.0);
+                        let clamped = pct.clamp(0.0, 100.0);
+                        let color = if pct >= 90.0 {
+                            theme.danger
+                        } else if pct >= 70.0 {
+                            theme.warning
+                        } else {
+                            theme.success
+                        };
+                        let bar_w = 18usize;
+                        let filled = ((clamped / 100.0) * bar_w as f32)
+                            .round()
+                            .clamp(0.0, bar_w as f32) as usize;
+                        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+                        let mut spans = vec![
+                            Span::styled(
+                                format!("  {:<16} ", ellipsize(&w.label, 16)),
+                                Style::new().fg(theme.text),
+                            ),
+                            Span::styled(bar, Style::new().fg(color)),
+                            Span::styled(
+                                format!(" {:>3.0}%", pct),
+                                Style::new().fg(color).add_modifier(Modifier::BOLD),
+                            ),
+                        ];
+                        if !w.reset.is_empty() {
+                            spans.push(Span::styled(
+                                format!("  {}", w.reset),
+                                Style::new().fg(theme.muted),
+                            ));
+                        }
+                        lines.push(Line::from(spans));
+                        if let Some(detail) = &w.detail {
+                            for line in wrap_plain(detail, 76) {
+                                lines.push(plain_line(
+                                    format!("     {line}"),
+                                    Style::new().fg(theme.dim),
+                                ));
+                            }
+                        }
+                    }
+                    for note in &agent.notes {
+                        for line in wrap_plain(note, 78) {
+                            lines.push(plain_line(
+                                format!("   {line}"),
+                                Style::new().fg(theme.info),
+                            ));
+                        }
+                    }
+                    if let Some(err) = &agent.error {
+                        for line in wrap_plain(err, 78) {
+                            lines.push(plain_line(
+                                format!("   ! {line}"),
+                                Style::new().fg(theme.danger),
+                            ));
+                        }
+                    }
+                    if !agent.updated.is_empty() {
+                        lines.push(plain_line(
+                            format!("   updated {}", agent.updated),
+                            Style::new().fg(theme.dim),
+                        ));
+                    }
+                }
+            }
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "↑↓/scroll · r refresh · Esc close",
+                Style::new().fg(theme.dim),
+            ));
+            ("Agent Usage Limits", 88, lines)
+        }
         OverlayModel::TaskManager(view) => {
             let mut lines = vec![
                 if view.stats_line.is_empty() {
@@ -5198,7 +5379,7 @@ fn render_overlay(
     }
     let padded = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height);
     let scroll_y = match overlay {
-        OverlayModel::Help | OverlayModel::McpInfo { .. } => {
+        OverlayModel::Help | OverlayModel::McpInfo { .. } | OverlayModel::Usage(_) => {
             let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
             overlay_scroll.min(max_scroll)
         }
@@ -5528,8 +5709,8 @@ fn render_overlay(
                     "@settings:hex".into(),
                 ));
             }
-            // hex_row +1 Auto, +2 System stats, +3 blank, +4 MCP header,
-            // +5 toggle, +6 port, +7 blank, +8 plugins.
+            // hex_row +1 Auto, +2 System stats, +3 Usage button, +4 blank,
+            // +5 MCP header, +6 toggle, +7 port, +8 blank, +9 plugins.
             let auto_row = hex_row + 1;
             if let Some(y) = visible_y(auto_row) {
                 overlay_hits.push((
@@ -5544,21 +5725,28 @@ fn render_overlay(
                     "@settings:system-stats".into(),
                 ));
             }
-            let mcp_toggle_row = hex_row + 5;
+            let usage_row = hex_row + 3;
+            if let Some(y) = visible_y(usage_row) {
+                overlay_hits.push((
+                    Rect::new(padded.x, y, padded.width, 1),
+                    "@settings:usage-button".into(),
+                ));
+            }
+            let mcp_toggle_row = hex_row + 6;
             if let Some(y) = visible_y(mcp_toggle_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
-            let mcp_port_row = hex_row + 6;
+            let mcp_port_row = hex_row + 7;
             if let Some(y) = visible_y(mcp_port_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
-            let plug_row = hex_row + 8;
+            let plug_row = hex_row + 9;
             if let Some(y) = visible_y(plug_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),

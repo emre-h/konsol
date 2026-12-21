@@ -12644,7 +12644,7 @@ for line in sys.stdin:
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         h.app.open_settings();
         if let Some(Overlay::Settings { selected, .. }) = h.app.overlay.as_mut() {
-            *selected = konsol_core::ThemeAccentPreset::ALL.len() + 5;
+            *selected = konsol_core::ThemeAccentPreset::ALL.len() + 6;
         }
         h.app.draw(&mut terminal).unwrap();
         let text: String = {
@@ -13149,6 +13149,245 @@ for line in sys.stdin:
         assert!(
             text.contains("Critical action"),
             "critical warning line must be visible with focused button: {text}"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn usage_button_visible_by_default_opens_dialog_and_renders_limits() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        assert!(
+            h.app.cfg.ui.show_usage_button,
+            "Usage button defaults to visible"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(130, 36)).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let usage_rect = h
+            .app
+            .hits
+            .toolbar_hits
+            .iter()
+            .find(|(_, tok)| tok == "@tb:usage")
+            .map(|(r, _)| *r)
+            .expect("far-right Usage button must be rendered by default");
+        let toolbar_text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.width)
+                .map(|x| buf[(x, usage_rect.y)].symbol().to_string())
+                .collect()
+        };
+        assert!(toolbar_text.contains(" Usage "), "{toolbar_text:?}");
+
+        // Inject a deterministic snapshot (tests don't run real network/CLI
+        // usage collectors).
+        let now = chrono::Utc::now().timestamp();
+        h.app.usage_snapshot = crate::usage::UsageSnapshot {
+            updated_at: "12:34:56".into(),
+            agents: vec![
+                crate::usage::AgentUsage {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    plan: Some("max".into()),
+                    source: "OAuth".into(),
+                    windows: vec![
+                        crate::usage::UsageWindow {
+                            label: "5-hour".into(),
+                            used_percent: 42.0,
+                            reset_at: Some(now + 7200),
+                            detail: None,
+                        },
+                        crate::usage::UsageWindow {
+                            label: "Weekly".into(),
+                            used_percent: 80.0,
+                            reset_at: Some(now + 86_400),
+                            detail: None,
+                        },
+                    ],
+                    notes: vec!["Extra usage: 10.00 USD remaining".into()],
+                    error: None,
+                    updated_at: "12:34:56".into(),
+                },
+                crate::usage::AgentUsage {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    plan: Some("plus".into()),
+                    source: "Codex app-server".into(),
+                    windows: vec![crate::usage::UsageWindow {
+                        label: "Weekly".into(),
+                        used_percent: 19.0,
+                        reset_at: None,
+                        detail: Some("$3.00 / $30.00 local estimate".into()),
+                    }],
+                    notes: vec![],
+                    error: None,
+                    updated_at: "12:34:56".into(),
+                },
+                crate::usage::AgentUsage {
+                    id: "opencode".into(),
+                    name: "OpenCode".into(),
+                    plan: None,
+                    source: "local sessions".into(),
+                    windows: vec![],
+                    notes: vec![],
+                    error: Some("OpenCode local database not found".into()),
+                    updated_at: "12:34:56".into(),
+                },
+            ],
+        };
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: usage_rect.x + 1,
+            row: usage_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(h.app.overlay, Some(Overlay::Usage)));
+        h.app.draw(&mut terminal).unwrap();
+        let text: String = {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for needle in [
+            "Agent Usage Limits",
+            "Updated 12:34:56",
+            "Claude",
+            "max · OAuth",
+            "5-hour",
+            "42%",
+            "Weekly",
+            "80%",
+            "Extra usage: 10.00 USD remaining",
+            "Codex",
+            "plus · Codex app-server",
+            "19%",
+            "OpenCode",
+            "OpenCode local database not found",
+        ] {
+            assert!(
+                text.contains(needle),
+                "Usage dialog missing {needle:?}: {text}"
+            );
+        }
+        // Refresh key keeps the dialog open; Esc closes it.
+        h.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(h.app.overlay, Some(Overlay::Usage)));
+        h.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(h.app.overlay.is_none());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn settings_usage_button_toggle_hides_and_shows_action_ribbon_button() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut terminal = Terminal::new(TestBackend::new(130, 36)).unwrap();
+        h.app.open_settings();
+        h.app.draw(&mut terminal).unwrap();
+        let row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:usage-button")
+            .map(|(r, _)| *r)
+            .expect("Settings must expose clickable Usage button row");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 2,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!h.app.cfg.ui.show_usage_button);
+        assert!(
+            matches!(h.app.overlay, Some(Overlay::Settings { .. })),
+            "toggling Usage button keeps Settings open"
+        );
+        h.app.overlay = None;
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            !h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tb:usage"),
+            "hidden Usage button must not be rendered"
+        );
+        // Toggle it back on and confirm the far-right Usage button returns.
+        h.app.open_settings();
+        h.app.draw(&mut terminal).unwrap();
+        let row = h
+            .app
+            .hits
+            .overlay_hits
+            .iter()
+            .find(|(_, tok)| tok == "@settings:usage-button")
+            .map(|(r, _)| *r)
+            .expect("Usage button row still present");
+        h.app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 2,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(h.app.cfg.ui.show_usage_button);
+        h.app.overlay = None;
+        h.app.draw(&mut terminal).unwrap();
+        assert!(
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .any(|(_, tok)| tok == "@tb:usage")
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn usage_targets_include_only_installed_non_shell_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = fast_cfg();
+        for (name, agent) in cfg.agents.iter_mut() {
+            if name == "shell" {
+                continue;
+            }
+            agent.command = format!("/definitely/missing/{name}");
+            agent.acp_command = None;
+        }
+        cfg.agents.get_mut("codex").unwrap().command = "/bin/echo".into();
+        let mut h = harness_with(cfg, tmp.path().to_path_buf());
+        let targets = h.app.usage_targets();
+        assert!(
+            targets.iter().any(|t| t.id == "codex" && t.name == "Codex"),
+            "installed codex should be included: {targets:?}"
+        );
+        assert!(
+            !targets.iter().any(|t| t.id == "shell"),
+            "plain shell must not appear in Usage targets"
+        );
+        assert!(
+            !targets.iter().any(|t| t.id == "claude"),
+            "missing claude binary should be excluded"
         );
         h.app.shutdown_all().await;
     }

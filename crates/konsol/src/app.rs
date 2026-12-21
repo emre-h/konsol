@@ -37,6 +37,7 @@ use crate::config::{Config, McpInjectMode, state_dir};
 use crate::plugins::{PluginEntry, default_plugins, spawn_plugin_install};
 use crate::store::{PersistedState, StateStore};
 use crate::text_input;
+use crate::usage;
 
 pub fn clock_now() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
@@ -68,6 +69,8 @@ pub enum AppSignal {
     },
     #[cfg_attr(test, allow(dead_code))]
     SystemStats(Box<crate::sysmon::SystemStats>),
+    #[cfg_attr(test, allow(dead_code))]
+    UsageSnapshot(Box<usage::UsageSnapshot>),
     ShellCwdUpdated {
         tab_id: String,
         cwd: PathBuf,
@@ -365,6 +368,7 @@ pub enum Overlay {
         selected: usize,
     },
     ToolbarInfo,
+    Usage,
     CustomDialog {
         dialog_id: String,
         origin_tab: Option<String>,
@@ -545,6 +549,8 @@ enum OverlayAction {
     ApplyMcpPort(u16),
     ToggleAutoMode,
     ToggleSystemStats,
+    ToggleUsageButton,
+    RefreshUsage,
     ChooseProjectFolder(PathBuf),
     SelectProjectById(String),
     SelectToolbarScope(Option<String>),
@@ -658,6 +664,9 @@ pub struct App {
     pub sys_stats: crate::sysmon::SystemStats,
     pub sys_stats_at: Instant,
     pub sys_stats_pending: bool,
+    pub usage_snapshot: usage::UsageSnapshot,
+    pub usage_loading: bool,
+    pub usage_last_refresh: Option<Instant>,
     /// One-shot handoff summary for a freshly started next run.
     pub orch_previous_summary: HashMap<String, String>,
     pub pending_member_messages: HashMap<String, Vec<String>>,
@@ -756,6 +765,9 @@ impl App {
                 .checked_sub(Duration::from_secs(5))
                 .unwrap_or_else(Instant::now),
             sys_stats_pending: false,
+            usage_snapshot: usage::UsageSnapshot::default(),
+            usage_loading: false,
+            usage_last_refresh: None,
             orch_previous_summary: HashMap::new(),
             pending_member_messages: HashMap::new(),
             plugins: default_plugins(),
@@ -2736,6 +2748,14 @@ impl App {
                     Some(task_id),
                 );
             }
+            AppSignal::UsageSnapshot(snapshot) => {
+                self.usage_snapshot = *snapshot;
+                self.usage_loading = false;
+                self.usage_last_refresh = Some(Instant::now());
+                if matches!(self.overlay, Some(Overlay::Usage)) {
+                    self.needs_draw = true;
+                }
+            }
             AppSignal::SystemStats(stats) => {
                 let before = crate::sysmon::format_stats_line(&self.sys_stats);
                 self.sys_stats = *stats;
@@ -4086,6 +4106,14 @@ impl App {
 
     pub fn on_tick(&mut self) -> bool {
         let now = Instant::now();
+        if matches!(self.overlay, Some(Overlay::Usage))
+            && !self.usage_loading
+            && self
+                .usage_last_refresh
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            self.request_usage_refresh(false);
+        }
         let task_manager_open = matches!(self.overlay, Some(Overlay::TaskManager { .. }));
         let interval = if task_manager_open {
             Duration::from_secs(2)
@@ -4357,6 +4385,86 @@ impl App {
             });
         }
         rows
+    }
+
+    /// Installed agent presets (excluding the plain shell) that should appear
+    /// in the Usage dialog.
+    pub fn usage_targets(&self) -> Vec<usage::UsageTarget> {
+        self.agent_names_ordered()
+            .into_iter()
+            .filter(|name| !name.eq_ignore_ascii_case("shell"))
+            .filter_map(|name| {
+                let agent = self.cfg.agents.get(&name)?;
+                if agent.is_shell_like() {
+                    return None;
+                }
+                let resolved = self.resolve_agent_command(&name, &agent.command);
+                let installed = self.program_available(&resolved)
+                    || agent
+                        .acp_command
+                        .as_deref()
+                        .is_some_and(|cmd| self.program_available(cmd));
+                if !installed {
+                    return None;
+                }
+                Some(usage::UsageTarget {
+                    id: name.clone(),
+                    name: usage::display_name(&name),
+                    command: resolved,
+                })
+            })
+            .collect()
+    }
+
+    pub fn open_usage_dialog(&mut self) {
+        self.overlay = Some(Overlay::Usage);
+        self.overlay_scroll = 0;
+        self.overlay_follow_focus = true;
+        self.needs_draw = true;
+        self.request_usage_refresh(false);
+    }
+
+    pub fn request_usage_refresh(&mut self, force: bool) {
+        if self.usage_loading {
+            return;
+        }
+        if !force
+            && self
+                .usage_last_refresh
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            let targets = self.usage_targets();
+            self.usage_loading = true;
+            let tx = self.signal_tx.clone();
+            std::thread::spawn(move || {
+                let snapshot = usage::collect(&targets);
+                let _ = tx.send(AppSignal::UsageSnapshot(Box::new(snapshot)));
+            });
+            self.needs_draw = true;
+        }
+        #[cfg(test)]
+        {
+            self.usage_loading = false;
+            self.usage_last_refresh = Some(Instant::now());
+            let _ = force;
+        }
+    }
+
+    pub fn toggle_show_usage_button(&mut self) {
+        let next = !self.cfg.ui.show_usage_button;
+        self.cfg.ui.show_usage_button = next;
+        self.persist_config();
+        let note = if next {
+            "Usage button ON — shown at the far right of the Action Ribbon"
+        } else {
+            "Usage button hidden (enable in Settings → Usage button)"
+        };
+        self.toast(note, Tone::Info);
+        self.needs_draw = true;
     }
 
     pub fn open_task_manager(&mut self) {
@@ -5225,6 +5333,25 @@ impl App {
                 }
                 _ => {}
             },
+            Overlay::Usage => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => keep_open = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(8);
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    action = Some(OverlayAction::RefreshUsage);
+                }
+                _ => {}
+            },
             Overlay::AgentPicker { selected, len } => match key.code {
                 KeyCode::Esc => keep_open = false,
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -6013,9 +6140,10 @@ impl App {
                 let hex_idx = preset_count;
                 let auto_idx = preset_count + 1;
                 let system_idx = preset_count + 2;
-                let mcp_toggle_idx = preset_count + 3;
-                let mcp_port_idx = preset_count + 4;
-                let plugins_idx = preset_count + 5;
+                let usage_idx = preset_count + 3;
+                let mcp_toggle_idx = preset_count + 4;
+                let mcp_port_idx = preset_count + 5;
+                let plugins_idx = preset_count + 6;
                 if *editing_hex {
                     match key.code {
                         KeyCode::Esc => {
@@ -6096,6 +6224,7 @@ impl App {
                         KeyCode::Char(' ')
                             if *selected == auto_idx
                                 || *selected == system_idx
+                                || *selected == usage_idx
                                 || *selected == mcp_toggle_idx =>
                         {
                             *error = None;
@@ -6103,6 +6232,8 @@ impl App {
                                 OverlayAction::ToggleAutoMode
                             } else if *selected == system_idx {
                                 OverlayAction::ToggleSystemStats
+                            } else if *selected == usage_idx {
+                                OverlayAction::ToggleUsageButton
                             } else {
                                 OverlayAction::ToggleMcpServer
                             });
@@ -6126,6 +6257,9 @@ impl App {
                             } else if *selected == system_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleSystemStats);
+                            } else if *selected == usage_idx {
+                                *error = None;
+                                action = Some(OverlayAction::ToggleUsageButton);
                             } else if *selected == mcp_toggle_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleMcpServer);
@@ -6783,6 +6917,8 @@ impl App {
                 | Some(OverlayAction::ApplyMcpPort(_))
                 | Some(OverlayAction::ToggleAutoMode)
                 | Some(OverlayAction::ToggleSystemStats)
+                | Some(OverlayAction::ToggleUsageButton)
+                | Some(OverlayAction::RefreshUsage)
         );
         let consumed = action.is_some() && !keep_for_refresh;
         if !consumed {
@@ -6963,6 +7099,13 @@ impl App {
             }
             Some(OverlayAction::ToggleSystemStats) => {
                 self.toggle_show_system_stats();
+            }
+            Some(OverlayAction::ToggleUsageButton) => {
+                self.toggle_show_usage_button();
+            }
+            Some(OverlayAction::RefreshUsage) => {
+                self.usage_last_refresh = None;
+                self.request_usage_refresh(true);
             }
             Some(OverlayAction::ChooseProjectFolder(path)) => {
                 self.overlay = None;
@@ -7458,7 +7601,9 @@ impl App {
                     .find(|(rect, _)| rect.contains(pos))
                 {
                     let tok = tok.clone();
-                    if tok == "@tb:info" {
+                    if tok == "@tb:usage" {
+                        self.open_usage_dialog();
+                    } else if tok == "@tb:info" {
                         self.overlay = Some(Overlay::ToolbarInfo);
                     } else if tok == "@tb:context" {
                         self.open_toolbar_scope_picker();
@@ -7695,7 +7840,7 @@ impl App {
                 editing_port,
                 ..
             } if !*editing_hex && !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 5;
+                let max_idx = ThemeAccentPreset::ALL.len() + 6;
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -7773,6 +7918,13 @@ impl App {
                     self.overlay_scroll = self.overlay_scroll.saturating_sub(1);
                 } else {
                     self.overlay_scroll = self.overlay_scroll.saturating_add(1);
+                }
+            }
+            Overlay::Usage => {
+                if up {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub(2);
+                } else {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(2);
                 }
             }
             Overlay::Help | Overlay::McpInfo => {
@@ -8081,6 +8233,21 @@ impl App {
                 *error = None;
             }
             self.toggle_show_system_stats();
+        } else if token == "@settings:usage-button" {
+            if let Some(Overlay::Settings {
+                selected,
+                editing_hex,
+                editing_port,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = ThemeAccentPreset::ALL.len() + 3;
+                *editing_hex = false;
+                *editing_port = false;
+                *error = None;
+            }
+            self.toggle_show_usage_button();
         } else if token == "@settings:mcp-toggle" {
             let next_enabled = !self.cfg.mcp.enabled;
             let port = self.cfg.mcp.port;
@@ -8092,7 +8259,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 3;
+                *selected = ThemeAccentPreset::ALL.len() + 4;
                 *editing_hex = false;
                 *editing_port = false;
                 *error = None;
@@ -8129,7 +8296,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 4;
+                *selected = ThemeAccentPreset::ALL.len() + 5;
                 *editing_hex = false;
                 *editing_port = true;
                 *mcp_port_cursor = mcp_port_input.chars().count();
@@ -8729,6 +8896,22 @@ impl App {
             }),
             Some(Overlay::ToolbarInfo) => json!({
                 "kind": "toolbar_info",
+            }),
+            Some(Overlay::Usage) => json!({
+                "kind": "usage",
+                "loading": self.usage_loading,
+                "agents": self.usage_snapshot.agents.iter().map(|a| json!({
+                    "id": a.id,
+                    "name": a.name,
+                    "plan": a.plan,
+                    "source": a.source,
+                    "windows": a.windows.iter().map(|w| json!({
+                        "label": w.label,
+                        "used_percent": w.used_percent,
+                        "reset_at": w.reset_at,
+                    })).collect::<Vec<_>>(),
+                    "error": a.error,
+                })).collect::<Vec<_>>(),
             }),
             Some(Overlay::CustomDialog {
                 dialog_id,
@@ -9573,6 +9756,7 @@ impl App {
                 mcp_active_url: self.mcp_url.as_deref(),
                 auto_mode: self.cfg.auto_mode,
                 show_system_stats: self.cfg.ui.show_system_stats,
+                show_usage_button: self.cfg.ui.show_usage_button,
                 selected: *selected,
                 plugins_installed,
                 plugins_total,
@@ -9638,6 +9822,44 @@ impl App {
                 ))
             }
             Some(Overlay::ToolbarInfo) => Some(OverlayModel::ToolbarInfo),
+            Some(Overlay::Usage) => {
+                let agents = self
+                    .usage_snapshot
+                    .agents
+                    .iter()
+                    .map(|a| {
+                        let mut subtitle_parts = Vec::new();
+                        if let Some(plan) = a.plan.as_deref().filter(|p| !p.trim().is_empty()) {
+                            subtitle_parts.push(plan.to_string());
+                        }
+                        if !a.source.trim().is_empty() {
+                            subtitle_parts.push(a.source.clone());
+                        }
+                        konsol_ui::model::UsageAgentView {
+                            name: a.name.clone(),
+                            subtitle: subtitle_parts.join(" · "),
+                            windows: a
+                                .windows
+                                .iter()
+                                .map(|w| konsol_ui::model::UsageWindowView {
+                                    label: w.label.clone(),
+                                    percent: w.used_percent,
+                                    reset: usage::reset_label(w.reset_at),
+                                    detail: w.detail.clone(),
+                                })
+                                .collect(),
+                            notes: a.notes.clone(),
+                            error: a.error.clone(),
+                            updated: a.updated_at.clone(),
+                        }
+                    })
+                    .collect();
+                Some(OverlayModel::Usage(konsol_ui::model::UsageView {
+                    agents,
+                    loading: self.usage_loading,
+                    updated_at: self.usage_snapshot.updated_at.clone(),
+                }))
+            }
             Some(Overlay::CustomDialog {
                 dialog_id,
                 values,
@@ -9881,6 +10103,7 @@ impl App {
                     "↑↓ select · Enter open tab · x/Delete stop & close · r refresh stats · Esc close"
                 }
                 Some(Overlay::ToolbarInfo) => "Esc close",
+                Some(Overlay::Usage) => "↑↓/scroll · r refresh usage · Esc close",
                 Some(Overlay::CustomDialog { .. }) => {
                     "Tab switch field/button · type edit · Enter run · Esc close"
                 }

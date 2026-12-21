@@ -134,9 +134,16 @@ pub struct UiConfig {
     /// Show total CPU / RAM / GPU usage and per-task process stats.
     #[serde(default = "default_show_system_stats")]
     pub show_system_stats: bool,
+    /// Show the Usage button at the far right of the Action Ribbon.
+    #[serde(default = "default_show_usage_button")]
+    pub show_usage_button: bool,
 }
 
 fn default_show_system_stats() -> bool {
+    true
+}
+
+fn default_show_usage_button() -> bool {
     true
 }
 
@@ -150,6 +157,7 @@ impl Default for UiConfig {
             close_task_tabs_on_exit: false,
             accent: "blue".to_string(),
             show_system_stats: true,
+            show_usage_button: true,
         }
     }
 }

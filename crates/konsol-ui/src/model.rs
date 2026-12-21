@@ -271,6 +271,8 @@ pub struct ToolbarView<'a> {
     pub multiline: bool,
     /// True while the Action Ribbon is in mouse edit/reorder mode.
     pub edit_mode: bool,
+    /// Show the far-right Usage button (Settings → Usage button, default ON).
+    pub show_usage: bool,
 }
 
 /// One row in the Action Bar scope picker overlay (General or a project).
@@ -520,6 +522,7 @@ pub enum OverlayModel<'a> {
         mcp_active_url: Option<&'a str>,
         auto_mode: bool,
         show_system_stats: bool,
+        show_usage_button: bool,
         selected: usize,
         plugins_installed: usize,
         plugins_total: usize,
@@ -561,6 +564,7 @@ pub enum OverlayModel<'a> {
     },
     TaskManager(TaskManagerView),
     ToolbarInfo,
+    Usage(UsageView),
     CustomDialog {
         title: String,
         body: String,
@@ -613,6 +617,28 @@ pub struct DialogButtonView {
     pub label: String,
     pub tone: Tone,
     pub focused: bool,
+}
+
+pub struct UsageWindowView {
+    pub label: String,
+    pub percent: f32,
+    pub reset: String,
+    pub detail: Option<String>,
+}
+
+pub struct UsageAgentView {
+    pub name: String,
+    pub subtitle: String,
+    pub windows: Vec<UsageWindowView>,
+    pub notes: Vec<String>,
+    pub error: Option<String>,
+    pub updated: String,
+}
+
+pub struct UsageView {
+    pub agents: Vec<UsageAgentView>,
+    pub loading: bool,
+    pub updated_at: String,
 }
 
 /// One row in the Deployed Tasks manager overlay.

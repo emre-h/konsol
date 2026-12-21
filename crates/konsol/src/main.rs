@@ -12,6 +12,7 @@ mod remotes;
 mod store;
 mod sysmon;
 mod text_input;
+mod usage;
 mod worktree;
 
 use std::io::{self, Write};
