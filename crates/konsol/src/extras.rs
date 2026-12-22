@@ -75,6 +75,8 @@ pub enum Action {
     CopyText(String),
     Settings,
     AskThemeReset,
+    ColorDepths,
+    ColorDepth(&'static str),
     ResetTheme,
     Prompts,
     PromptMenu(Box<Waiting>),
@@ -147,6 +149,12 @@ pub struct SavedTab {
     pub active: bool,
     #[serde(default)]
     pub remote: bool,
+    /// Project whose "Shells" list has the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The shell of a run button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::run_shells::RunShell>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +318,8 @@ impl App {
             Action::Profiles => self.open_profiles(),
             Action::CopyText(text) => self.copy_text_to_clipboard(&text),
             Action::Settings => self.open_settings(),
+            Action::ColorDepths => self.open_color_depths(),
+            Action::ColorDepth(value) => self.set_color_depth(value),
             Action::AskThemeReset => self.confirm_theme_reset(),
             Action::ResetTheme => self.reset_theme(),
             Action::Prompts => self.open_waiting_prompts(),
@@ -527,6 +537,7 @@ impl App {
             Item::new("New agent tab", "Ctrl+B a", Action::Key('a')),
             Item::new("New task", "Ctrl+B t", Action::Key('t')),
             Item::new("Settings", "Ctrl+B ,", Action::Key(',')),
+            Item::new("Terminal colors", "256 or all", Action::ColorDepths),
             Item::new("Reset theme", "colors", Action::AskThemeReset),
             Item::new("Keyboard help", "Ctrl+B ?", Action::Key('?')),
         ]);
@@ -1406,6 +1417,8 @@ impl App {
                     cwd: cwd.to_string_lossy().into_owned(),
                     active: i == self.active,
                     remote: tab.remote,
+                    project: tab.project.clone(),
+                    run: tab.run.clone(),
                     session: session.clone(),
                     task: tab.terminal.task_id.clone(),
                     acp: tab.terminal.is_acp(),
@@ -1492,6 +1505,8 @@ impl App {
                     }
                 };
             self.tabs[index].custom_title = tab.custom_title;
+            self.tabs[index].project = tab.project.clone();
+            self.tabs[index].run = tab.run.clone();
             if tab.active {
                 active = Some(index);
             }

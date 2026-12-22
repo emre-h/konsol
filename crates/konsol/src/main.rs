@@ -23,6 +23,7 @@ mod palette;
 mod plugins;
 mod projects;
 mod remotes;
+mod run_shells;
 mod schedules;
 mod store;
 mod sysmon;
@@ -525,6 +526,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
         signal_tx.clone(),
     );
     app.mcp_actual_port = running_server.as_ref().map(|s| s.port);
+    app.update_color_depth();
     // Reading a CLI's help takes up to a second; do it before a tab needs it.
     let programs: Vec<String> = app
         .cfg

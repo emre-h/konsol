@@ -331,10 +331,12 @@ pub(crate) fn serve(first: UnixStream) -> Result<()> {
     };
     // Without a socket there is no answer, and Konsol runs the program itself.
     let listener = UnixListener::bind(&start.socket)?;
-    let _socket = RemoveOnDrop(start.socket.clone());
+    let socket = RemoveOnDrop(start.socket.clone());
     let pty = match open_pty(&request) {
         Ok(pty) => pty,
         Err(err) => {
+            // Before the answer, so that nobody sees a socket of nothing.
+            drop(socket);
             welcome.error = Some(format!("{err:#}"));
             write_frame(&first, b'W', &serde_json::to_vec(&welcome)?)?;
             return Ok(());
@@ -657,8 +659,8 @@ mod tests {
         assert!(err.err().unwrap().is::<ProgramFailed>());
         drop(UnixListener::bind(t.keeper.dir.join("old.sock")).unwrap());
         assert_eq!(t.keeper.kept(), ["old"]);
-        assert!(t.keeper.connect("old").is_err());
-        assert!(t.keeper.kept().is_empty());
+        // A program that another test is just starting may still hold it.
+        until(|| t.keeper.connect("old").is_err() && t.keeper.kept().is_empty());
     }
 
     #[test]

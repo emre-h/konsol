@@ -1118,21 +1118,25 @@ impl TerminalHandle {
         if !self.inner.interactive_shell || !self.is_alive() {
             return false;
         }
+        self.foreground_program().is_none()
+    }
+
+    /// Process group in the foreground if it is not the terminal's first
+    /// program, which is how a shell runs what it was told to.
+    pub fn foreground_program(&self) -> Option<u32> {
         #[cfg(unix)]
         {
-            let leader = match &self.inner.link {
+            let pid = self.inner.child_pid?;
+            let group = match &self.inner.link {
                 Link::Pty { master, .. } => lock(master)
                     .process_group_leader()
                     .and_then(|leader| u32::try_from(leader).ok()),
-                Link::Kept { .. } => self.inner.child_pid.and_then(foreground_group),
+                Link::Kept { .. } => foreground_group(pid),
             };
-            match (leader, self.inner.child_pid) {
-                (Some(leader), Some(pid)) => leader == pid,
-                _ => true,
-            }
+            group.filter(|group| *group != pid)
         }
         #[cfg(not(unix))]
-        true
+        None
     }
 
     /// Submit `text`; at a shell prompt it is prefixed with a space, which fish

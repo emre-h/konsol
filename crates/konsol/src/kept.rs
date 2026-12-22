@@ -130,6 +130,8 @@ impl App {
             right,
             scrollback: 0,
             cwd_from_osc7: false,
+            project: saved.and_then(|s| s.project.clone()),
+            run: saved.and_then(|s| s.run.clone()),
         };
         if let (Some(task), Some(token)) = (meta.task, meta.token) {
             self.task_tokens.insert(task, token);

@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget as _};
 
-use crate::model::{NavModel, PanelData, PanelModel, UiHits};
+use crate::model::{NavModel, NavShell, PanelData, PanelModel, UiHits};
 use crate::text::{ellipsize, fit, plain_line, str_width, to_line, wrap_plain, wrap_styled};
 use crate::theme::Theme;
 
@@ -309,9 +309,7 @@ fn render_nav(
         .push(Line::from(Span::styled(nav_label, nav_style)));
     out.record(nav_idx, "@nav:toggle".to_string());
 
-    // ---- Shells ------------------------------------------------------
-    header(out, "Shells");
-    for shell in &nav.shells {
+    let render_shell = |out: &mut BuiltPanel, shell: &NavShell<'_>, indent: &str| {
         let pseudo = format!("@tab:{}", shell.tab_id);
         let is_sel = selected == Some(pseudo.as_str());
         let idx = out.lines.len() as u16;
@@ -333,7 +331,7 @@ fn render_nav(
         } else {
             Style::new().fg(theme.text)
         };
-        let prefix = format!("  {marker} ");
+        let prefix = format!("{indent}{marker} ");
         let gap = usize::from(has_close);
         let room = content_w.saturating_sub(str_width(&prefix) + gap).max(1);
         let title = ellipsize(shell.title, room);
@@ -373,6 +371,12 @@ fn render_nav(
         }
         out.lines.push(Line::from(spans));
         out.record(idx, pseudo);
+    };
+
+    // ---- Shells of no project ----------------------------------------
+    header(out, "General");
+    for shell in &nav.shells {
+        render_shell(out, shell, "  ");
     }
     action_row(out, "+ New shell", "@new-shell", theme.muted);
 
@@ -600,6 +604,15 @@ fn render_nav(
         // Orchestrations belonging to this project are indented by 2 spaces under it.
         for orch in &proj.orchestrations {
             render_orch_item(out, orch, "    ");
+        }
+        if !proj.shells.is_empty() {
+            let style = Style::new().fg(theme.muted).add_modifier(Modifier::BOLD);
+            out.lines.push(plain_line("    Shells", style));
+            for shell in &proj.shells {
+                render_shell(out, shell, "      ");
+            }
+            let id = format!("@project-shell:{}", proj.project_id);
+            action_row(out, "    + New shell", &id, theme.muted);
         }
     }
     for orch in &nav.orchestrations {
@@ -1472,7 +1485,7 @@ mod tests {
 
     #[test]
     fn nav_renders_shells_orchestration_tree_and_close_buttons() {
-        use crate::model::{NavModel, NavShell, NavTask};
+        use crate::model::{NavModel, NavTask};
         use konsol_core::TaskStatus;
 
         let nav = NavModel {
@@ -1541,7 +1554,7 @@ mod tests {
         let joined = all.join("\n");
         for needle in [
             "◀ Navigation",
-            "▍ Shells",
+            "▍ General",
             "▸ shell",
             "+ New shell",
             "▍ Projects",

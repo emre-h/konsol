@@ -27,6 +27,7 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **Undo a turn** — Konsol records the files of a Git repository before and after each agent turn in private refs (`refs/konsol/checkpoints/`). `Ctrl+B u` shows what would change and puts them back. Commits and the staging area are not touched.
 - **Worktree setup** — New worktrees get the project's untracked `.env*` files and can run a setup command that you approve per project (search for "Worktree setup command").
 - **Terminals that survive** — On Linux and macOS every terminal runs in a small process of its own. After a crash or a closed window the next Konsol takes over the running shells and agents. Quitting Konsol normally ends them. Other tabs are opened again and agents continue their conversation.
+- **Shells of a project** — A button in the action bar runs its command in a new shell, listed under its project in "Shells". The shell stays when the command ends or is stopped with `Ctrl+C`, and the button uses it again: a run that is still going is restarted. Other shells are in "General".
 - **Search and links in a tab** — `Ctrl+B /` searches the whole history of a tab, `Ctrl+B k` lists its web links and `Ctrl+click` opens one.
 - **Waiting prompts** — `Ctrl+B i` shows the prompts that wait for a busy agent; send one now or drop it.
 - **Worktree cleanup** — `Ctrl+B W` lists worktrees with their state and removes all finished ones at once. Those with uncommitted files are only removed one by one after a warning; branches with commits of their own are kept.
@@ -98,6 +99,10 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 | Mouse | Tabs & `×`, `+`, `Deployed tasks: N`, `Settings`, `◀ Navigation`, sidebar rows, right-click rename, wheel scroll, drag copy |
 
 `Ctrl+Esc` relies on kitty keyboard protocol support (kitty, Ghostty, WezTerm, iTerm2, foot); `Ctrl+Q` / `Ctrl+B q` opens the same quit dialog elsewhere.
+
+### Terminals
+
+Konsol runs in any terminal on Linux and macOS and sends only colors that it can show: all colors, 256 (older Terminal.app, GNU screen) or 16 (Linux console, which also gets plain borders). If the guess is wrong, for example over SSH, choose yourself in Settings → Terminal colors (`colors` under `[ui]`: `auto`, `truecolor`, `256`, `16`).
 
 ## MCP & Agent Integration
 

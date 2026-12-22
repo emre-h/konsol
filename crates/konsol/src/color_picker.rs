@@ -3,6 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{AgentColor, ThemeAccentPreset, Tone, parse_hex_rgb, resolve_accent_rgb};
 use konsol_ui::color::{ColorFocus, ColorView, Hsv, MAX_CUSTOM, Rgb, preset_colors};
+use konsol_ui::depth::{ColorDepth, detect_depth};
 use ratatui::layout::{Position, Rect};
 
 use crate::app::{App, Overlay};
@@ -394,6 +395,46 @@ impl App {
                 Ok(())
             }
         };
+    }
+
+    pub(crate) fn update_color_depth(&mut self) {
+        self.depth = match self.cfg.ui.colors.as_str() {
+            "truecolor" => ColorDepth::True,
+            "256" => ColorDepth::Indexed,
+            "16" => ColorDepth::Sixteen,
+            _ => detect_depth(|key| std::env::var(key).ok()),
+        };
+    }
+
+    pub(crate) fn open_color_depths(&mut self) {
+        let found = match detect_depth(|key| std::env::var(key).ok()) {
+            ColorDepth::True => "found: all colors",
+            ColorDepth::Indexed => "found: 256 colors",
+            ColorDepth::Sixteen => "found: 16 colors",
+        };
+        let items = [
+            ("auto", "Automatic", found),
+            ("truecolor", "All colors", ""),
+            ("256", "256 colors", ""),
+            ("16", "16 colors", ""),
+        ]
+        .map(|(value, title, detail)| {
+            let item = Item::new(title, detail, Action::ColorDepth(value));
+            if self.cfg.ui.colors == value {
+                item.tone(Tone::Success)
+            } else {
+                item
+            }
+        });
+        let intro = "What the terminal window around Konsol can show. Over SSH it often cannot be found out; choose \"All colors\" if they look right.";
+        self.show(Palette::new("Terminal colors", items.to_vec()).intro(intro));
+    }
+
+    pub(crate) fn set_color_depth(&mut self, value: &str) {
+        self.cfg.ui.colors = value.to_string();
+        self.update_color_depth();
+        self.persist_config();
+        self.open_color_depths();
     }
 
     pub(crate) fn confirm_theme_reset(&mut self) {

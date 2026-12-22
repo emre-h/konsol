@@ -148,6 +148,9 @@ pub struct UiConfig {
     pub nav_color: String,
     /// General app + terminal background color (`#RRGGBB`, defaults to `#0D1017`).
     pub bg_color: String,
+    /// What the terminal around Konsol can show: "auto", "truecolor", "256"
+    /// or "16".
+    pub colors: String,
     /// Colors saved in the color picker (`#RRGGBB`).
     pub custom_colors: Vec<String>,
     /// Show total CPU / RAM / GPU usage and per-task process stats.
@@ -177,6 +180,7 @@ impl Default for UiConfig {
             accent: "blue".to_string(),
             nav_color: "#131822".to_string(),
             bg_color: "#0D1017".to_string(),
+            colors: "auto".to_string(),
             custom_colors: Vec::new(),
             show_system_stats: true,
             show_usage_button: true,

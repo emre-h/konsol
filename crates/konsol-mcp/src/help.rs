@@ -24,7 +24,9 @@ Always call `konsol_get_state` first to learn tab ids, widget ids and action ids
 
 The left panel always starts with a fixed navigation section rendered by Konsol:
 
-- **Shells**: the terminals the user opened themselves (plus `+ New shell`).
+- **General**: the terminals the user opened themselves (plus `+ New shell`).
+  Those opened for a project, for example by an Action Ribbon button, are in the
+  **Shells** list under that project.
 - **Orchestration**: the task tree (delegated children are indented under their
   parent) plus **`+ New`**, a dialog that asks for a name, an agent preset and an
   optional prompt + git-worktree toggle.
@@ -68,7 +70,10 @@ Action kinds (`action.kind`):
 2. `open_tab` — `{ title?, agent?, command?, cwd? }`: open a tab with an agent
    preset (`claude`, `opencode`, `codex`, `antigravity`, ...) or shell command.
 3. `run_command` — `{ title, command, cwd?, worktree? = false, activate? = false }`:
-   start a tracked shell-command task in a new tab.
+   start a tracked shell-command task in a new tab. As an Action Ribbon button
+   without a worktree it opens a shell of the project that runs the command and
+   stays usable afterwards. The button uses the same shell again and restarts a
+   command that is still running.
 4. `agent_task` — `{ title, prompt, agent?, cwd?, worktree? = false, base?, activate? = true }`:
    start a tracked coding-agent task; the prompt is typed after the agent's
    startup delay.

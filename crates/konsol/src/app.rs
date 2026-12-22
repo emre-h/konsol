@@ -26,8 +26,8 @@ use konsol_ui::Theme;
 use crate::color_picker::ColorTarget;
 use konsol_ui::model::{
     AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, FolderEntryView, NavModel,
-    NavRemote, NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData,
-    PanelModel, PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
+    NavRemote, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel,
+    PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
     ToolbarScopeOption, UiHits,
 };
 use ratatui::Frame;
@@ -207,6 +207,9 @@ pub struct Tab {
     /// True once the child shell reported its cwd via OSC 7; suppresses the
     /// parent-PID lsof fallback (which conflicts inside subshells/ssh).
     pub cwd_from_osc7: bool,
+    /// Project whose "Shells" list has this tab; `None` is General.
+    pub project: Option<String>,
+    pub run: Option<crate::run_shells::RunShell>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -903,6 +906,8 @@ pub struct App {
     pub(crate) awake: crate::awake::Awake,
     #[cfg(unix)]
     pub(crate) keeper: Option<konsol_term::keeper::Keeper>,
+    /// Colors of the terminal around Konsol.
+    pub(crate) depth: konsol_ui::depth::ColorDepth,
     /// The theme shows a color that is not saved.
     pub(crate) color_preview: bool,
     pub(crate) find: Option<crate::find::Find>,
@@ -1044,6 +1049,7 @@ impl App {
             setup_tabs: HashMap::new(),
             #[cfg(unix)]
             keeper: None,
+            depth: konsol_ui::depth::ColorDepth::True,
             color_preview: false,
             find: None,
             project_env: Default::default(),
@@ -2246,6 +2252,8 @@ impl App {
             right,
             scrollback: 0,
             cwd_from_osc7: false,
+            project: None,
+            run: None,
         };
         let idx = self.tabs.len();
         let was_empty = self.tabs.is_empty();
@@ -2943,6 +2951,10 @@ impl App {
         }
         if let Some(remote_id) = id.strip_prefix("@remote:") {
             self.open_remote_shell(remote_id);
+            return true;
+        }
+        if let Some(project_id) = id.strip_prefix("@project-shell:") {
+            self.open_project_shell(project_id);
             return true;
         }
         match id {
@@ -4797,6 +4809,7 @@ impl App {
     }
 
     pub fn on_tick(&mut self) -> bool {
+        self.tick_run_shells();
         let now = Instant::now();
         if matches!(self.overlay, Some(Overlay::Usage))
             && !self.usage_loading
@@ -8603,7 +8616,10 @@ impl App {
     fn handle_prefix_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char(c) => match c.to_ascii_lowercase() {
-                'c' => self.new_shell_tab(),
+                'c' => match self.active_project.clone() {
+                    Some(project) => self.open_project_shell(&project),
+                    None => self.new_shell_tab(),
+                },
                 'o' | 'a' => self.open_agent_picker(),
                 't' => self.open_new_thread(),
                 'x' => match self.close_tab(self.active) {
@@ -10484,20 +10500,9 @@ impl App {
         // shells first, then Orchestration workspaces & standalone tasks.
         let (nav_projects, nav_orphan_orchs) = self.build_nav_projects_and_orphans();
         let nav = NavModel {
-            shells: self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, tab)| tab.terminal.task_id.is_none())
-                .map(|(i, tab)| NavShell {
-                    tab_id: tab.id.as_str(),
-                    title: tab.title.as_str(),
-                    alive: tab.terminal.is_alive(),
-                    active: self.active_orchestration.is_none()
-                        && self.active_project.is_none()
-                        && i == self.active,
-                })
-                .collect(),
+            shells: self.nav_shells(|project| {
+                !project.is_some_and(|id| nav_projects.iter().any(|p| p.project_id == id))
+            }),
             projects: nav_projects,
             total_projects: self.projects.len(),
             remotes: self
@@ -11792,6 +11797,9 @@ impl App {
             if self.overlay.is_none() {
                 self.paint_find(frame, &hits);
             }
+            let console = self.depth == konsol_ui::depth::ColorDepth::Sixteen
+                && std::env::var("TERM").is_ok_and(|t| t == "linux");
+            konsol_ui::depth::fit_frame(frame.buffer_mut(), self.depth, console, &self.theme);
             captured = Some(hits);
         })?;
         if let Some(hits) = captured {

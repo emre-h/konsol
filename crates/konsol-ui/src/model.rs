@@ -75,6 +75,8 @@ pub struct NavProject<'a> {
     pub name: &'a str,
     pub active: bool,
     pub orchestrations: Vec<NavOrch<'a>>,
+    /// Terminals opened for this project.
+    pub shells: Vec<NavShell<'a>>,
 }
 
 /// One saved Remote SSH/SFTP connection shown under `Remote` in the left nav.
@@ -88,6 +90,7 @@ pub struct NavRemote<'a> {
 /// projects/orchestrations tree with "+ New shell", "+ New", and "≡ List".
 #[derive(Default)]
 pub struct NavModel<'a> {
+    /// Terminals that belong to no project shown here.
     pub shells: Vec<NavShell<'a>>,
     pub projects: Vec<NavProject<'a>>,
     pub total_projects: usize,

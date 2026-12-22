@@ -3266,7 +3266,7 @@ fn task_manager_layout(view: &TaskManagerView) -> (Vec<TaskManagerEntry>, usize,
 }
 
 /// Red, green and blue of any terminal color; the first 16 as in xterm.
-fn color_rgb(color: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
+pub(crate) fn color_rgb(color: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
     let index = match color {
         Color::Rgb(r, g, b) => return (r, g, b),
         Color::Reset => return default,

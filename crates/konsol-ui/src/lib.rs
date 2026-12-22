@@ -4,6 +4,7 @@
 //! application and returns [`UiHits`] describing what the user can click.
 
 pub mod color;
+pub mod depth;
 pub mod model;
 pub mod palette;
 pub mod panel_lines;

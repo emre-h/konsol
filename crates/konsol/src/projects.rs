@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
-    ActionSpec, AppCommand, Focus, Project, TabSpec, ThemeAccentPreset, Tone, ToolbarButton,
-    ToolbarScope, display_path, parse_hex_rgb,
+    ActionSpec, Focus, Project, ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope, display_path,
+    parse_hex_rgb,
 };
 use konsol_ui::model::{
     NavOrch, NavProject, ProjectOrchSummary, ProjectView, ToolbarButtonView, ToolbarView,
@@ -699,6 +699,25 @@ impl App {
             .collect()
     }
 
+    /// The user's terminals whose project is `wanted`.
+    pub(crate) fn nav_shells(
+        &self,
+        wanted: impl Fn(Option<&str>) -> bool,
+    ) -> Vec<konsol_ui::NavShell<'_>> {
+        let in_front = self.active_orchestration.is_none() && self.active_project.is_none();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.terminal.task_id.is_none() && wanted(tab.project.as_deref()))
+            .map(|(i, tab)| konsol_ui::NavShell {
+                tab_id: tab.id.as_str(),
+                title: tab.title.as_str(),
+                alive: tab.terminal.is_alive(),
+                active: in_front && i == self.active,
+            })
+            .collect()
+    }
+
     /// Build the top-4 recent projects for the left sidebar, nesting each
     /// project's orchestrations underneath it.
     pub fn build_nav_projects_and_orphans(&self) -> (Vec<NavProject<'_>>, Vec<NavOrch<'_>>) {
@@ -706,7 +725,12 @@ impl App {
         let mut used_orch_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut nav_projects = Vec::new();
 
-        for proj in self.projects.iter().filter(|p| !p.hidden).take(4) {
+        let has_shell = |id: &str| {
+            let mut own = self.tabs.iter().filter(|t| t.terminal.task_id.is_none());
+            own.any(|t| t.project.as_deref() == Some(id))
+        };
+        let shown = self.projects.iter().filter(|p| !p.hidden).enumerate();
+        for (_, proj) in shown.filter(|(i, p)| *i < 4 || has_shell(&p.id)) {
             let proj_orchs: Vec<NavOrch<'_>> = self
                 .orchestrations
                 .iter()
@@ -741,6 +765,7 @@ impl App {
                 active: self.active_orchestration.is_none()
                     && self.active_project.as_deref() == Some(proj.id.as_str()),
                 orchestrations: proj_orchs,
+                shells: self.nav_shells(|project| project == Some(proj.id.as_str())),
             });
         }
 
@@ -883,31 +908,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    pub fn open_project_shell(&mut self, project_id: &str) {
-        let Some(proj) = self.projects.iter().find(|p| p.id == project_id) else {
-            return;
-        };
-        let cwd = proj.path.clone();
-        if !Path::new(&cwd).is_dir() {
-            self.toast(
-                format!("Project directory no longer exists: {cwd}"),
-                Tone::Danger,
-            );
-            return;
-        }
-        self.active_project = None;
-        self.active_orchestration = None;
-        self.pending_commands.push(AppCommand::TabCreate {
-            spec: TabSpec {
-                title: None,
-                command: None,
-                agent: Some("shell".to_string()),
-                cwd: Some(cwd),
-            },
-            activate: true,
-        });
     }
 
     pub fn handle_project_click(&mut self, token: &str) -> bool {
@@ -1480,6 +1480,9 @@ impl App {
                 *cwd = Some(active_dir);
             }
             _ => {}
+        }
+        if self.run_in_shell(scope, id, &action) {
+            return;
         }
         let owning_tab = self.active;
         match self.prepare_action(owning_tab, action) {

@@ -6003,7 +6003,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        for needle in ["Shells", "Projects", "+ New shell", "+ New", "≡ List", "×"] {
+        for needle in ["General", "Projects", "+ New shell", "+ New", "≡ List", "×"] {
             assert!(
                 rendered.contains(needle),
                 "rendered screen contains {needle:?}"
@@ -18378,6 +18378,151 @@ esac"#,
         h.app.overlay = None;
         h.app.draw(&mut terminal).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)], plain[(0, 0)]);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn run_buttons_open_a_shell_in_the_list_of_their_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut h) = repo_harness(tmp.path());
+        let project = h.app.ensure_project_for_path(&repo, true);
+        h.app.apply_toolbar_scope(Some(project.clone()));
+        let command = "echo in=$(basename $PWD); sleep 30".to_string();
+        h.app
+            .save_toolbar_editor(
+                None,
+                ToolbarScope::Project,
+                "Run".into(),
+                "▶".into(),
+                command,
+                Tone::Accent,
+                false,
+                None,
+            )
+            .unwrap();
+        let id = h.app.projects[0].toolbar[0].id.clone();
+        let before = h.app.tabs.len();
+        h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+        let tab = h.app.active;
+        assert_eq!(h.app.tabs.len(), before + 1);
+        assert!(h.app.tasks.is_empty(), "a shell, not a task");
+        assert_eq!(h.app.tabs[tab].title, "Run");
+        let read =
+            |h: &Harness| h.app.terminal_read_value(tab, true, 50).unwrap()["text"].to_string();
+        assert!(run_until(&mut h, 5000, |h| read(h).contains("in=repo")).await);
+
+        // Pressed again it stops the run and starts it in the same shell, from
+        // the folder of the project.
+        let runs = |h: &Harness| read(h).matches("in=repo").count();
+        let pid = |h: &Harness| h.app.tabs[tab].terminal.handle.as_ref().unwrap().pid();
+        let shell = pid(&h);
+        for n in 2..4 {
+            h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+            // The command is also echoed, but without its result.
+            assert!(
+                run_until(&mut h, 8000, |h| runs(h) == n).await,
+                "{}",
+                read(&h)
+            );
+        }
+        assert_eq!((h.app.tabs.len(), pid(&h)), (before + 1, shell));
+
+        // Ctrl+C ends the command and leaves a working shell.
+        h.app.write_terminal(tab, "\u{3}", false).unwrap();
+        h.app
+            .write_terminal(tab, "cd / && echo still-$((40+2))", true)
+            .unwrap();
+        assert!(run_until(&mut h, 5000, |h| read(h).contains("still-42")).await);
+        h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+        assert!(
+            run_until(&mut h, 8000, |h| runs(h) == 4).await,
+            "{}",
+            read(&h)
+        );
+
+        // Something else the user started there is left alone.
+        h.app.write_terminal(tab, "\u{3}", false).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        h.app
+            .write_terminal(tab, "sleep 31; echo mine-$((1+1))", true)
+            .unwrap();
+        assert!(
+            run_until(&mut h, 5000, |h| {
+                let handle = h.app.tabs[tab].terminal.handle.as_ref().unwrap();
+                handle.foreground_program().is_some()
+            })
+            .await
+        );
+        h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+        let told = |h: &Harness| {
+            h.app
+                .toasts
+                .iter()
+                .any(|t| t.message.contains("busy with another"))
+        };
+        assert!(run_until(&mut h, 3000, told).await);
+        assert!(!read(&h).contains("mine-2") && runs(&h) == 4);
+
+        let rows = |h: &mut Harness| {
+            let backend = ratatui::backend::TestBackend::new(110, 34);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            h.app.draw(&mut terminal).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let row = |y| (0..26).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+            (0..34).map(row).collect::<Vec<String>>()
+        };
+        let shown = rows(&mut h);
+        let at = |text: &str| {
+            let found = shown.iter().position(|r| r.contains(text));
+            found.unwrap_or_else(|| panic!("{text}: {shown:#?}"))
+        };
+        assert!(at("▍ General") < at("▍ Projects"));
+        assert!(at("▍ Projects") < at("    Shells"));
+        assert_eq!(at("      ▸ Run"), at("    Shells") + 1);
+        assert_eq!(at("      + New shell"), at("    Shells") + 2);
+
+        // The row below opens another one there.
+        h.app
+            .activate_ui_action(&format!("@project-shell:{project}"));
+        assert_eq!(h.app.tabs[h.app.active].project, Some(project.clone()));
+        // So does Ctrl+B c on the project's own screen, but not the top row.
+        h.app.select_project(&project);
+        h.app.run_prefix_command('c');
+        assert_eq!(h.app.tabs[h.app.active].project, Some(project.clone()));
+        h.app.activate_ui_action("@new-shell");
+        h.app.drain_pending().await;
+        assert_eq!(h.app.tabs[h.app.active].project, None);
+        let saved = h.app.saved_tabs();
+        assert_eq!(saved.iter().filter(|t| t.project.is_some()).count(), 3);
+
+        // Without its project a shell is still listed.
+        h.app.projects.clear();
+        let shown = rows(&mut h);
+        assert!(shown.iter().any(|r| r.contains("  ● Run")), "{shown:#?}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn frames_have_no_rgb_colors_for_terminals_without_them() {
+        use ratatui::style::Color;
+        let mut h = harness();
+        let backend = ratatui::backend::TestBackend::new(110, 34);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let rgb = |t: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            let cells = &t.backend().buffer().content;
+            let is = |c: Color| matches!(c, Color::Rgb(..));
+            cells.iter().filter(|c| is(c.fg) || is(c.bg)).count()
+        };
+        h.app.draw(&mut terminal).unwrap();
+        assert!(rgb(&terminal) > 0);
+        for value in ["256", "16"] {
+            h.app.set_color_depth(value);
+            h.app.draw(&mut terminal).unwrap();
+            assert_eq!(rgb(&terminal), 0, "{value}");
+            h.app.overlay = None;
+            h.app.draw(&mut terminal).unwrap();
+            assert_eq!(rgb(&terminal), 0, "{value}");
+        }
         h.app.shutdown_all().await;
     }
 }
