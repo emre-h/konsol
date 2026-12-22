@@ -768,7 +768,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "task_verify",
             title: "Run task verification gate",
-            description: "Run a task's configured `verify_cmd` (or an explicit `command`) in the task's workspace/worktree and return `{ passed, exit_code, output }`.",
+            description: "Start a task's configured `verify_cmd` (or an operator-supplied `command`) asynchronously in the task's workspace/worktree. Returns `{ verifying: true, task_id, command, epoch }`; poll `task_get`/`task_wait` for `task.verification`.",
             input_schema: obj(
                 json!({
                     "task": task_ref(),

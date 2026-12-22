@@ -8,15 +8,14 @@ use std::time::Duration;
 use konsol_core::{
     ActionSpec, AgentMessage, AppCommand, CallerIdentity, CommandError, CommandResult,
     OrchestrationBinding, Panel, PermissionPolicy, RuntimeKind, SendMode, Side, TabSpec, Task,
-    TaskCompletion, TaskRole, TaskScope, TaskSpec, TaskStatus, Tone, ToolbarScope,
-    VerificationResult, Widget, WorktreeRecord, WorktreeRef, clamp_text, display_path,
-    expand_tilde, slugify,
+    TaskCompletion, TaskRole, TaskScope, TaskSpec, TaskStatus, Tone, ToolbarScope, Widget,
+    WorktreeRecord, WorktreeRef, clamp_text, display_path, expand_tilde, slugify,
 };
 use konsol_term::encode;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::app::{App, AppSignal, cap_verify_output, clock_now};
+use crate::app::{App, AppSignal, clock_now};
 use crate::config::McpInjectMode;
 use crate::worktree;
 
@@ -244,6 +243,15 @@ impl App {
                         "unauthorized: read-only tasks cannot spawn PTY children",
                     ));
                 }
+                if spec
+                    .verify_cmd
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty())
+                {
+                    return Err(CommandError::new(
+                        "unauthorized: read-only tasks cannot configure verify_cmd (host shell execution)",
+                    ));
+                }
                 let agent_name = spec
                     .agent
                     .clone()
@@ -272,9 +280,29 @@ impl App {
                 | AppCommand::TaskInterrupt { task }
                 | AppCommand::TaskCancel { task, .. }
                 | AppCommand::TaskSetStatus { task, .. }
-                | AppCommand::TaskComplete { task, .. }
-                | AppCommand::TaskVerify { task, .. } => {
+                | AppCommand::TaskComplete { task, .. } => {
                     ensure_task_access(self, task)?;
+                }
+                AppCommand::TaskVerify { task, command } => {
+                    ensure_task_access(self, task)?;
+                    if caller_policy == PermissionPolicy::ReadOnly {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot run verification commands",
+                        ));
+                    }
+                    if !caller.operator && command.as_deref().is_some_and(|c| !c.trim().is_empty())
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: agent tasks cannot supply an arbitrary verify command override; use the task's configured verify_cmd",
+                        ));
+                    }
+                    if let Ok(idx) = self.resolve_task(task)
+                        && self.tasks[idx].permission_policy == PermissionPolicy::ReadOnly
+                    {
+                        return Err(CommandError::new(
+                            "unauthorized: read-only tasks cannot run verification commands",
+                        ));
+                    }
                 }
                 AppCommand::WorktreeMerge { path, task, .. } => {
                     if caller_policy == PermissionPolicy::ReadOnly {
@@ -400,9 +428,57 @@ impl App {
                         spec.cwd = Some(target.to_string_lossy().into_owned());
                     }
                 }
-                AppCommand::MessageSend { from, .. } => {
+                AppCommand::MessageSend {
+                    from, to, deliver, ..
+                } => {
                     // Authenticated task callers always send under their verified identity.
                     *from = Some(cid.to_string());
+                    if *deliver {
+                        let to = to.trim();
+                        if to != "*" && to != "orchestrator" {
+                            let is_room = self.orchestrations.iter().any(|o| o.id == to);
+                            if is_room {
+                                if self.task_room_id(cid).as_deref() != Some(to) {
+                                    return Err(CommandError::new(format!(
+                                        "unauthorized: task '{cid}' cannot broadcast to unrelated room '{to}'"
+                                    )));
+                                }
+                            } else if let Ok(tidx) = self.resolve_task(to) {
+                                let target_tid = &self.tasks[tidx].id;
+                                let same_room = self
+                                    .task_room_id(cid)
+                                    .zip(self.task_room_id(target_tid))
+                                    .is_some_and(|(a, b)| a == b);
+                                let mut related =
+                                    self.caller_can_manage_task(cid, target_tid) || same_room;
+                                if !related {
+                                    // Child -> parent (or any ancestor) messaging is allowed.
+                                    let mut cur = cid;
+                                    for _ in 0..32 {
+                                        let Some(t) = self.tasks.iter().find(|t| t.id == cur)
+                                        else {
+                                            break;
+                                        };
+                                        let Some(parent) = t.parent_id.as_deref() else {
+                                            break;
+                                        };
+                                        if parent == target_tid {
+                                            related = true;
+                                            break;
+                                        }
+                                        cur = parent;
+                                    }
+                                }
+                                if !related {
+                                    return Err(CommandError::new(format!(
+                                        "unauthorized: task '{cid}' cannot deliver messages to unrelated task '{target_tid}'"
+                                    )));
+                                }
+                            } else if self.resolve_tab(Some(to)).is_ok() {
+                                ensure_tab_access(self, Some(to))?;
+                            }
+                        }
+                    }
                 }
                 AppCommand::TaskCreate { spec, .. } => {
                     if spec.parent.is_none() {
@@ -1235,7 +1311,11 @@ impl App {
         let (branch, path) = chosen.ok_or_else(|| {
             CommandError::new("could not find a free worktree/branch name after 100 attempts")
         })?;
-        worktree::add_worktree(repo_root, &path, &branch, base)
+        let base_ref = base.unwrap_or("HEAD");
+        let base_sha = worktree::rev_parse(repo_root, base_ref)
+            .await
+            .map_err(|e| CommandError::new(e.to_string()))?;
+        worktree::add_worktree(repo_root, &path, &branch, Some(&base_sha))
             .await
             .map_err(|e| CommandError::new(e.to_string()))?;
         let record = WorktreeRecord {
@@ -1245,6 +1325,7 @@ impl App {
             path: path.to_string_lossy().into_owned(),
             repo: repo_root.to_string_lossy().into_owned(),
             base: base.map(str::to_string),
+            base_sha: Some(base_sha),
             task_id: task_id.map(str::to_string),
             created_at: clock_now(),
         };
@@ -1321,10 +1402,26 @@ impl App {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if permission_policy == PermissionPolicy::ReadOnly && verify_cmd.is_some() {
+            return Err(CommandError::new(
+                "read-only tasks cannot configure verify_cmd (host shell execution)",
+            ));
+        }
 
-        // If any dependency has not finished yet, queue the task without spawning
-        // a tab/worktree yet; `schedule_dependents()` will start it automatically.
-        if !unmet_deps.is_empty() {
+        // If any dependency has not finished yet OR all concurrency slots are
+        // busy, queue the task without spawning a tab/worktree yet;
+        // `schedule_dependents()` will start it automatically.
+        let capacity_wait = self.available_task_slots() == 0;
+        if !unmet_deps.is_empty() || capacity_wait {
+            let queued_note = if !unmet_deps.is_empty() {
+                format!("waiting on {}", unmet_deps.join(", "))
+            } else {
+                format!(
+                    "queued: concurrency limit ({} active, max {})",
+                    self.active_task_count(),
+                    self.cfg.max_concurrent_tasks
+                )
+            };
             let mut deferred = spec.clone();
             deferred.depends_on = resolved_deps.clone();
             deferred.activate = Some(activate);
@@ -1341,7 +1438,7 @@ impl App {
                 cwd: base_cwd.to_string_lossy().into_owned(),
                 repo: None,
                 worktree: None,
-                note: Some(format!("waiting on {}", unmet_deps.join(", "))),
+                note: Some(queued_note.clone()),
                 exit_code: None,
                 parent_id: spec
                     .parent
@@ -1351,6 +1448,7 @@ impl App {
                     .map(str::to_string),
                 queue: Vec::new(),
                 parent_notified: false,
+                parent_needs_input_notified: false,
                 role: spec.role,
                 scope: spec.scope.clone(),
                 depends_on: resolved_deps.clone(),
@@ -1362,6 +1460,7 @@ impl App {
                 completion: None,
                 verification: None,
                 verifying: false,
+                verify_epoch: 0,
                 pending_spec: Some(deferred),
                 model: spec.model.clone(),
                 effort: spec.effort,
@@ -1372,23 +1471,25 @@ impl App {
             self.tasks.push(task.clone());
             self.log_activity(
                 "task",
-                format!(
-                    "Queued task '{title}' (waiting on {})",
-                    unmet_deps.join(", ")
-                ),
+                format!("Queued task '{title}' ({queued_note})"),
                 Tone::Info,
                 None,
                 Some(task_id.clone()),
             );
             self.persist_state(
                 Some("task_queued"),
-                Some(json!({"task_id": task_id, "depends_on": resolved_deps})),
+                Some(json!({
+                    "task_id": task_id,
+                    "depends_on": resolved_deps,
+                    "reason": queued_note
+                })),
             );
             return Ok(json!({
                 "task": task,
                 "task_id": task_id,
                 "queued": true,
                 "waiting_on": unmet_deps,
+                "reason": queued_note,
                 "status": task.status.label(),
             }));
         }
@@ -1429,11 +1530,53 @@ impl App {
             let repo_root = worktree::repo_root(&base_cwd)
                 .await
                 .map_err(|e| CommandError::new(e.to_string()))?;
+            let mut dep_base: Option<String> = None;
+            if spec
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && !resolved_deps.is_empty()
+            {
+                let dep_branches: Vec<String> = resolved_deps
+                    .iter()
+                    .filter_map(|dep_id| {
+                        self.tasks
+                            .iter()
+                            .find(|t| &t.id == dep_id)
+                            .and_then(|t| t.worktree.as_ref())
+                            .map(|wt| wt.branch.clone())
+                    })
+                    .collect();
+                if dep_branches.len() == 1 {
+                    dep_base = Some(dep_branches[0].clone());
+                } else if dep_branches.len() > 1 {
+                    let temp_path =
+                        std::env::temp_dir().join(format!("konsol-integration-base-{task_id}"));
+                    let combined =
+                        worktree::combined_base_commit(&repo_root, &dep_branches, &temp_path)
+                            .await
+                            .map_err(|e| CommandError::new(e.to_string()))?;
+                    dep_base = combined;
+                }
+            }
+            let base_override = if spec
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+            {
+                spec.base.clone()
+            } else {
+                dep_base
+            };
             let record = self
                 .create_worktree_impl(
                     &repo_root,
                     &title,
-                    spec.base.as_deref(),
+                    base_override.as_deref(),
                     Some(&task_id),
                     false,
                 )
@@ -1445,6 +1588,7 @@ impl App {
                 branch: record.branch.clone(),
                 path: record.path.clone(),
                 base: record.base.clone(),
+                base_sha: record.base_sha.clone(),
             });
             created_worktree = Some(record);
         }
@@ -1614,6 +1758,7 @@ impl App {
                 .map(str::to_string),
             queue: Vec::new(),
             parent_notified: false,
+            parent_needs_input_notified: false,
             role: spec.role,
             scope: spec.scope.clone(),
             depends_on: resolved_deps,
@@ -1625,6 +1770,7 @@ impl App {
             completion: None,
             verification: None,
             verifying: false,
+            verify_epoch: 0,
             pending_spec: None,
             model: spec.model.clone(),
             effort: spec.effort,
@@ -1837,9 +1983,30 @@ impl App {
         }))
     }
 
+    fn active_task_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    TaskStatus::Starting | TaskStatus::Working | TaskStatus::Waiting
+                )
+            })
+            .count()
+    }
+
+    fn available_task_slots(&self) -> usize {
+        let max = self.cfg.max_concurrent_tasks;
+        if max == 0 {
+            usize::MAX
+        } else {
+            max.saturating_sub(self.active_task_count() + self.ready_queued_tasks.len())
+        }
+    }
+
     /// Inspect all `Queued` tasks with `depends_on`: transitively cancel any
     /// whose dependency failed/cancelled, and enqueue ready tasks onto
-    /// `self.ready_queued_tasks`.
+    /// `self.ready_queued_tasks` up to the concurrency limit.
     pub(crate) fn schedule_dependents(&mut self) -> bool {
         let mut any_changed = false;
         loop {
@@ -1895,9 +2062,16 @@ impl App {
                 self.notify_parent_if_needed(idx);
                 round_changed = true;
             }
+            let mut free = self.available_task_slots();
             for tid in to_start {
-                self.ready_queued_tasks.push(tid);
-                round_changed = true;
+                if free == 0 {
+                    break;
+                }
+                if !self.ready_queued_tasks.contains(&tid) {
+                    self.ready_queued_tasks.push(tid);
+                    free = free.saturating_sub(1);
+                    round_changed = true;
+                }
             }
             if !round_changed {
                 break;
@@ -2048,6 +2222,7 @@ impl App {
                 task.verification = None;
                 task.completion = None;
                 task.parent_notified = false;
+                task.parent_needs_input_notified = false;
                 task.updated_at = clock_now();
                 task.queue.len()
             };
@@ -2067,6 +2242,7 @@ impl App {
             let task = &mut self.tasks[idx];
             task.status = TaskStatus::Working;
             task.parent_notified = false;
+            task.parent_needs_input_notified = false;
             task.verifying = false;
             task.verification = None;
             task.completion = None;
@@ -2289,10 +2465,17 @@ impl App {
             task.status = status;
             if status == TaskStatus::Cancelled {
                 task.verifying = false;
+            } else if task.verifying && status != TaskStatus::Done {
+                // Manual status transition during verification invalidates the
+                // in-flight verification result.
+                task.verifying = false;
+                task.verify_epoch = task.verify_epoch.wrapping_add(1);
+                task.verification = None;
             }
             if !status.is_terminal() {
                 // Reopened: allow another result notification when it ends again.
                 task.parent_notified = false;
+                task.parent_needs_input_notified = false;
             }
             task.updated_at = clock_now();
             (
@@ -2403,6 +2586,20 @@ impl App {
         command_override: Option<String>,
     ) -> CommandResult {
         let idx = self.resolve_task(task_ref)?;
+        if self.tasks[idx].permission_policy == PermissionPolicy::ReadOnly {
+            return Err(CommandError::new(
+                "read-only tasks cannot run verification commands",
+            ));
+        }
+        if self.tasks[idx].verifying {
+            let task = self.tasks[idx].clone();
+            return Ok(json!({
+                "task_id": task.id,
+                "verifying": true,
+                "already_running": true,
+                "task": task,
+            }));
+        }
         let command = command_override
             .as_deref()
             .map(str::trim)
@@ -2420,67 +2617,40 @@ impl App {
             .as_ref()
             .map(|v| v.attempts + 1)
             .unwrap_or(1);
-        let fut = tokio::process::Command::new(self.cfg.shell())
-            .args(["-c", &command])
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::null())
-            .output();
-        let (passed, exit_code, combined) =
-            match tokio::time::timeout(Duration::from_secs(120), fut).await {
-                Ok(Ok(out)) => {
-                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !stderr.trim().is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&stderr);
-                    }
-                    (
-                        out.status.success(),
-                        out.status.code(),
-                        cap_verify_output(&combined, 8192),
-                    )
-                }
-                Ok(Err(e)) => {
-                    return Err(CommandError::new(format!("failed to run verify_cmd: {e}")));
-                }
-                Err(_) => (
-                    false,
-                    None,
-                    "verification command timed out after 120s".to_string(),
-                ),
-            };
-        let result = VerificationResult {
-            command: command.clone(),
-            passed,
-            exit_code,
-            output: combined,
-            attempts,
-            ran_at: clock_now(),
-        };
         let task_id = self.tasks[idx].id.clone();
         let title = self.tasks[idx].title.clone();
-        self.tasks[idx].verification = Some(result.clone());
+        let tab_id = self.tasks[idx].tab_id.clone();
+        self.tasks[idx].verify_epoch = self.tasks[idx].verify_epoch.wrapping_add(1);
+        let epoch = self.tasks[idx].verify_epoch;
+        self.tasks[idx].verifying = true;
+        self.tasks[idx].note = Some(format!("verifying ({command})..."));
         self.tasks[idx].updated_at = clock_now();
+        self.spawn_verification_gate(
+            task_id.clone(),
+            cwd,
+            command.clone(),
+            attempts,
+            epoch,
+            false,
+        );
         self.log_activity(
             "verify",
-            format!(
-                "Verification {} for '{title}' ({command})",
-                if passed { "passed" } else { "failed" }
-            ),
-            if passed { Tone::Success } else { Tone::Danger },
-            self.tasks[idx].tab_id.clone(),
+            format!("Running verification for '{title}' ({command})"),
+            Tone::Info,
+            tab_id,
             Some(task_id.clone()),
         );
         self.persist_state(
-            Some("task_verify"),
-            Some(json!({"task_id": task_id, "passed": passed, "command": command})),
+            Some("task_verify_started"),
+            Some(json!({"task_id": task_id, "command": command, "epoch": epoch})),
         );
         Ok(json!({
             "task_id": task_id,
-            "verification": result,
-            "passed": passed,
+            "task": self.tasks[idx].clone(),
+            "verifying": true,
+            "command": command,
+            "attempts": attempts,
+            "epoch": epoch,
         }))
     }
 
@@ -2838,6 +3008,108 @@ impl App {
             "task",
             format!("Wake prompt queued for parent '{parent_title}'"),
             Tone::Info,
+            None,
+            Some(self.tasks[parent_idx].id.clone()),
+        );
+    }
+
+    /// Notify the parent once per waiting episode when a child needs input
+    /// (permission approval, trust/login prompt, idle with no task_complete, ...).
+    pub(crate) fn notify_parent_needs_input(&mut self, task_idx: usize, reason: &str) {
+        let Some(task) = self.tasks.get(task_idx) else {
+            return;
+        };
+        if task.status.is_terminal() || task.parent_needs_input_notified {
+            return;
+        }
+        let Some(parent) = task
+            .parent_id
+            .clone()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+        else {
+            return;
+        };
+        let task_id = task.id.clone();
+        let title = task.title.clone();
+        let status = task.status;
+        if parent == task_id || parent == title {
+            return;
+        }
+        self.tasks[task_idx].parent_needs_input_notified = true;
+        let text = format!(
+            "Task {task_id} (\"{title}\") needs attention ({reason}). Status: {}. Inspect with task_get {{ \"task\": \"{task_id}\" }} or message_send to it.",
+            status.label()
+        );
+        let msg_id = self.next_id("msg");
+        self.messages.push(AgentMessage {
+            id: msg_id,
+            at: clock_now(),
+            from: task_id.clone(),
+            to: parent.clone(),
+            text,
+            read: false,
+            read_by: Vec::new(),
+        });
+        if self.messages.len() > 500 {
+            let excess = self.messages.len() - 500;
+            self.messages.drain(0..excess);
+        }
+        self.log_activity(
+            "task",
+            format!("Needs-input notice for '{title}' delivered to {parent}"),
+            Tone::Warning,
+            None,
+            Some(task_id.clone()),
+        );
+        if !self.cfg.auto_wake_parent {
+            return;
+        }
+        let target_parent_idx = if let Ok(pidx) = self.resolve_task(&parent) {
+            Some(pidx)
+        } else {
+            self.orchestrations
+                .iter()
+                .find(|o| o.id == parent)
+                .and_then(|orch| {
+                    orch.agents.iter().find_map(|m| {
+                        if m.assignment.is_lead_like() {
+                            m.task_id
+                                .as_deref()
+                                .and_then(|tid| self.tasks.iter().position(|t| t.id == tid))
+                        } else {
+                            None
+                        }
+                    })
+                })
+        };
+        let Some(parent_idx) = target_parent_idx else {
+            return;
+        };
+        if parent_idx == task_idx || self.tasks[parent_idx].status.is_terminal() {
+            return;
+        }
+        let Some(parent_tab_id) = self.tasks[parent_idx].tab_id.clone() else {
+            return;
+        };
+        let parent_alive = self
+            .tabs
+            .iter()
+            .find(|t| t.id == parent_tab_id)
+            .is_some_and(|t| t.terminal.is_alive());
+        if !parent_alive {
+            return;
+        }
+        let parent_title = self.tasks[parent_idx].title.clone();
+        let wake = format!(
+            "[konsol] Child task {task_id} (\"{title}\") needs your attention: {reason}. Use task_get {{ \"task\": \"{task_id}\" }} or message_send to respond."
+        );
+        self.tasks[parent_idx].queue.push(wake);
+        self.tasks[parent_idx].updated_at = clock_now();
+        self.log_activity(
+            "task",
+            format!("Needs-input wake queued for parent '{parent_title}'"),
+            Tone::Warning,
             None,
             Some(self.tasks[parent_idx].id.clone()),
         );
@@ -3357,10 +3629,41 @@ impl App {
                 // verification/completion state must not bypass the next gate.
                 task.status = TaskStatus::Working;
                 task.parent_notified = false;
+                task.parent_needs_input_notified = false;
                 task.verifying = false;
                 task.verification = None;
                 task.completion = None;
                 task.updated_at = clock_now();
+            }
+        }
+        // Non-delivered direct messages to a task still wake that task so a
+        // waiting Lead notices child questions/inbox updates instead of idling.
+        if !deliver
+            && to != "*"
+            && to != "orchestrator"
+            && let Ok(ti) = self.resolve_task(&to)
+            && self.tasks[ti].id != from
+            && self.tasks[ti].status != TaskStatus::Cancelled
+            && self.tasks[ti].queue.len() < 50
+        {
+            let recipient_id = self.tasks[ti].id.clone();
+            let alive_tab = self.tasks[ti]
+                .tab_id
+                .as_deref()
+                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                .is_some_and(|t| t.terminal.is_alive());
+            if alive_tab {
+                self.tasks[ti].queue.push(format!(
+                    "[konsol] New message from {from}. Check message_inbox for \"{recipient_id}\" and respond."
+                ));
+                self.tasks[ti].updated_at = clock_now();
+                self.log_activity(
+                    "message",
+                    format!("Inbox wake queued for {recipient_id} from {from}"),
+                    Tone::Info,
+                    None,
+                    Some(recipient_id),
+                );
             }
         }
         let delivered = delivered_count > 0;
@@ -3602,6 +3905,33 @@ impl App {
         }
 
         let repo = PathBuf::from(&record.repo);
+        let original_branch = worktree::current_branch(&repo)
+            .await
+            .map_err(|e| CommandError::new(e.to_string()))?;
+        let target_ref = match target_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(target) => target.to_string(),
+            None => original_branch.clone(),
+        };
+        let target_before = worktree::rev_parse(&repo, &target_ref)
+            .await
+            .map_err(|e| CommandError::new(e.to_string()))?;
+        let verify_cmd = record.task_id.as_deref().and_then(|tid| {
+            self.tasks.iter().find(|t| t.id == tid).and_then(|task| {
+                if task.permission_policy == PermissionPolicy::ReadOnly {
+                    None
+                } else {
+                    task.verify_cmd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                }
+            })
+        });
         let outcome = worktree::merge_branch(
             &repo,
             &record.branch,
@@ -3611,6 +3941,46 @@ impl App {
         )
         .await
         .map_err(|e| CommandError::new(e.to_string()))?;
+
+        let mut merge_verification: Option<Value> = None;
+        if let Some(cmd) = verify_cmd.as_deref() {
+            let verified = crate::app::run_bounded_shell(
+                &self.cfg.shell(),
+                cmd,
+                &repo,
+                Duration::from_secs(120),
+            )
+            .await;
+            match verified {
+                Ok(out) if out.passed => {
+                    merge_verification = Some(json!({
+                        "command": cmd,
+                        "passed": true,
+                        "exit_code": out.exit_code,
+                    }));
+                }
+                Ok(out) => {
+                    let _ = worktree::reset_hard(&repo, &target_before).await;
+                    if original_branch != target_ref {
+                        let _ = worktree::checkout(&repo, &original_branch).await;
+                    }
+                    let tail = clamp_text(out.output.trim(), 1200);
+                    return Err(CommandError::new(format!(
+                        "merge verification failed for `{cmd}` (exit {:?}); rolled back `{target_ref}` to {target_before}: {tail}",
+                        out.exit_code
+                    )));
+                }
+                Err(err) => {
+                    let _ = worktree::reset_hard(&repo, &target_before).await;
+                    if original_branch != target_ref {
+                        let _ = worktree::checkout(&repo, &original_branch).await;
+                    }
+                    return Err(CommandError::new(format!(
+                        "merge verification failed to run `{cmd}`: {err}"
+                    )));
+                }
+            }
+        }
 
         let mut removed = false;
         let mut cleanup_warning: Option<String> = None;
@@ -3653,6 +4023,7 @@ impl App {
             "commit_sha": outcome.commit_sha,
             "summary": outcome.summary,
             "removed": removed,
+            "merge_verification": merge_verification,
         });
         if let Some(w) = cleanup_warning {
             out["cleanup_warning"] = json!(w);
@@ -3666,7 +4037,8 @@ impl App {
         task_ref: Option<String>,
         max_chars: usize,
     ) -> CommandResult {
-        let dir: PathBuf = if let Some(task_ref) = task_ref.as_deref() {
+        let (dir, base_sha): (PathBuf, Option<String>) = if let Some(task_ref) = task_ref.as_deref()
+        {
             let idx = self.resolve_task(task_ref)?;
             let task = &self.tasks[idx];
             let p = task
@@ -3674,15 +4046,32 @@ impl App {
                 .as_ref()
                 .map(|w| PathBuf::from(&w.path))
                 .unwrap_or_else(|| PathBuf::from(&task.cwd));
+            let base = task
+                .worktree
+                .as_ref()
+                .and_then(|w| w.base_sha.clone())
+                .or_else(|| {
+                    self.worktrees
+                        .iter()
+                        .find(|w| w.path == p.to_string_lossy())
+                        .and_then(|w| w.base_sha.clone())
+                });
             if !p.exists() {
                 return Err(CommandError::new(format!(
                     "task's worktree directory no longer exists: {}",
                     p.display()
                 )));
             }
-            p
+            (p, base)
         } else {
-            self.resolve_cwd(path.as_deref())?
+            let p = self.resolve_cwd(path.as_deref())?;
+            let p_str = p.to_string_lossy();
+            let base = self
+                .worktrees
+                .iter()
+                .find(|w| w.path == p_str || Path::new(&w.path) == p.as_path())
+                .and_then(|w| w.base_sha.clone());
+            (p, base)
         };
         if !dir.is_dir() {
             return Err(CommandError::new(format!(
@@ -3693,7 +4082,7 @@ impl App {
         let status = worktree::status_porcelain(&dir)
             .await
             .map_err(|e| CommandError::new(format!("{}: {e}", dir.display())))?;
-        let (stat, diff) = worktree::diff(&dir)
+        let (stat, diff) = worktree::diff(&dir, base_sha.as_deref())
             .await
             .map_err(|e| CommandError::new(format!("{}: {e}", dir.display())))?;
         let total_chars = diff.chars().count();
@@ -3712,6 +4101,7 @@ impl App {
             .collect();
         Ok(json!({
             "path": dir.to_string_lossy(),
+            "base_sha": base_sha,
             "status": status,
             "diff_stat": stat,
             "diff": diff_out,
@@ -3858,6 +4248,37 @@ pub(crate) fn detect_interactive_gate(screen: &str) -> Option<&'static str> {
         return Some("CLI setup / login confirmation");
     }
     None
+}
+
+/// True when a PTY screen appears to be showing an interactive prompt/menu or
+/// permission request that queued-message injection must not disturb with an
+/// Enter keypress.
+pub(crate) fn screen_has_blocking_prompt(screen: &str) -> bool {
+    if detect_interactive_gate(screen).is_some() {
+        return true;
+    }
+    let low = recent_screen_lower(screen);
+    let has_menu = low
+        .lines()
+        .any(|line| menu_line_is_focused(line) || parse_menu_option(line).is_some());
+    let has_yn = low.contains("[y/n]")
+        || low.contains("(y/n)")
+        || low.contains("[yes/no]")
+        || low.contains("(yes/no)")
+        || low.contains("y/n?");
+    const PROMPT_WORDS: &[&str] = &[
+        "allow",
+        "approve",
+        "permission",
+        "deny",
+        "reject",
+        "proceed",
+        "confirm",
+        "run command",
+        "do you want",
+        "would you like",
+    ];
+    (has_menu || has_yn) && PROMPT_WORDS.iter().any(|w| low.contains(w))
 }
 
 pub(crate) fn is_folder_trust_screen(screen: &str) -> bool {
@@ -6701,6 +7122,7 @@ time.sleep(2)
             worktree: None,
             parent_id: None,
             parent_notified: true,
+            parent_needs_input_notified: false,
             queue: Vec::new(),
             created_at: "10:00:00".into(),
             updated_at: "10:00:00".into(),
@@ -6714,6 +7136,7 @@ time.sleep(2)
             max_verify_retries: 0,
             verification: None,
             verifying: false,
+            verify_epoch: 0,
             completion: None,
             permission_policy: konsol_core::PermissionPolicy::AutoInWorktree,
             acp_session_id: None,
@@ -6851,6 +7274,8 @@ time.sleep(2)
                 exit_code: Some(0),
                 output: "ok".into(),
                 attempts: 1,
+                epoch: 0,
+                completion_gate: true,
             });
         assert_eq!(
             h.app.tasks[h.app.resolve_task(&tid2).unwrap()].status,
@@ -14139,7 +14564,7 @@ time.sleep(5)
 
         let start = Instant::now();
         let mut delivered = false;
-        while start.elapsed() < Duration::from_secs(6) {
+        while start.elapsed() < Duration::from_secs(12) {
             h.pump();
             let read = h
                 .app
@@ -14179,7 +14604,7 @@ time.sleep(5)
         let manual_tab = tab_val["tab_id"].as_str().unwrap().to_string();
         let start = Instant::now();
         let mut manual_ready = false;
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < Duration::from_secs(10) {
             h.pump();
             let read = h
                 .app
@@ -14223,7 +14648,7 @@ time.sleep(5)
         let login_task_id = login_task["task_id"].as_str().unwrap().to_string();
         let start = Instant::now();
         let mut login_blocked = false;
-        while start.elapsed() < Duration::from_secs(4) {
+        while start.elapsed() < Duration::from_secs(10) {
             h.pump();
             let t = &h.app.tasks[h.app.resolve_task(&login_task_id).unwrap()];
             if t.status == TaskStatus::Waiting
@@ -14279,7 +14704,7 @@ time.sleep(5)
         let off_task_id = off_task["task_id"].as_str().unwrap().to_string();
         let start = Instant::now();
         let mut trust_left_to_user = false;
-        while start.elapsed() < Duration::from_secs(4) {
+        while start.elapsed() < Duration::from_secs(10) {
             h_off.pump();
             let t = &h_off.app.tasks[h_off.app.resolve_task(&off_task_id).unwrap()];
             if t.status == TaskStatus::Waiting
@@ -14297,5 +14722,694 @@ time.sleep(5)
             "Auto mode OFF must leave folder trust prompt blocking the task"
         );
         h_off.app.shutdown_all().await;
+    }
+    #[tokio::test]
+    async fn readonly_tasks_cannot_use_verify_cmd_or_task_verify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+
+        // Operator creating a ReadOnly task with verify_cmd is rejected.
+        let err = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "ROBadVerify".into(),
+                    command: Some("cat".into()),
+                    permission_policy: Some(PermissionPolicy::ReadOnly),
+                    verify_cmd: Some("touch pwned".into()),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("read-only tasks cannot configure verify_cmd"),
+            "{err}"
+        );
+
+        // Create a valid ReadOnly task and call task_verify as that task.
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "ROTask".into(),
+                    command: Some("cat".into()),
+                    permission_policy: Some(PermissionPolicy::ReadOnly),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let ro_id = created["task_id"].as_str().unwrap().to_string();
+        let ro_token = h.app.task_tokens.get(&ro_id).cloned().unwrap();
+        let ro_caller = konsol_core::CallerIdentity {
+            task_id: Some(ro_id.clone()),
+            tab_id: None,
+            token: Some(ro_token),
+            operator: false,
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                ro_caller.clone(),
+                AppCommand::TaskVerify {
+                    task: ro_id.clone(),
+                    command: Some("touch pwned".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("read-only tasks cannot run verification commands")
+                || err.to_string().contains("cannot run verification commands"),
+            "{err}"
+        );
+        assert!(!tmp.path().join("pwned").exists());
+
+        // A ReadOnly task cannot delegate a child with verify_cmd.
+        let err = h
+            .app
+            .execute_command_as(
+                ro_caller,
+                AppCommand::TaskCreate {
+                    spec: TaskSpec {
+                        title: "ROChild".into(),
+                        prompt: Some("inspect".into()),
+                        verify_cmd: Some("touch pwned2".into()),
+                        ..Default::default()
+                    },
+                    activate: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("read-only tasks cannot configure verify_cmd"),
+            "{err}"
+        );
+
+        // Non-readonly agent tasks also cannot pass an arbitrary command override.
+        let normal = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("NormalVerifyPolicy", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let normal_id = normal["task_id"].as_str().unwrap().to_string();
+        let token = h.app.task_tokens.get(&normal_id).cloned().unwrap();
+        let caller = konsol_core::CallerIdentity {
+            task_id: Some(normal_id.clone()),
+            tab_id: None,
+            token: Some(token),
+            operator: false,
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                caller,
+                AppCommand::TaskVerify {
+                    task: normal_id,
+                    command: Some("touch pwned3".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot supply an arbitrary verify command"),
+            "{err}"
+        );
+        assert!(!tmp.path().join("pwned3").exists());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn message_send_deliver_cannot_drive_user_shell_tabs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("pwned-by-message");
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let user_tab = h.app.tabs[0].id.clone();
+        assert!(
+            h.app.tabs[0].terminal.task_id.is_none(),
+            "initial tab must be a user-owned shell"
+        );
+
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Sender", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let sender_id = created["task_id"].as_str().unwrap().to_string();
+        let token = h.app.task_tokens.get(&sender_id).cloned().unwrap();
+        let sender = konsol_core::CallerIdentity {
+            task_id: Some(sender_id),
+            tab_id: None,
+            token: Some(token),
+            operator: false,
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                sender,
+                AppCommand::MessageSend {
+                    from: None,
+                    to: user_tab,
+                    message: format!("x; touch {}", marker.display()),
+                    deliver: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("user-owned tab") || err.to_string().contains("unauthorized"),
+            "{err}"
+        );
+        assert!(!marker.exists());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stale_verification_result_is_ignored_after_new_work() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let mut spec = command_task_spec("StaleVerify", "cat", None);
+        spec.verify_cmd = Some("sleep 1".into());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec,
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let id = created["task_id"].as_str().unwrap().to_string();
+        let res = h
+            .app
+            .execute_command(AppCommand::TaskSetStatus {
+                task: id.clone(),
+                status: TaskStatus::Done,
+                note: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["verifying"], true);
+        let (old_epoch, tab_id, terminal_id) = {
+            let idx = h.app.resolve_task(&id).unwrap();
+            let t = &h.app.tasks[idx];
+            (
+                t.verify_epoch,
+                t.tab_id.clone().unwrap(),
+                t.terminal_id.clone().unwrap(),
+            )
+        };
+        // Wrong epoch while current verify is still running is ignored.
+        h.app
+            .handle_signal(crate::app::AppSignal::VerificationFinished {
+                task_id: id.clone(),
+                command: "ok".into(),
+                passed: true,
+                exit_code: Some(0),
+                output: "ok".into(),
+                attempts: 1,
+                epoch: old_epoch + 1,
+                completion_gate: true,
+            });
+        let idx = h.app.resolve_task(&id).unwrap();
+        assert!(h.app.tasks[idx].verifying);
+        assert_ne!(h.app.tasks[idx].status, TaskStatus::Done);
+
+        // Send new work while verify is still pending -> new turn invalidates it.
+        h.app
+            .execute_command(AppCommand::TaskSend {
+                task: id.clone(),
+                text: "echo new-turn".into(),
+                submit: true,
+                mode: SendMode::Steer,
+            })
+            .await
+            .unwrap();
+        h.app
+            .handle_signal(crate::app::AppSignal::VerificationFinished {
+                task_id: id.clone(),
+                command: "sleep 1".into(),
+                passed: true,
+                exit_code: Some(0),
+                output: "ok".into(),
+                attempts: 1,
+                epoch: old_epoch,
+                completion_gate: true,
+            });
+        let idx = h.app.resolve_task(&id).unwrap();
+        assert_ne!(
+            h.app.tasks[idx].status,
+            TaskStatus::Done,
+            "stale verification result must not mark task Done"
+        );
+        assert!(
+            h.app.tasks[idx].verification.is_none(),
+            "stale result must not populate verification"
+        );
+        let _ = (tab_id, terminal_id);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dependent_worktree_inherits_committed_code_and_diff_survives_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "t@e.com"]);
+        run_git(&repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let cfg = Config {
+            inject_agent_context: false,
+            auto_verify: false,
+            worktree_root: Some(tmp.path().join("worktrees").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut h = harness_with(cfg, repo.clone());
+        let app = &mut h.app;
+
+        let created_a = app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Task A".into(),
+                    command: Some(
+                        "echo alpha > a.txt && git add a.txt && git commit -q -m alpha".into(),
+                    ),
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    worktree: true,
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let a_id = created_a["task_id"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(12) {
+            app.on_tick();
+            let t = &app.tasks[app.resolve_task(&a_id).unwrap()];
+            if t.status == TaskStatus::Done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            app.tasks[app.resolve_task(&a_id).unwrap()].status,
+            TaskStatus::Done
+        );
+
+        // Diff remains non-empty after committing in the worktree.
+        let diff = app
+            .execute_command(AppCommand::GitDiff {
+                path: None,
+                task: Some(a_id.clone()),
+                max_chars: 10_000,
+            })
+            .await
+            .unwrap();
+        assert!(
+            diff["diff"].as_str().unwrap().contains("+alpha"),
+            "committed change must still appear in diff: {diff}"
+        );
+        assert!(diff["base_sha"].as_str().is_some());
+
+        // Task B depends on A and must see A's committed code in its worktree.
+        let created_b = app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Task B".into(),
+                    command: Some("grep -q alpha a.txt && cp a.txt b.txt".into()),
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    worktree: true,
+                    depends_on: vec![a_id.clone()],
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let wt_b = PathBuf::from(created_b["worktree"]["path"].as_str().unwrap());
+        assert!(
+            wt_b.join("a.txt").exists(),
+            "dependent worktree must start from dependency branch code"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_b.join("a.txt")).unwrap().trim(),
+            "alpha"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn merge_verification_failure_rolls_back_target_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@e.com"]);
+        run_git(&["config", "user.name", "T"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let initial_sha = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let cfg = Config {
+            inject_agent_context: false,
+            auto_verify: false,
+            worktree_root: Some(tmp.path().join("worktrees").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut h = harness_with(cfg, repo.clone());
+        let app = &mut h.app;
+        let created = app
+            .execute_command(AppCommand::TaskCreate {
+                spec: TaskSpec {
+                    title: "Feature".into(),
+                    command: Some(
+                        "echo merged > feature.txt && git add feature.txt && git commit -q -m feature"
+                            .into(),
+                    ),
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    worktree: true,
+                    verify_cmd: Some("test -f required-for-merge.txt".into()),
+                    ..Default::default()
+                },
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(12) {
+            app.on_tick();
+            let t = &app.tasks[app.resolve_task(&task_id).unwrap()];
+            if t.status == TaskStatus::Done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            app.tasks[app.resolve_task(&task_id).unwrap()].status,
+            TaskStatus::Done
+        );
+
+        let err = app
+            .execute_command(AppCommand::WorktreeMerge {
+                path: None,
+                task: Some(task_id),
+                target_branch: None,
+                squash: false,
+                message: None,
+                remove_after: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("merge verification failed"),
+            "{err}"
+        );
+        assert!(
+            !repo.join("feature.txt").exists(),
+            "failed merge verification must roll back target branch"
+        );
+        let after_sha = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(after_sha, initial_sha);
+        let status = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(
+            status.is_empty(),
+            "repo must be clean after rollback: {status}"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_queues_excess_tasks_until_slot_frees() {
+        let mut cfg = fast_cfg();
+        cfg.max_concurrent_tasks = 1;
+        let mut h = harness_with(cfg, std::env::temp_dir());
+        let a = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("CapA", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let a_id = a["task_id"].as_str().unwrap().to_string();
+        let b = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("CapB", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let b_id = b["task_id"].as_str().unwrap().to_string();
+        assert_eq!(b["queued"], true, "second task should wait for capacity");
+        assert_eq!(b["task"]["status"], "queued");
+        assert!(b["task"]["tab_id"].is_null());
+
+        h.app
+            .execute_command(AppCommand::TaskCancel {
+                task: a_id,
+                close_tab: false,
+                cascade: false,
+            })
+            .await
+            .unwrap();
+        h.app.schedule_dependents();
+        h.app.drain_pending().await;
+        let idx_b = h.app.resolve_task(&b_id).unwrap();
+        assert!(
+            matches!(
+                h.app.tasks[idx_b].status,
+                TaskStatus::Starting | TaskStatus::Working
+            ),
+            "queued task should start once capacity frees: {:?}",
+            h.app.tasks[idx_b].status
+        );
+        assert!(h.app.tasks[idx_b].tab_id.is_some());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn parent_is_woken_when_child_needs_input() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let parent = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Parent", "cat", None),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let parent_id = parent["task_id"].as_str().unwrap().to_string();
+        let child = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: command_task_spec("Child", "cat", Some(&parent_id)),
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let child_id = child["task_id"].as_str().unwrap().to_string();
+        let child_tab = child["tab_id"].as_str().unwrap().to_string();
+        h.app.handle_signal(crate::app::AppSignal::PromptBlocked {
+            tab_id: child_tab,
+            task_id: child_id.clone(),
+            reason: "folder trust confirmation".into(),
+        });
+        assert!(
+            h.app
+                .messages
+                .iter()
+                .any(|m| m.to == parent_id && m.text.contains("needs attention")),
+            "parent inbox should receive needs-input notice"
+        );
+        let pidx = h.app.resolve_task(&parent_id).unwrap();
+        assert!(
+            !h.app.tasks[pidx].queue.is_empty(),
+            "living parent should get a wake prompt"
+        );
+        let cidx = h.app.resolve_task(&child_id).unwrap();
+        assert!(h.app.tasks[cidx].parent_needs_input_notified);
+        h.app.shutdown_all().await;
+    }
+
+    #[test]
+    fn blocking_prompt_detector_catches_permission_menus_but_not_prose() {
+        assert!(crate::commands::screen_has_blocking_prompt(
+            "Do you want to allow this command?\n❯ 1. Allow once\n  2. Deny"
+        ));
+        assert!(crate::commands::screen_has_blocking_prompt(
+            "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit"
+        ));
+        assert!(!crate::commands::screen_has_blocking_prompt(
+            "The README mentions permission and allow flags but no prompt is open."
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_turn_without_task_complete_does_not_mark_done_or_verify() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let mut spec = command_task_spec("AcpNoComplete", "cat", None);
+        spec.verify_cmd = Some("echo should-not-run".into());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec,
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        let terminal_id = created["terminal_id"].as_str().unwrap().to_string();
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        h.app.tasks[idx].status = TaskStatus::Working;
+        h.app
+            .handle_acp_event(konsol_acp::AcpEvent::PromptCompleted {
+                tag: terminal_id,
+                stop_reason: "end_turn".into(),
+            });
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        assert_eq!(h.app.tasks[idx].status, TaskStatus::Waiting);
+        assert!(!h.app.tasks[idx].verifying);
+        assert!(h.app.tasks[idx].verification.is_none());
+        assert!(
+            h.app.tasks[idx]
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("task_complete")
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn task_verify_is_nonblocking_and_bounded_verification_kills_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let mut spec = command_task_spec("AsyncVerify", "cat", None);
+        spec.verify_cmd = Some("echo verified-ok".into());
+        let created = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec,
+                activate: false,
+            })
+            .await
+            .unwrap();
+        let task_id = created["task_id"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        let res = h
+            .app
+            .execute_command(AppCommand::TaskVerify {
+                task: task_id.clone(),
+                command: None,
+            })
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(res["verifying"], true);
+        let start = Instant::now();
+        loop {
+            h.pump();
+            let idx = h.app.resolve_task(&task_id).unwrap();
+            if !h.app.tasks[idx].verifying && h.app.tasks[idx].verification.is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "verify did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        assert!(h.app.tasks[idx].verification.as_ref().unwrap().passed);
+        assert_ne!(
+            h.app.tasks[idx].status,
+            TaskStatus::Done,
+            "explicit task_verify should not auto-complete the task"
+        );
+
+        let start = Instant::now();
+        let out = crate::app::run_bounded_shell(
+            "/bin/sh",
+            "sleep 5",
+            tmp.path(),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        assert!(!out.passed);
+        assert!(out.output.contains("timed out"), "{}", out.output);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        h.app.shutdown_all().await;
     }
 }

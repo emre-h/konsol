@@ -95,6 +95,8 @@ pub enum AppSignal {
         exit_code: Option<i32>,
         output: String,
         attempts: u32,
+        epoch: u64,
+        completion_gate: bool,
     },
 }
 
@@ -594,6 +596,96 @@ enum OverlayAction {
         identity_file: String,
     },
     ConfirmQuit,
+}
+
+pub(crate) struct BoundedShellOutput {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+/// Run a shell command in its own process group with a hard timeout. On timeout
+/// the whole process group is killed so verification commands cannot leak
+/// background children or block the main TUI loop.
+pub(crate) async fn run_bounded_shell(
+    shell: &str,
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<BoundedShellOutput, String> {
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new(shell);
+    cmd.args(["-c", command])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn verification command: {e}"))?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout.take() {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr.take() {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let out_buf = out_reader.await.unwrap_or_default();
+            let err_buf = err_reader.await.unwrap_or_default();
+            let mut combined = String::from_utf8_lossy(&out_buf).into_owned();
+            let stderr_text = String::from_utf8_lossy(&err_buf);
+            if !stderr_text.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr_text);
+            }
+            Ok(BoundedShellOutput {
+                passed: status.success(),
+                exit_code: status.code(),
+                output: combined,
+            })
+        }
+        Ok(Err(err)) => Err(format!("failed to wait for verification command: {err}")),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-s", "KILL", "--", &format!("-{pid}")])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = out_reader.await;
+            let _ = err_reader.await;
+            Ok(BoundedShellOutput {
+                passed: false,
+                exit_code: None,
+                output: format!(
+                    "verification command timed out after {}s (process group killed)",
+                    timeout.as_secs()
+                ),
+            })
+        }
+    }
 }
 
 pub struct App {
@@ -2349,6 +2441,7 @@ impl App {
                 && matches!(task.status, TaskStatus::Waiting | TaskStatus::Starting)
             {
                 task.status = TaskStatus::Working;
+                task.parent_needs_input_notified = false;
                 task.updated_at = clock_now();
             }
         }
@@ -2713,6 +2806,7 @@ impl App {
                         && matches!(task.status, TaskStatus::Starting | TaskStatus::Waiting)
                     {
                         task.status = TaskStatus::Working;
+                        task.parent_needs_input_notified = false;
                         if task
                             .note
                             .as_deref()
@@ -2747,8 +2841,11 @@ impl App {
                     format!("Paused prompt for '{task_title}': waiting for {reason}"),
                     Tone::Warning,
                     Some(tab_id),
-                    Some(task_id),
+                    Some(task_id.clone()),
                 );
+                if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
+                    self.notify_parent_needs_input(idx, &format!("waiting for {reason}"));
+                }
             }
             AppSignal::PromptTimedOut {
                 tab_id,
@@ -2775,8 +2872,14 @@ impl App {
                     format!("Prompt delivery timed out for '{task_title}' ({reason})"),
                     Tone::Danger,
                     Some(tab_id),
-                    Some(task_id),
+                    Some(task_id.clone()),
                 );
+                if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
+                    self.notify_parent_needs_input(
+                        idx,
+                        &format!("prompt timed out waiting for {reason}"),
+                    );
+                }
             }
             AppSignal::TrustAutoConfirmed {
                 tab_id,
@@ -2908,14 +3011,24 @@ impl App {
                 exit_code,
                 output,
                 attempts,
+                epoch,
+                completion_gate,
             } => {
                 self.handle_verification_finished(
-                    &task_id, command, passed, exit_code, output, attempts,
+                    &task_id,
+                    command,
+                    passed,
+                    exit_code,
+                    output,
+                    attempts,
+                    epoch,
+                    completion_gate,
                 );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_verification_finished(
         &mut self,
         task_id: &str,
@@ -2924,6 +3037,8 @@ impl App {
         exit_code: Option<i32>,
         output: String,
         attempts: u32,
+        epoch: u64,
+        completion_gate: bool,
     ) {
         let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
             return;
@@ -2932,6 +3047,10 @@ impl App {
         // by a delayed verification result.
         if self.tasks[idx].status == TaskStatus::Cancelled {
             self.tasks[idx].verifying = false;
+            return;
+        }
+        // Stale async result from an older verification run / interrupted turn.
+        if !self.tasks[idx].verifying || self.tasks[idx].verify_epoch != epoch {
             return;
         }
         let capped_output = cap_verify_output(&output, 8192);
@@ -2954,6 +3073,51 @@ impl App {
                 task.tab_id.clone(),
             )
         };
+        if !completion_gate {
+            let task = &mut self.tasks[idx];
+            task.note = Some(if passed {
+                format!("verified ({command})")
+            } else {
+                format!("verification failed: {command}")
+            });
+            if let Some(tid) = &tab_id
+                && let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == tid)
+                && tab.terminal.is_acp()
+            {
+                tab.terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::System,
+                    title: Some(format!(
+                        "Task verification {}: {command}",
+                        if passed { "passed" } else { "failed" }
+                    )),
+                    text: clamp_text(&capped_output, 400),
+                    tone: if passed { Tone::Success } else { Tone::Danger },
+                    status: Some(if passed { "passed" } else { "failed" }.into()),
+                    call_id: None,
+                });
+            }
+            self.log_activity(
+                "verify",
+                format!(
+                    "Verification {} for '{title}' ({command})",
+                    if passed { "passed" } else { "failed" }
+                ),
+                if passed { Tone::Success } else { Tone::Danger },
+                tab_id,
+                Some(task_id.to_string()),
+            );
+            self.persist_state(
+                Some("task_verify"),
+                Some(json!({
+                    "task_id": task_id,
+                    "passed": passed,
+                    "command": command,
+                    "attempts": attempts
+                })),
+            );
+            return;
+        }
         if passed {
             {
                 let task = &mut self.tasks[idx];
@@ -3072,7 +3236,9 @@ impl App {
         let Some(task) = self.tasks.get(idx) else {
             return false;
         };
-        if task.status == TaskStatus::Cancelled {
+        if task.status == TaskStatus::Cancelled
+            || task.permission_policy == PermissionPolicy::ReadOnly
+        {
             return false;
         }
         if task.verifying {
@@ -3094,11 +3260,13 @@ impl App {
         let title = task.title.clone();
         let tab_id = task.tab_id.clone();
         let cwd = PathBuf::from(&task.cwd);
+        self.tasks[idx].verify_epoch = self.tasks[idx].verify_epoch.wrapping_add(1);
+        let epoch = self.tasks[idx].verify_epoch;
         self.tasks[idx].status = TaskStatus::Working;
         self.tasks[idx].verifying = true;
         self.tasks[idx].note = Some(format!("verifying ({cmd})..."));
         self.tasks[idx].updated_at = clock_now();
-        self.spawn_verification_gate(task_id.clone(), cwd, cmd.clone(), attempts);
+        self.spawn_verification_gate(task_id.clone(), cwd, cmd.clone(), attempts, epoch, true);
         self.log_activity(
             "verify",
             format!("Running verification gate for '{title}': {cmd}"),
@@ -3109,61 +3277,42 @@ impl App {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_verification_gate(
         &self,
         task_id: String,
         cwd: PathBuf,
         command: String,
         attempts: u32,
+        epoch: u64,
+        completion_gate: bool,
     ) {
         let signal_tx = self.signal_tx.clone();
         let shell = self.cfg.shell();
         tokio::spawn(async move {
-            let fut = tokio::process::Command::new(&shell)
-                .args(["-c", &command])
-                .current_dir(&cwd)
-                .stdin(std::process::Stdio::null())
-                .output();
-            match tokio::time::timeout(Duration::from_secs(120), fut).await {
-                Ok(Ok(out)) => {
-                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !stderr.trim().is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&stderr);
-                    }
-                    let _ = signal_tx.send(AppSignal::VerificationFinished {
-                        task_id,
-                        command,
-                        passed: out.status.success(),
-                        exit_code: out.status.code(),
-                        output: cap_verify_output(&combined, 8192),
-                        attempts,
-                    });
-                }
-                Ok(Err(err)) => {
-                    let _ = signal_tx.send(AppSignal::VerificationFinished {
-                        task_id,
-                        command,
-                        passed: false,
-                        exit_code: None,
-                        output: format!("failed to run verification command: {err}"),
-                        attempts,
-                    });
-                }
-                Err(_) => {
-                    let _ = signal_tx.send(AppSignal::VerificationFinished {
-                        task_id,
-                        command,
-                        passed: false,
-                        exit_code: None,
-                        output: "verification command timed out after 120s".to_string(),
-                        attempts,
-                    });
-                }
-            }
+            let (passed, exit_code, output) =
+                match run_bounded_shell(&shell, &command, &cwd, Duration::from_secs(120)).await {
+                    Ok(out) => (
+                        out.passed,
+                        out.exit_code,
+                        cap_verify_output(&out.output, 8192),
+                    ),
+                    Err(err) => (
+                        false,
+                        None,
+                        format!("failed to run verification command: {err}"),
+                    ),
+                };
+            let _ = signal_tx.send(AppSignal::VerificationFinished {
+                task_id,
+                command,
+                passed,
+                exit_code,
+                output,
+                attempts,
+                epoch,
+                completion_gate,
+            });
         });
     }
 
@@ -3400,8 +3549,10 @@ impl App {
                         return;
                     }
                     let has_queued = !self.tasks[idx].queue.is_empty();
+                    let has_completion = self.tasks[idx].completion.is_some();
                     if !has_queued
                         && stop_reason != "cancelled"
+                        && has_completion
                         && self.trigger_verify_gate_if_needed(idx)
                     {
                         self.persist_state(
@@ -3412,17 +3563,32 @@ impl App {
                         );
                         return;
                     }
-                    let task = &mut self.tasks[idx];
-                    if stop_reason == "cancelled" {
-                        task.status = TaskStatus::Waiting;
-                        task.note = Some("turn cancelled".into());
-                    } else if task.completion.is_some() {
-                        task.status = TaskStatus::Done;
-                    } else {
-                        task.status = TaskStatus::Waiting;
+                    let (needs_input, terminal_now) = {
+                        let task = &mut self.tasks[idx];
+                        if stop_reason == "cancelled" {
+                            task.status = TaskStatus::Waiting;
+                            task.note = Some("turn cancelled".into());
+                            (false, false)
+                        } else if task.completion.is_some() {
+                            task.status = TaskStatus::Done;
+                            task.note = Some("completed".into());
+                            (false, true)
+                        } else {
+                            // ACP turns only complete a task via task_complete;
+                            // silently finishing a turn must not mark Done or
+                            // trigger verify_cmd.
+                            task.status = TaskStatus::Waiting;
+                            task.note = Some("turn complete — waiting for task_complete".into());
+                            (true, false)
+                        }
+                    };
+                    if needs_input {
+                        self.notify_parent_needs_input(
+                            idx,
+                            "turn ended without task_complete (awaiting agent input)",
+                        );
                     }
-                    task.updated_at = clock_now();
-                    if task.status.is_terminal() {
+                    if terminal_now {
                         self.notify_parent_if_needed(idx);
                         self.schedule_dependents();
                     }
@@ -3728,6 +3894,10 @@ impl App {
                     self.tasks[ti].status = TaskStatus::Waiting;
                     self.tasks[ti].note = Some(format!("awaiting approval: {title}"));
                     self.tasks[ti].updated_at = clock_now();
+                    self.notify_parent_needs_input(
+                        ti,
+                        &format!("awaiting permission approval: {title}"),
+                    );
                 }
                 self.sync_permission_widget(tab_idx);
                 self.toast(
@@ -4244,13 +4414,16 @@ impl App {
             let (title, task_id, exit_code) = (task.title.clone(), task.id.clone(), task.exit_code);
             changed = true;
             match status {
-                TaskStatus::Waiting => self.log_activity(
-                    "task",
-                    format!("Task waiting (idle): {title}"),
-                    Tone::Warning,
-                    None,
-                    Some(task_id),
-                ),
+                TaskStatus::Waiting => {
+                    self.log_activity(
+                        "task",
+                        format!("Task waiting (idle): {title}"),
+                        Tone::Warning,
+                        None,
+                        Some(task_id),
+                    );
+                    self.notify_parent_needs_input(i, "idle / waiting for input");
+                }
                 TaskStatus::Done => self.log_activity(
                     "task",
                     format!("Task finished: {title}"),
@@ -4296,11 +4469,24 @@ impl App {
             else {
                 continue;
             };
-            let ready = if let Some(acp) = &tab.terminal.acp {
+            let pending_permission = self.permissions.iter().any(|p| {
+                p.status.is_pending()
+                    && (p.tab_id == tab.id || p.task_id.as_deref() == Some(task.id.as_str()))
+            });
+            let ready = if pending_permission {
+                false
+            } else if let Some(acp) = &tab.terminal.acp {
                 acp.is_alive() && !acp.is_busy()
             } else if let Some(handle) = &tab.terminal.handle {
                 let rt = handle.runtime();
-                rt.alive && rt.idle_ms() >= queue_idle
+                if !rt.alive || rt.idle_ms() < queue_idle {
+                    false
+                } else {
+                    // Never inject Enter while an interactive/permission prompt
+                    // is visible: it could confirm the highlighted option.
+                    let screen = handle.screen_text(false, 30);
+                    !crate::commands::screen_has_blocking_prompt(&screen)
+                }
             } else {
                 false
             };
@@ -4327,6 +4513,7 @@ impl App {
                     }
                     task.status = TaskStatus::Working;
                     task.parent_notified = false;
+                    task.parent_needs_input_notified = false;
                     task.verifying = false;
                     task.verification = None;
                     task.completion = None;

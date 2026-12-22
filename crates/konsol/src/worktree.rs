@@ -50,6 +50,98 @@ pub async fn branch_exists(repo: &Path, branch: &str) -> bool {
     }
 }
 
+/// Resolve any git revision (branch, tag, SHA, HEAD) to a full commit SHA.
+pub async fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
+    let out = git(
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+        Some(repo),
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "cannot resolve git revision '{rev}': {}",
+            stderr_trim(&out)
+        ));
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err(anyhow!("git revision '{rev}' resolved to an empty SHA"));
+    }
+    Ok(sha)
+}
+
+/// Build a single base commit containing the combined code of multiple
+/// dependency branches. Returns `None` when no branches are supplied.
+/// A temporary detached worktree performs the merges and is always removed.
+pub async fn combined_base_commit(
+    repo: &Path,
+    branches: &[String],
+    temp_path: &Path,
+) -> Result<Option<String>> {
+    let branches: Vec<&str> = branches
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if branches.is_empty() {
+        return Ok(None);
+    }
+    if branches.len() == 1 {
+        return Ok(Some(rev_parse(repo, branches[0]).await?));
+    }
+    let head = rev_parse(repo, "HEAD").await?;
+    if let Some(parent) = temp_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("cannot create temp worktree parent {}", parent.display()))?;
+    }
+    let path_str = temp_path.to_string_lossy().to_string();
+    let add = git(
+        &["worktree", "add", "--detach", &path_str, &head],
+        Some(repo),
+    )
+    .await?;
+    if !add.status.success() {
+        return Err(anyhow!(
+            "failed to create temporary integration worktree: {}",
+            stderr_trim(&add)
+        ));
+    }
+    let mut merged_sha = head;
+    let mut merge_error: Option<String> = None;
+    for branch in branches {
+        let out = git(
+            &[
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                &format!("konsol integration base: {branch}"),
+                branch,
+            ],
+            Some(temp_path),
+        )
+        .await?;
+        if !out.status.success() {
+            let err = stderr_trim(&out);
+            let _ = git(&["merge", "--abort"], Some(temp_path)).await;
+            merge_error = Some(format!(
+                "dependency branch '{branch}' failed to merge: {err}"
+            ));
+            break;
+        }
+    }
+    if merge_error.is_none() {
+        merged_sha = rev_parse(temp_path, "HEAD").await?;
+    }
+    let _ = git(&["worktree", "remove", "--force", &path_str], Some(repo)).await;
+    let _ = git(&["worktree", "prune"], Some(repo)).await;
+    if let Some(err) = merge_error {
+        return Err(anyhow!(err));
+    }
+    Ok(Some(merged_sha))
+}
+
 /// Create a worktree at `path` on a new branch `branch` from `base` (HEAD).
 pub async fn add_worktree(
     repo: &Path,
@@ -124,21 +216,24 @@ pub async fn status_porcelain(dir: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// Returns (diff --stat, unified diff). Uses `git diff HEAD` so staged and
-/// unstaged changes are both included; falls back to `git diff` on an unborn
-/// branch.
-pub async fn diff(dir: &Path) -> Result<(String, String)> {
-    let head = has_head(dir).await;
-    let (stat_args, diff_args): (Vec<&str>, Vec<&str>) = if head {
-        (
-            vec!["diff", "HEAD", "--no-color", "--stat"],
-            vec!["diff", "HEAD", "--no-color"],
-        )
-    } else {
-        (
-            vec!["diff", "--no-color", "--stat"],
-            vec!["diff", "--no-color"],
-        )
+/// Returns (diff --stat, unified diff) relative to `base` (a recorded worktree
+/// base SHA) or `HEAD` when no base is supplied. Comparing against the base
+/// commit keeps committed branch changes visible after `git commit`, while
+/// also including staged/unstaged edits in the working tree.
+pub async fn diff(dir: &Path, base: Option<&str>) -> Result<(String, String)> {
+    let base = base.map(str::trim).filter(|s| !s.is_empty());
+    let rev = match base {
+        Some(rev) => Some(rev.to_string()),
+        None if has_head(dir).await => Some("HEAD".to_string()),
+        None => None,
+    };
+    let stat_args: Vec<&str> = match rev.as_deref() {
+        Some(rev) => vec!["diff", rev, "--no-color", "--stat"],
+        None => vec!["diff", "--no-color", "--stat"],
+    };
+    let diff_args: Vec<&str> = match rev.as_deref() {
+        Some(rev) => vec!["diff", rev, "--no-color"],
+        None => vec!["diff", "--no-color"],
     };
     let stat_out = git(&stat_args, Some(dir)).await?;
     if !stat_out.status.success() {
@@ -175,6 +270,28 @@ pub async fn current_branch(repo: &Path) -> Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub async fn reset_hard(repo: &Path, rev: &str) -> Result<()> {
+    let out = git(&["reset", "--hard", rev], Some(repo)).await?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git reset --hard '{rev}' failed: {}",
+            stderr_trim(&out)
+        ));
+    }
+    Ok(())
+}
+
+pub async fn checkout(repo: &Path, branch: &str) -> Result<()> {
+    let out = git(&["checkout", branch], Some(repo)).await?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "git checkout '{branch}' failed: {}",
+            stderr_trim(&out)
+        ));
+    }
+    Ok(())
 }
 
 /// Merge `source_branch` into `target_branch` (defaults to the repo's current
@@ -339,7 +456,7 @@ mod tests {
             .unwrap();
         let status = status_porcelain(&wt_path).await.unwrap();
         assert!(status.contains("README.md"));
-        let (stat, diff) = diff(&wt_path).await.unwrap();
+        let (stat, diff) = diff(&wt_path, None).await.unwrap();
         assert!(stat.contains("README.md"));
         assert!(diff.contains("+changed"));
         // The main checkout is untouched.

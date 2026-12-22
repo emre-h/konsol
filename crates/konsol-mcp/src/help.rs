@@ -181,7 +181,7 @@ Typical automation loop:
   wakes the parent.
 - `task_complete { task?, summary, files_changed?, verification?, risks?, followups? }`:
   preferred structured handoff for workers. Triggers `verify_cmd` if configured.
-- `task_verify { task?, command? }`: run or re-run the verification gate.
+- `task_verify { task?, command? }`: start the verification gate asynchronously (stale results are ignored); poll `task_get`/`task_wait` for the result.
 - `permission_list { pending_only? }` & `permission_respond { request_id, decision }`:
   inspect and approve/reject pending ACP permission requests (also rendered as
   clickable sidebar buttons). Agent tasks cannot call `permission_respond`

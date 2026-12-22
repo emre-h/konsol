@@ -1906,6 +1906,9 @@ pub struct WorktreeRef {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Commit SHA the worktree branch was created from, captured at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1917,6 +1920,9 @@ pub struct WorktreeRecord {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Commit SHA the worktree branch was created from, captured at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub created_at: String,
@@ -1955,6 +1961,9 @@ pub struct Task {
     /// Whether the automatic result message was already sent to the parent.
     #[serde(default, skip_serializing_if = "is_false")]
     pub parent_notified: bool,
+    /// Whether the parent was already warned that this task is waiting for input.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parent_needs_input_notified: bool,
     /// Optional orchestration role (explorer, implementer, reviewer, integrator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRole>,
@@ -1988,6 +1997,10 @@ pub struct Task {
     /// True while an asynchronous `verify_cmd` gate is currently running.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verifying: bool,
+    /// Monotonic epoch identifying the active verification run; stale results
+    /// from older runs/turns are ignored.
+    #[serde(default)]
+    pub verify_epoch: u64,
     /// Deferred launch specification while the task is `queued` on `depends_on`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_spec: Option<TaskSpec>,
