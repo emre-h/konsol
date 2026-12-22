@@ -1624,6 +1624,7 @@ mod tests {
             queue: Vec::new(),
             parent_notified: false,
             parent_needs_input_notified: false,
+            wake_notices: Vec::new(),
             role: None,
             scope: None,
             depends_on: Vec::new(),

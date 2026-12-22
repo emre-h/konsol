@@ -26,7 +26,126 @@ fn canonical_or_abs(path: &Path) -> String {
         .into_owned()
 }
 
+/// Everything a merge needs once it leaves the event loop.
+#[derive(Debug, Clone)]
+pub(crate) struct MergePlan {
+    record: WorktreeRecord,
+    target: String,
+    target_before: String,
+    squash: bool,
+    message: String,
+    verify_cmd: Option<String>,
+    verify_timeout: Duration,
+    shell: String,
+    temp_root: PathBuf,
+    remove_after: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeResult {
+    sha: String,
+    summary: String,
+    verification: Option<Value>,
+}
+
+pub(crate) struct PendingMerge {
+    plan: MergePlan,
+    reply: tokio::sync::oneshot::Sender<CommandResult>,
+}
+
+/// Build the merge in a temporary worktree, verify it there and only then
+/// fast-forward the target branch. The user's checkout is never used to run
+/// commands and never reset, so concurrent edits in it are safe.
+async fn run_merge(plan: &MergePlan) -> Result<MergeResult, String> {
+    let repo = Path::new(&plan.record.repo);
+    let branch = &plan.record.branch;
+    let merge = worktree::prepare_merge(
+        repo,
+        &plan.temp_root,
+        branch,
+        &plan.target_before,
+        plan.squash,
+        &plan.message,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let result = async {
+        let mut verification = None;
+        if let Some(cmd) = plan.verify_cmd.as_deref() {
+            // When the merge result equals the task branch, its own worktree is
+            // the better place: installed dependencies and build caches exist.
+            let task_dir = PathBuf::from(&plan.record.path);
+            let dir = if worktree::same_tree(repo, &merge.sha, branch).await && task_dir.is_dir() {
+                task_dir
+            } else {
+                merge.dir.clone()
+            };
+            let out = crate::app::run_bounded_shell(&plan.shell, cmd, &dir, plan.verify_timeout)
+                .await
+                .map_err(|e| format!("merge verification failed to run `{cmd}`: {e}"))?;
+            if !out.passed {
+                return Err(format!(
+                    "merge verification failed for `{cmd}` in {} (exit {:?}); `{}` was not changed: {}",
+                    dir.display(),
+                    out.exit_code,
+                    plan.target,
+                    crate::app::cap_verify_output(out.output.trim(), 1200)
+                ));
+            }
+            verification = Some(json!({
+                "command": cmd,
+                "passed": true,
+                "exit_code": out.exit_code,
+            }));
+        }
+        worktree::advance_branch(repo, &plan.target, &plan.target_before, &merge.sha)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(MergeResult {
+            sha: merge.sha.clone(),
+            summary: merge.summary.clone(),
+            verification,
+        })
+    }
+    .await;
+    worktree::remove_temp_worktree(repo, &merge.dir).await;
+    result
+}
+
+/// Critical commands always need the user's approval, so agents may not smuggle
+/// them in as a shell task or verification command.
+fn reject_critical_spec(spec: &TaskSpec) -> Result<(), CommandError> {
+    for (field, cmd) in [("command", &spec.command), ("verify_cmd", &spec.verify_cmd)] {
+        if crate::app::permission_command_is_critical(cmd.as_deref()) {
+            return Err(CommandError::new(format!(
+                "unauthorized: agent tasks cannot run critical commands via task `{field}`; ask the user"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl App {
+    /// Execute a command received over the MCP bus. Long-running commands may
+    /// take the reply channel and answer later without blocking the UI.
+    pub async fn handle_envelope(&mut self, envelope: konsol_core::CommandEnvelope) {
+        let konsol_core::CommandEnvelope {
+            caller,
+            command,
+            reply,
+        } = envelope;
+        if matches!(command, AppCommand::WorktreeMerge { .. }) {
+            self.deferred_reply = Some(reply);
+            let result = self.execute_command_as(caller, command).await;
+            if let Some(reply) = self.deferred_reply.take() {
+                let _ = reply.send(result);
+            }
+        } else {
+            let result = self.execute_command_as(caller, command).await;
+            let _ = reply.send(result);
+        }
+    }
+
     pub async fn execute_command(&mut self, command: AppCommand) -> CommandResult {
         self.execute_command_as(
             CallerIdentity {
@@ -108,6 +227,20 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// True if `from` may inject text into the terminal of `to`: tasks it
+    /// manages, its own ancestors, and members of the same room.
+    fn may_message_task(&self, from: &str, to: &str) -> bool {
+        self.caller_can_manage_task(from, to)
+            || self
+                .descendants_of(to)
+                .into_iter()
+                .any(|i| self.tasks[i].id == from)
+            || self
+                .task_room_id(from)
+                .zip(self.task_room_id(to))
+                .is_some_and(|(a, b)| a == b)
     }
 
     pub async fn execute_command_as(
@@ -445,30 +578,7 @@ impl App {
                                 }
                             } else if let Ok(tidx) = self.resolve_task(to) {
                                 let target_tid = &self.tasks[tidx].id;
-                                let same_room = self
-                                    .task_room_id(cid)
-                                    .zip(self.task_room_id(target_tid))
-                                    .is_some_and(|(a, b)| a == b);
-                                let mut related =
-                                    self.caller_can_manage_task(cid, target_tid) || same_room;
-                                if !related {
-                                    // Child -> parent (or any ancestor) messaging is allowed.
-                                    let mut cur = cid;
-                                    for _ in 0..32 {
-                                        let Some(t) = self.tasks.iter().find(|t| t.id == cur)
-                                        else {
-                                            break;
-                                        };
-                                        let Some(parent) = t.parent_id.as_deref() else {
-                                            break;
-                                        };
-                                        if parent == target_tid {
-                                            related = true;
-                                            break;
-                                        }
-                                        cur = parent;
-                                    }
-                                }
+                                let related = self.may_message_task(cid, target_tid);
                                 if !related {
                                     return Err(CommandError::new(format!(
                                         "unauthorized: task '{cid}' cannot deliver messages to unrelated task '{target_tid}'"
@@ -485,6 +595,7 @@ impl App {
                         spec.parent = Some(cid.to_string());
                     }
                     check_readonly_child(self, spec)?;
+                    reject_critical_spec(spec)?;
                     clamp_policy(spec);
                 }
                 AppCommand::TaskOrchestrate { tasks, .. } => {
@@ -493,6 +604,7 @@ impl App {
                             spec.parent = Some(cid.to_string());
                         }
                         check_readonly_child(self, spec)?;
+                        reject_critical_spec(spec)?;
                         clamp_policy(spec);
                     }
                 }
@@ -1202,7 +1314,10 @@ impl App {
             .mcp_url_for(Some(task_id), None)
             .unwrap_or_else(|| "http://127.0.0.1:7777/mcp".to_string());
         let wt_line = match worktree {
-            Some(wt) => format!("\n- Worktree: {} (branch {})", wt.path, wt.branch),
+            Some(wt) => format!(
+                "\n- Worktree: {} (branch {})\n- Commit your work on this branch before task_complete: only committed work can be merged.",
+                wt.path, wt.branch
+            ),
             None => String::new(),
         };
         let role_line = match role {
@@ -1449,6 +1564,7 @@ impl App {
                 queue: Vec::new(),
                 parent_notified: false,
                 parent_needs_input_notified: false,
+                wake_notices: Vec::new(),
                 role: spec.role,
                 scope: spec.scope.clone(),
                 depends_on: resolved_deps.clone(),
@@ -1469,6 +1585,15 @@ impl App {
                 updated_at: now,
             };
             self.tasks.push(task.clone());
+            if let Some(binding) = &spec.orchestration_id {
+                self.link_task_to_orchestration(binding, &task_id, None);
+            }
+            if capacity_wait {
+                self.toast(
+                    format!("'{title}' is queued: all task slots are busy"),
+                    Tone::Info,
+                );
+            }
             self.log_activity(
                 "task",
                 format!("Queued task '{title}' ({queued_note})"),
@@ -1530,47 +1655,18 @@ impl App {
             let repo_root = worktree::repo_root(&base_cwd)
                 .await
                 .map_err(|e| CommandError::new(e.to_string()))?;
-            let mut dep_base: Option<String> = None;
-            if spec
+            let explicit_base = spec
                 .base
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none()
-                && !resolved_deps.is_empty()
-            {
-                let dep_branches: Vec<String> = resolved_deps
-                    .iter()
-                    .filter_map(|dep_id| {
-                        self.tasks
-                            .iter()
-                            .find(|t| &t.id == dep_id)
-                            .and_then(|t| t.worktree.as_ref())
-                            .map(|wt| wt.branch.clone())
-                    })
-                    .collect();
-                if dep_branches.len() == 1 {
-                    dep_base = Some(dep_branches[0].clone());
-                } else if dep_branches.len() > 1 {
-                    let temp_path =
-                        std::env::temp_dir().join(format!("konsol-integration-base-{task_id}"));
-                    let combined =
-                        worktree::combined_base_commit(&repo_root, &dep_branches, &temp_path)
-                            .await
-                            .map_err(|e| CommandError::new(e.to_string()))?;
-                    dep_base = combined;
+                .map(str::to_string);
+            let base_override = match explicit_base {
+                Some(base) => Some(base),
+                None => {
+                    self.dependency_base(&repo_root, &resolved_deps, &task_id)
+                        .await?
                 }
-            }
-            let base_override = if spec
-                .base
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some()
-            {
-                spec.base.clone()
-            } else {
-                dep_base
             };
             let record = self
                 .create_worktree_impl(
@@ -1589,6 +1685,7 @@ impl App {
                 path: record.path.clone(),
                 base: record.base.clone(),
                 base_sha: record.base_sha.clone(),
+                merged_sha: None,
             });
             created_worktree = Some(record);
         }
@@ -1759,6 +1856,7 @@ impl App {
             queue: Vec::new(),
             parent_notified: false,
             parent_needs_input_notified: false,
+            wake_notices: Vec::new(),
             role: spec.role,
             scope: spec.scope.clone(),
             depends_on: resolved_deps,
@@ -1786,7 +1884,7 @@ impl App {
             self.tasks.push(task.clone());
         }
         if let Some(binding) = &spec.orchestration_id {
-            self.link_task_to_orchestration(binding, &task_id, &tab_id);
+            self.link_task_to_orchestration(binding, &task_id, Some(&tab_id));
         }
         if let Some(acp) = self.tabs.get(tab_idx).and_then(|t| t.terminal.acp.clone()) {
             let scope = self
@@ -1856,9 +1954,9 @@ impl App {
                                     && !blocked_notified
                                     && auto_trust_attempts < 6
                                 {
-                                    if last_trust_send
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
-                                    {
+                                    if last_trust_send.is_none_or(|t| {
+                                        t.elapsed() >= crate::app::TRUST_RESEND_INTERVAL
+                                    }) {
                                         let input = folder_trust_confirm_input(
                                             &screen,
                                             auto_trust_attempts,
@@ -1898,6 +1996,12 @@ impl App {
                                     task_id: Some(task_id_c.clone()),
                                     title: title_c.clone(),
                                 });
+                            }
+                            // Nothing rendered yet: the CLI is still starting. Typing
+                            // now could answer a trust prompt it is about to show.
+                            if screen.trim().is_empty() && start.elapsed() < max_ready_wait {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
                             }
                             if blocked_notified || auto_trusted {
                                 // Trust/setup prompt was just cleared; let the real
@@ -1983,14 +2087,84 @@ impl App {
         }))
     }
 
+    /// Git revision a dependent worktree must start from so it contains the
+    /// work of all its dependencies. `None` means the repository's HEAD.
+    async fn dependency_base(
+        &mut self,
+        repo: &Path,
+        deps: &[String],
+        task_id: &str,
+    ) -> Result<Option<String>, CommandError> {
+        let err = |e: anyhow::Error| CommandError::new(e.to_string());
+        let mut revs: Vec<String> = Vec::new();
+        // Some dependency is already merged, so the base must include HEAD too.
+        let mut in_head = false;
+        for dep_id in deps {
+            let Some((title, wt)) = self
+                .tasks
+                .iter()
+                .find(|t| &t.id == dep_id)
+                .and_then(|t| t.worktree.clone().map(|w| (t.title.clone(), w)))
+            else {
+                continue;
+            };
+            let dir = Path::new(&wt.path);
+            let snapshot = if dir.is_dir() {
+                worktree::snapshot_uncommitted(dir).await.map_err(err)?
+            } else {
+                None
+            };
+            let rev = if let Some(sha) = snapshot {
+                self.log_activity(
+                    "worktree",
+                    format!("Dependency '{title}' has uncommitted work; continuing from a snapshot of it"),
+                    Tone::Warning,
+                    None,
+                    Some(task_id.to_string()),
+                );
+                sha
+            } else if worktree::branch_exists(repo, &wt.branch).await {
+                wt.branch.clone()
+            } else if let Some(sha) = wt.merged_sha {
+                sha
+            } else {
+                return Err(CommandError::new(format!(
+                    "branch '{}' of dependency '{title}' was deleted without being merged",
+                    wt.branch
+                )));
+            };
+            if worktree::is_ancestor(repo, &rev, "HEAD").await {
+                in_head = true;
+            } else if !revs.contains(&rev) {
+                revs.push(rev);
+            }
+        }
+        match revs.len() {
+            0 => Ok(None),
+            1 if !in_head => Ok(revs.pop()),
+            _ => worktree::combined_base_commit(repo, &revs, &self.cfg.worktree_root())
+                .await
+                .map(Some)
+                .map_err(err),
+        }
+    }
+
+    /// Tasks occupying a concurrency slot. Idle/waiting tasks do not count, and
+    /// neither do parents of unfinished children: otherwise parents could take
+    /// every slot and wait forever for children that can never start.
     fn active_task_count(&self) -> usize {
+        let parents: HashSet<&str> = self
+            .tasks
+            .iter()
+            .filter(|t| !t.status.is_terminal())
+            .filter_map(|t| t.parent_id.as_deref())
+            .collect();
         self.tasks
             .iter()
             .filter(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Starting | TaskStatus::Working | TaskStatus::Waiting
-                )
+                matches!(t.status, TaskStatus::Starting | TaskStatus::Working)
+                    && !parents.contains(t.id.as_str())
+                    && !parents.contains(t.title.as_str())
             })
             .count()
     }
@@ -2185,6 +2359,14 @@ impl App {
             .position(|t| t.id == tab_id)
             .ok_or_else(|| CommandError::new(format!("tab of task '{title}' is no longer open")))?;
 
+        // Typing now would press Enter on a permission request or menu.
+        let awaits_user = self.tab_awaits_user_choice(tab_idx);
+        if awaits_user && mode == SendMode::Steer {
+            return Err(CommandError::new(format!(
+                "task '{title}' is showing a permission request or menu that only the user may answer; use mode `queue` to deliver afterwards"
+            )));
+        }
+
         // Decide whether to deliver now or queue. `auto` steers an idle
         // terminal / ACP session and queues while the agent is still busy.
         let deliver_now = match mode {
@@ -2203,7 +2385,7 @@ impl App {
                             .map(|h| h.is_alive() && h.runtime().idle_ms() < self.cfg.queue_idle_ms)
                             .unwrap_or(false)
                 };
-                !busy
+                !busy && !awaits_user
             }
         };
 
@@ -2213,19 +2395,11 @@ impl App {
                     "queue of task '{title}' is full (50 pending prompts)"
                 )));
             }
-            let queued_len = {
-                let task = &mut self.tasks[idx];
-                task.queue.push(text.clone());
-                // A queued follow-up starts a fresh turn; clear stale
-                // verification/completion state from the previous turn.
-                task.verifying = false;
-                task.verification = None;
-                task.completion = None;
-                task.parent_notified = false;
-                task.parent_needs_input_notified = false;
-                task.updated_at = clock_now();
-                task.queue.len()
-            };
+            // A queued follow-up starts a fresh turn; clear stale
+            // verification/completion state from the previous turn.
+            self.reset_turn(idx);
+            self.tasks[idx].queue.push(text.clone());
+            let queued_len = self.tasks[idx].queue.len();
             let message = format!("Queued prompt for task '{title}' ({queued_len} waiting)");
             self.log_activity("task", message, Tone::Info, Some(tab_id), Some(task_id));
             return Ok(json!({
@@ -2238,17 +2412,9 @@ impl App {
         }
 
         self.write_terminal(tab_idx, &text, submit)?;
-        let (updated, queue_len) = {
-            let task = &mut self.tasks[idx];
-            task.status = TaskStatus::Working;
-            task.parent_notified = false;
-            task.parent_needs_input_notified = false;
-            task.verifying = false;
-            task.verification = None;
-            task.completion = None;
-            task.updated_at = clock_now();
-            (task.clone(), task.queue.len())
-        };
+        self.begin_turn(idx);
+        let updated = self.tasks[idx].clone();
+        let queue_len = updated.queue.len();
         let verb = if mode == SendMode::Steer {
             "Steered task"
         } else {
@@ -2376,11 +2542,13 @@ impl App {
                 }
                 continue;
             }
+            self.stop_verification(ti);
             let (task_id, title, tab_id) = {
                 let now = clock_now();
                 let task = &mut self.tasks[ti];
                 task.status = TaskStatus::Cancelled;
                 task.queue.clear();
+                task.wake_notices.clear();
                 task.updated_at = now;
                 (task.id.clone(), task.title.clone(), task.tab_id.clone())
             };
@@ -2460,18 +2628,11 @@ impl App {
                 "verifying": true,
             }));
         }
+        // A manual transition invalidates an in-flight verification result.
+        self.stop_verification(idx);
         let (task_id, title, tab_id, tone) = {
             let task = &mut self.tasks[idx];
             task.status = status;
-            if status == TaskStatus::Cancelled {
-                task.verifying = false;
-            } else if task.verifying && status != TaskStatus::Done {
-                // Manual status transition during verification invalidates the
-                // in-flight verification result.
-                task.verifying = false;
-                task.verify_epoch = task.verify_epoch.wrapping_add(1);
-                task.verification = None;
-            }
             if !status.is_terminal() {
                 // Reopened: allow another result notification when it ends again.
                 task.parent_notified = false;
@@ -2557,8 +2718,8 @@ impl App {
             }));
         }
 
+        self.stop_verification(idx);
         self.tasks[idx].status = TaskStatus::Done;
-        self.tasks[idx].verifying = false;
         self.tasks[idx].updated_at = clock_now();
         self.log_activity(
             "task",
@@ -2612,11 +2773,12 @@ impl App {
                 )
             })?;
         let cwd = PathBuf::from(&self.tasks[idx].cwd);
+        // Manual runs do not consume the completion gate's retry budget.
         let attempts = self.tasks[idx]
             .verification
             .as_ref()
-            .map(|v| v.attempts + 1)
-            .unwrap_or(1);
+            .map(|v| v.attempts)
+            .unwrap_or(0);
         let task_id = self.tasks[idx].id.clone();
         let title = self.tasks[idx].title.clone();
         let tab_id = self.tasks[idx].tab_id.clone();
@@ -2682,12 +2844,13 @@ impl App {
             updated_task_id = Some(tid.clone());
             match lower.as_str() {
                 "stop" | "turn_complete" | "idle" => {
-                    if !self.tasks[idx].status.is_terminal() {
+                    if !self.tasks[idx].status.is_terminal() && !self.tasks[idx].verifying {
                         self.tasks[idx].status = TaskStatus::Waiting;
                         if let Some(m) = &message {
                             self.tasks[idx].note = Some(clamp_text(m, 160));
                         }
                         self.tasks[idx].updated_at = clock_now();
+                        self.notify_parent_needs_input(idx, "turn ended without task_complete");
                     }
                     self.log_activity(
                         "hook",
@@ -2704,6 +2867,7 @@ impl App {
                         self.tasks[idx].note = Some(clamp_text(&note, 160));
                         self.tasks[idx].updated_at = clock_now();
                         self.toast(format!("{title}: {}", clamp_text(&note, 48)), Tone::Warning);
+                        self.notify_parent_needs_input(idx, &clamp_text(&note, 160));
                     }
                     self.log_activity(
                         "hook",
@@ -2718,8 +2882,7 @@ impl App {
                 }
                 "pretooluse" | "posttooluse" | "sessionstart" | "working" => {
                     if !self.tasks[idx].status.is_terminal() {
-                        self.tasks[idx].status = TaskStatus::Working;
-                        self.tasks[idx].updated_at = clock_now();
+                        self.resume_turn(idx);
                     }
                 }
                 _ => {
@@ -3002,7 +3165,7 @@ impl App {
             "[konsol] Child task {task_id} (\"{title}\") finished: {}. Read its result with message_inbox {{ \"task\": \"{parent}\" }} and review changes with git_diff {{ \"task\": \"{task_id}\" }}.",
             status.label()
         );
-        self.tasks[parent_idx].queue.push(wake);
+        self.tasks[parent_idx].wake_notices.push(wake);
         self.tasks[parent_idx].updated_at = clock_now();
         self.log_activity(
             "task",
@@ -3019,7 +3182,7 @@ impl App {
         let Some(task) = self.tasks.get(task_idx) else {
             return;
         };
-        if task.status.is_terminal() || task.parent_needs_input_notified {
+        if task.status.is_terminal() || task.verifying || task.parent_needs_input_notified {
             return;
         }
         let Some(parent) = task
@@ -3038,7 +3201,7 @@ impl App {
         }
         self.tasks[task_idx].parent_needs_input_notified = true;
         let text = format!(
-            "Task {task_id} (\"{title}\") needs attention ({reason}). Status: {}. Inspect with task_get {{ \"task\": \"{task_id}\" }} or message_send to it.",
+            "Task {task_id} (\"{title}\") needs attention ({reason}). Status: {}. Inspect with task_get {{ \"task\": \"{task_id}\" }}.",
             status.label()
         );
         let msg_id = self.next_id("msg");
@@ -3102,9 +3265,9 @@ impl App {
         }
         let parent_title = self.tasks[parent_idx].title.clone();
         let wake = format!(
-            "[konsol] Child task {task_id} (\"{title}\") needs your attention: {reason}. Use task_get {{ \"task\": \"{task_id}\" }} or message_send to respond."
+            "[konsol] Child task {task_id} (\"{title}\") needs your attention: {reason}. Inspect it with task_get {{ \"task\": \"{task_id}\" }}. Answer questions with task_send; permission, login and trust prompts can only be answered by the user."
         );
-        self.tasks[parent_idx].queue.push(wake);
+        self.tasks[parent_idx].wake_notices.push(wake);
         self.tasks[parent_idx].updated_at = clock_now();
         self.log_activity(
             "task",
@@ -3202,7 +3365,8 @@ impl App {
                     .as_deref()
                     .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
                     .map(|t| t.status);
-                let running = live_tab && status.is_none_or(|st| !st.is_terminal());
+                let running = status == Some(TaskStatus::Queued)
+                    || (live_tab && status.is_none_or(|st| !st.is_terminal()));
                 (
                     a.id.clone(),
                     a.agent.clone(),
@@ -3306,6 +3470,7 @@ impl App {
             to_start.push((aid.clone(), agent_name.clone(), role.clone()));
         }
         let mut started: Vec<Value> = Vec::new();
+        let mut queued: Vec<Value> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
         for (aid, agent_name, role) in &to_start {
             let old_task_id = self
@@ -3354,16 +3519,21 @@ impl App {
                     .task_id
                     .as_deref()
                     .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
-                    .map(|t| t.status.label())
-                    .unwrap_or("starting");
-                started.push(json!({
+                    .map(|t| t.status)
+                    .unwrap_or(TaskStatus::Starting);
+                let entry = json!({
                     "agent_id": member.id,
                     "agent": member.agent,
                     "role": member.assignment.title(),
                     "task_id": member.task_id,
                     "tab_id": member.tab_id,
-                    "status": status,
-                }));
+                    "status": status.label(),
+                });
+                if status == TaskStatus::Queued {
+                    queued.push(entry);
+                } else {
+                    started.push(entry);
+                }
             } else {
                 failed.push(json!({
                     "agent_id": aid,
@@ -3373,7 +3543,7 @@ impl App {
                 }));
             }
         }
-        if started.is_empty() && !failed.is_empty() {
+        if started.is_empty() && queued.is_empty() && !failed.is_empty() {
             let detail = failed
                 .iter()
                 .filter_map(|f| f.get("error").and_then(Value::as_str))
@@ -3407,6 +3577,14 @@ impl App {
                 failed.len()
             )
         };
+        let note = if queued.is_empty() {
+            note
+        } else {
+            format!(
+                "{note}. {} agent(s) are queued and start automatically when a slot frees up; do not start them again",
+                queued.len()
+            )
+        };
         self.toast(
             if to_start.is_empty() {
                 format!("All requested agents in '{room_name}' are already running")
@@ -3432,6 +3610,7 @@ impl App {
             "orch_id": room_id,
             "room": room_name,
             "started": started,
+            "queued": queued,
             "already_running": already_running,
             "failed": failed,
             "note": note,
@@ -3588,74 +3767,64 @@ impl App {
         let mut delivered_count = 0usize;
         let delivered_text = format!("[konsol message from {from}] {message}");
         for (tab_idx, task_idx) in deliver_targets {
-            let mut wrote = false;
-            if is_orch_broadcast {
-                // For team broadcasts, queue into busy tasks so we don't garble mid-output,
-                // or deliver immediately when idle.
-                if let Some(ti) = task_idx
-                    && self.tabs[tab_idx].terminal.is_busy()
-                {
-                    self.tasks[ti].queue.push(delivered_text.clone());
-                    delivered_count += 1;
-                    wrote = true;
-                } else if self.write_terminal(tab_idx, &delivered_text, true).is_ok() {
-                    delivered_count += 1;
-                    wrote = true;
+            let awaits_user = self.tab_awaits_user_choice(tab_idx);
+            let Some(ti) = task_idx else {
+                if awaits_user {
+                    return Err(CommandError::new(format!(
+                        "'{to}' is showing a permission request or menu; answer it first"
+                    )));
                 }
-            } else if task_idx.is_some()
-                && self.tabs[tab_idx].terminal.is_acp()
-                && self.tabs[tab_idx].terminal.is_busy()
-            {
-                // ACP turns cannot be steered mid-prompt; queue follow-ups for
-                // the next idle turn instead of racing session/prompt.
-                if let Some(ti) = task_idx {
-                    self.tasks[ti].queue.push(delivered_text.clone());
-                    delivered_count += 1;
-                    wrote = true;
-                }
-            } else {
                 self.write_terminal(tab_idx, &delivered_text, true)?;
                 delivered_count += 1;
-                wrote = true;
+                continue;
+            };
+            // A teammate's message must not throw away a report that is being
+            // verified. It is delivered if the gate fails, else stays in the inbox.
+            if self.tasks[ti].verifying && !from_is_user {
+                self.tasks[ti].wake_notices.push(delivered_text.clone());
+                delivered_count += 1;
+                continue;
+            }
+            // Queue while the agent is busy (ACP turns cannot be steered, and
+            // broadcasts must not garble output) or while a menu is open.
+            let terminal = &self.tabs[tab_idx].terminal;
+            let busy = terminal.is_busy() && (is_orch_broadcast || terminal.is_acp());
+            if busy || awaits_user {
+                if self.tasks[ti].queue.len() < 50 {
+                    self.tasks[ti].queue.push(delivered_text.clone());
+                    delivered_count += 1;
+                }
+                continue;
+            }
+            match self.write_terminal(tab_idx, &delivered_text, true) {
+                Ok(()) => delivered_count += 1,
+                Err(_) if is_orch_broadcast => continue,
+                Err(err) => return Err(err),
             }
             // A message delivered to a finished-but-alive agent starts a new turn
             // for it: reopen the task so completion/deps/wake work again.
-            if wrote
-                && let Some(ti) = task_idx
-                && let Some(task) = self.tasks.get_mut(ti)
-                && task.status != TaskStatus::Cancelled
-            {
-                // Reopening a finished/waiting task starts a fresh turn: stale
-                // verification/completion state must not bypass the next gate.
-                task.status = TaskStatus::Working;
-                task.parent_notified = false;
-                task.parent_needs_input_notified = false;
-                task.verifying = false;
-                task.verification = None;
-                task.completion = None;
-                task.updated_at = clock_now();
+            if self.tasks[ti].status != TaskStatus::Cancelled {
+                self.begin_turn(ti);
             }
         }
-        // Non-delivered direct messages to a task still wake that task so a
-        // waiting Lead notices child questions/inbox updates instead of idling.
+        // Undelivered direct messages still wake a related, unfinished agent so a
+        // waiting Lead notices child questions. Finished tasks stay finished.
         if !deliver
             && to != "*"
             && to != "orchestrator"
             && let Ok(ti) = self.resolve_task(&to)
             && self.tasks[ti].id != from
-            && self.tasks[ti].status != TaskStatus::Cancelled
-            && self.tasks[ti].queue.len() < 50
+            && !self.tasks[ti].status.is_terminal()
+            && self.is_non_shell_agent(self.tasks[ti].agent.as_deref())
+            && (self.resolve_task(&from).is_err()
+                || self.may_message_task(&from, &self.tasks[ti].id))
         {
             let recipient_id = self.tasks[ti].id.clone();
-            let alive_tab = self.tasks[ti]
-                .tab_id
-                .as_deref()
-                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
-                .is_some_and(|t| t.terminal.is_alive());
-            if alive_tab {
-                self.tasks[ti].queue.push(format!(
-                    "[konsol] New message from {from}. Check message_inbox for \"{recipient_id}\" and respond."
-                ));
+            let notice = format!(
+                "[konsol] New message from {from}. Check message_inbox for \"{recipient_id}\" and respond if needed."
+            );
+            if !self.tasks[ti].wake_notices.contains(&notice) {
+                self.tasks[ti].wake_notices.push(notice);
                 self.tasks[ti].updated_at = clock_now();
                 self.log_activity(
                     "message",
@@ -3893,6 +4062,47 @@ impl App {
             ));
         };
 
+        let plan = self
+            .plan_merge(record, target_branch, squash, message, remove_after)
+            .await?;
+        // Over MCP the merge (and its verification) runs in the background and
+        // answers later; in-process callers simply await it.
+        if let Some(reply) = self.deferred_reply.take() {
+            self.merge_seq += 1;
+            let id = self.merge_seq;
+            let signal_tx = self.signal_tx.clone();
+            let job = plan.clone();
+            self.pending_merges.insert(id, PendingMerge { plan, reply });
+            tokio::spawn(async move {
+                let result = run_merge(&job).await;
+                let _ = signal_tx.send(AppSignal::MergeFinished { id, result });
+            });
+            return Ok(Value::Null);
+        }
+        let result = run_merge(&plan).await;
+        self.finish_merge(plan, result).await
+    }
+
+    pub(crate) async fn finish_pending_merge(
+        &mut self,
+        id: u64,
+        result: Result<MergeResult, String>,
+    ) {
+        if let Some(PendingMerge { plan, reply }) = self.pending_merges.remove(&id) {
+            let outcome = self.finish_merge(plan, result).await;
+            let _ = reply.send(outcome);
+        }
+    }
+
+    async fn plan_merge(
+        &self,
+        record: WorktreeRecord,
+        target_branch: Option<String>,
+        squash: bool,
+        message: Option<String>,
+        remove_after: bool,
+    ) -> Result<MergePlan, CommandError> {
+        let err = |e: anyhow::Error| CommandError::new(e.to_string());
         // Ensure the worktree itself has no uncommitted changes that would be lost.
         let wt_dirty = worktree::status_porcelain(Path::new(&record.path))
             .await
@@ -3905,20 +4115,34 @@ impl App {
         }
 
         let repo = PathBuf::from(&record.repo);
-        let original_branch = worktree::current_branch(&repo)
-            .await
-            .map_err(|e| CommandError::new(e.to_string()))?;
-        let target_ref = match target_branch
+        let target = match target_branch
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             Some(target) => target.to_string(),
-            None => original_branch.clone(),
+            None => worktree::current_branch(&repo).await.map_err(err)?,
         };
-        let target_before = worktree::rev_parse(&repo, &target_ref)
+        if target == record.branch {
+            return Err(CommandError::new(format!(
+                "source and target branch are both '{target}'"
+            )));
+        }
+        if let Some(dir) = worktree::checkout_of_branch(&repo, &target)
             .await
-            .map_err(|e| CommandError::new(e.to_string()))?;
+            .map_err(err)?
+            && !worktree::status_porcelain(&dir)
+                .await
+                .map_err(err)?
+                .trim()
+                .is_empty()
+        {
+            return Err(CommandError::new(format!(
+                "target checkout '{}' has uncommitted changes; commit or stash them before merging",
+                dir.display()
+            )));
+        }
+        let target_before = worktree::branch_tip(&repo, &target).await.map_err(err)?;
         let verify_cmd = record.task_id.as_deref().and_then(|tid| {
             self.tasks.iter().find(|t| t.id == tid).and_then(|task| {
                 if task.permission_policy == PermissionPolicy::ReadOnly {
@@ -3932,53 +4156,55 @@ impl App {
                 }
             })
         });
-        let outcome = worktree::merge_branch(
-            &repo,
-            &record.branch,
-            target_branch.as_deref(),
+        let message = message
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| format!("Merge branch '{}' into {target}", record.branch));
+        Ok(MergePlan {
+            record,
+            target,
+            target_before,
             squash,
-            message.as_deref(),
-        )
-        .await
-        .map_err(|e| CommandError::new(e.to_string()))?;
+            message,
+            verify_cmd,
+            verify_timeout: Duration::from_secs(self.cfg.verify_timeout_secs.max(1)),
+            shell: self.cfg.shell(),
+            temp_root: self.cfg.worktree_root(),
+            remove_after,
+        })
+    }
 
-        let mut merge_verification: Option<Value> = None;
-        if let Some(cmd) = verify_cmd.as_deref() {
-            let verified = crate::app::run_bounded_shell(
-                &self.cfg.shell(),
-                cmd,
-                &repo,
-                Duration::from_secs(120),
-            )
-            .await;
-            match verified {
-                Ok(out) if out.passed => {
-                    merge_verification = Some(json!({
-                        "command": cmd,
-                        "passed": true,
-                        "exit_code": out.exit_code,
-                    }));
-                }
-                Ok(out) => {
-                    let _ = worktree::reset_hard(&repo, &target_before).await;
-                    if original_branch != target_ref {
-                        let _ = worktree::checkout(&repo, &original_branch).await;
-                    }
-                    let tail = clamp_text(out.output.trim(), 1200);
-                    return Err(CommandError::new(format!(
-                        "merge verification failed for `{cmd}` (exit {:?}); rolled back `{target_ref}` to {target_before}: {tail}",
-                        out.exit_code
-                    )));
-                }
-                Err(err) => {
-                    let _ = worktree::reset_hard(&repo, &target_before).await;
-                    if original_branch != target_ref {
-                        let _ = worktree::checkout(&repo, &original_branch).await;
-                    }
-                    return Err(CommandError::new(format!(
-                        "merge verification failed to run `{cmd}`: {err}"
-                    )));
-                }
+    async fn finish_merge(
+        &mut self,
+        plan: MergePlan,
+        result: Result<MergeResult, String>,
+    ) -> CommandResult {
+        let MergePlan {
+            record,
+            target,
+            squash,
+            remove_after,
+            ..
+        } = plan;
+        let result = result.map_err(|e| {
+            self.log_activity(
+                "worktree",
+                format!(
+                    "Merge of {} into {target} failed: {}",
+                    record.branch,
+                    clamp_text(&e, 120)
+                ),
+                Tone::Danger,
+                None,
+                record.task_id.clone(),
+            );
+            CommandError::new(e)
+        })?;
+        for task in &mut self.tasks {
+            if let Some(wt) = &mut task.worktree
+                && wt.path == record.path
+            {
+                wt.merged_sha = Some(result.sha.clone());
             }
         }
 
@@ -3996,10 +4222,7 @@ impl App {
 
         self.log_activity(
             "worktree",
-            format!(
-                "Merged {} -> {} ({})",
-                outcome.source_branch, outcome.target_branch, outcome.commit_sha
-            ),
+            format!("Merged {} -> {} ({})", record.branch, target, result.sha),
             Tone::Success,
             None,
             record.task_id.clone(),
@@ -4007,23 +4230,23 @@ impl App {
         self.persist_state(
             Some("worktree_merged"),
             Some(json!({
-                "source_branch": outcome.source_branch,
-                "target_branch": outcome.target_branch,
-                "commit_sha": outcome.commit_sha,
-                "squash": outcome.squash,
+                "source_branch": record.branch,
+                "target_branch": target,
+                "commit_sha": result.sha,
+                "squash": squash,
                 "removed": removed,
             })),
         );
 
         let mut out = json!({
             "merged": true,
-            "source_branch": outcome.source_branch,
-            "target_branch": outcome.target_branch,
-            "squash": outcome.squash,
-            "commit_sha": outcome.commit_sha,
-            "summary": outcome.summary,
+            "source_branch": record.branch,
+            "target_branch": target,
+            "squash": squash,
+            "commit_sha": result.sha,
+            "summary": result.summary,
             "removed": removed,
-            "merge_verification": merge_verification,
+            "merge_verification": result.verification,
         });
         if let Some(w) = cleanup_warning {
             out["cleanup_warning"] = json!(w);
@@ -4258,14 +4481,38 @@ pub(crate) fn screen_has_blocking_prompt(screen: &str) -> bool {
         return true;
     }
     let low = recent_screen_lower(screen);
-    let has_menu = low
-        .lines()
-        .any(|line| menu_line_is_focused(line) || parse_menu_option(line).is_some());
-    let has_yn = low.contains("[y/n]")
-        || low.contains("(y/n)")
-        || low.contains("[yes/no]")
-        || low.contains("(yes/no)")
-        || low.contains("y/n?");
+    // A *focused* option is required: agents often end a normal answer with a
+    // plain numbered list, which must not hold back messages forever.
+    let has_menu = low.lines().any(|line| {
+        if !menu_line_is_focused(line) {
+            return false;
+        }
+        let option = parse_menu_option(line);
+        // `●` is also the bullet of ordinary agent output, so apart from
+        // numbered `❯`/`›` options the text must start with a decision word.
+        let bullet = line.trim_start().starts_with('●');
+        if option.is_some() && !bullet {
+            return true;
+        }
+        if option.is_none() && bullet {
+            return false;
+        }
+        let text = option.map_or_else(|| strip_menu_focus(line).to_string(), |o| o.2);
+        let first_word = text
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or("");
+        ["yes", "no", "allow", "deny", "approve", "reject"].contains(&first_word)
+    });
+    let tail: Vec<&str> = low.lines().rev().take(3).collect();
+    let has_yn = ["[y/n]", "(y/n)", "[yes/no]", "(yes/no)", "y/n?"]
+        .iter()
+        .any(|m| tail.iter().any(|line| line.contains(m)));
+    // Button rows such as `Allow once   Allow always   Reject`.
+    let has_buttons = low.contains("allow once")
+        && ["allow always", "always allow", "reject", "deny"]
+            .iter()
+            .any(|m| low.contains(m));
     const PROMPT_WORDS: &[&str] = &[
         "allow",
         "approve",
@@ -4278,7 +4525,7 @@ pub(crate) fn screen_has_blocking_prompt(screen: &str) -> bool {
         "do you want",
         "would you like",
     ];
-    (has_menu || has_yn) && PROMPT_WORDS.iter().any(|w| low.contains(w))
+    has_yn || has_buttons || (has_menu && PROMPT_WORDS.iter().any(|w| low.contains(w)))
 }
 
 pub(crate) fn is_folder_trust_screen(screen: &str) -> bool {
@@ -7123,6 +7370,7 @@ time.sleep(2)
             parent_id: None,
             parent_notified: true,
             parent_needs_input_notified: false,
+            wake_notices: Vec::new(),
             queue: Vec::new(),
             created_at: "10:00:00".into(),
             updated_at: "10:00:00".into(),
@@ -15294,7 +15542,7 @@ time.sleep(5)
         );
         let pidx = h.app.resolve_task(&parent_id).unwrap();
         assert!(
-            !h.app.tasks[pidx].queue.is_empty(),
+            !h.app.tasks[pidx].wake_notices.is_empty(),
             "living parent should get a wake prompt"
         );
         let cidx = h.app.resolve_task(&child_id).unwrap();
@@ -15410,6 +15658,655 @@ time.sleep(5)
         assert!(!out.passed);
         assert!(out.output.contains("timed out"), "{}", out.output);
         assert!(start.elapsed() < Duration::from_secs(3));
+        h.app.shutdown_all().await;
+    }
+
+    // ---- Orchestration follow-up regressions -------------------------------
+
+    fn task_caller(h: &Harness, id: &str) -> CallerIdentity {
+        CallerIdentity {
+            task_id: Some(id.into()),
+            tab_id: None,
+            token: h.app.task_tokens.get(id).cloned(),
+            operator: false,
+        }
+    }
+
+    async fn create(h: &mut Harness, spec: TaskSpec) -> String {
+        h.app
+            .execute_command(AppCommand::TaskCreate {
+                spec,
+                activate: false,
+            })
+            .await
+            .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn complete(h: &mut Harness, id: &str) -> Value {
+        h.app
+            .execute_command(AppCommand::TaskComplete {
+                task: id.into(),
+                summary: "report".into(),
+                files_changed: vec![],
+                verification: None,
+                risks: vec![],
+                followups: vec![],
+            })
+            .await
+            .unwrap()
+    }
+
+    fn task_of(h: &Harness, id: &str) -> Task {
+        h.app.tasks[h.app.resolve_task(id).unwrap()].clone()
+    }
+
+    /// Run the event loop until `done` holds; returns whether it did.
+    async fn run_until(h: &mut Harness, ms: u64, done: impl Fn(&Harness) -> bool) -> bool {
+        let start = Instant::now();
+        loop {
+            h.pump();
+            h.app.on_tick();
+            h.app.drain_pending().await;
+            if done(h) {
+                return true;
+            }
+            if start.elapsed() > Duration::from_millis(ms) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn repo_harness(tmp: &Path) -> (PathBuf, Harness) {
+        let repo = tmp.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.email", "t@e.com"]);
+        git_in(&repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-qm", "init"]);
+        let mut cfg = fast_cfg();
+        cfg.worktree_root = Some(tmp.join("wt").to_string_lossy().into_owned());
+        let h = harness_with(cfg, repo.clone());
+        (repo, h)
+    }
+
+    fn worktree_spec(title: &str, deps: &[&str]) -> TaskSpec {
+        TaskSpec {
+            worktree: true,
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            ..command_task_spec(title, "cat", None)
+        }
+    }
+
+    fn worktree_dir(h: &Harness, id: &str) -> PathBuf {
+        PathBuf::from(task_of(h, id).worktree.unwrap().path)
+    }
+
+    fn commit_file(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "work\n").unwrap();
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-qm", name]);
+    }
+
+    fn merge_cmd(task: &str, target: Option<&str>, remove_after: bool) -> AppCommand {
+        AppCommand::WorktreeMerge {
+            path: None,
+            task: Some(task.into()),
+            target_branch: target.map(str::to_string),
+            squash: true,
+            message: None,
+            remove_after,
+        }
+    }
+
+    /// An agent (not a shell command) whose process just echoes its input.
+    fn mock_agent_cfg() -> Config {
+        let mut cfg = fast_cfg();
+        cfg.agents.insert(
+            "mock".into(),
+            crate::config::AgentConfig {
+                command: "cat".into(),
+                args: vec![],
+                startup_delay_ms: 0,
+                description: String::new(),
+                runtime: RuntimeKind::Pty,
+                acp_command: None,
+                acp_args: vec![],
+                mcp_inject: McpInjectMode::None,
+                ready_pattern: None,
+                models: vec![],
+            },
+        );
+        cfg
+    }
+
+    fn mock_agent_spec(title: &str, parent: Option<&str>) -> TaskSpec {
+        TaskSpec {
+            agent: Some("mock".into()),
+            ..shell_task_spec(title, parent)
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_over_bus_is_nonblocking_and_never_touches_user_edits() {
+        for (verify, expect_ok) in [("sleep 0.8", true), ("sleep 0.8; false", false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mut h) = repo_harness(tmp.path());
+            let id = create(
+                &mut h,
+                TaskSpec {
+                    verify_cmd: Some(verify.into()),
+                    ..worktree_spec("Feature", &[])
+                },
+            )
+            .await;
+            commit_file(&worktree_dir(&h, &id), "feature.txt");
+            let before = git_in(&repo, &["rev-parse", "main"]);
+
+            let (reply, mut answer) = tokio::sync::oneshot::channel();
+            let start = Instant::now();
+            h.app
+                .handle_envelope(konsol_core::CommandEnvelope {
+                    caller: CallerIdentity {
+                        operator: true,
+                        ..Default::default()
+                    },
+                    command: merge_cmd(&id, None, false),
+                    reply,
+                })
+                .await;
+            assert!(
+                start.elapsed() < Duration::from_millis(600),
+                "event loop must not wait for verification: {:?}",
+                start.elapsed()
+            );
+            assert!(answer.try_recv().is_err(), "answer arrives after verify");
+            // The user keeps editing the main checkout while verify runs.
+            std::fs::write(repo.join("base.txt"), "user edit\n").unwrap();
+            assert!(run_until(&mut h, 8000, |h| h.app.pending_merges.is_empty()).await);
+            let result = answer.try_recv().expect("deferred reply");
+            assert_eq!(result.is_ok(), expect_ok, "{result:?}");
+            assert_eq!(
+                std::fs::read_to_string(repo.join("base.txt")).unwrap(),
+                "user edit\n"
+            );
+            assert_eq!(repo.join("feature.txt").exists(), expect_ok);
+            assert_eq!(git_in(&repo, &["rev-parse", "main"]) != before, expect_ok);
+            assert_eq!(git_in(&repo, &["worktree", "list"]).lines().count(), 2);
+            h.app.shutdown_all().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_into_other_branch_keeps_the_users_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut h) = repo_harness(tmp.path());
+        git_in(&repo, &["branch", "release"]);
+        let id = create(&mut h, worktree_spec("Feature", &[])).await;
+        commit_file(&worktree_dir(&h, &id), "feature.txt");
+        h.app
+            .execute_command(merge_cmd(&id, Some("release"), false))
+            .await
+            .unwrap();
+        assert_eq!(git_in(&repo, &["branch", "--show-current"]), "main");
+        assert!(!repo.join("feature.txt").exists());
+        assert!(git_in(&repo, &["ls-tree", "--name-only", "release"]).contains("feature.txt"));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn verification_is_not_delayed_by_background_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let out = crate::app::run_bounded_shell(
+            "/bin/sh",
+            "echo hello; (sleep 2; touch leaked) & true",
+            tmp.path(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(out.passed && out.output.contains("hello"), "{}", out.output);
+        assert!(start.elapsed() < Duration::from_millis(1800));
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        assert!(
+            !tmp.path().join("leaked").exists(),
+            "background child must be killed with its group"
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_messages_never_reopen_or_discard_finished_work() {
+        let mut h = harness_with(mock_agent_cfg(), std::env::temp_dir());
+        let lead = create(&mut h, mock_agent_spec("Lead", None)).await;
+        let sender = create(&mut h, mock_agent_spec("Sender", Some(&lead))).await;
+        let stranger = create(&mut h, mock_agent_spec("Stranger", None)).await;
+        let done = create(&mut h, mock_agent_spec("Done", Some(&lead))).await;
+        let gated = create(
+            &mut h,
+            TaskSpec {
+                verify_cmd: Some("sleep 0.8".into()),
+                ..mock_agent_spec("Gated", Some(&lead))
+            },
+        )
+        .await;
+        complete(&mut h, &done).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        complete(&mut h, &gated).await;
+        let send = |to: &str, deliver| AppCommand::MessageSend {
+            from: None,
+            to: to.into(),
+            message: "fyi".into(),
+            deliver,
+        };
+        let lead_caller = task_caller(&h, &lead);
+        for cmd in [send(&done, false), send(&gated, false), send(&gated, true)] {
+            h.app
+                .execute_command_as(lead_caller.clone(), cmd)
+                .await
+                .unwrap();
+        }
+        assert!(
+            run_until(&mut h, 6000, |h| task_of(h, &gated).status
+                == TaskStatus::Done)
+            .await,
+            "a message during verification must not lose the result"
+        );
+        run_until(&mut h, 600, |_| false).await;
+        for id in [&done, &gated] {
+            let t = task_of(&h, id);
+            assert_eq!(t.status, TaskStatus::Done, "{}", t.title);
+            assert!(t.completion.is_some(), "{}", t.title);
+        }
+
+        // Only related tasks may wake an unfinished agent.
+        let lead_idx = h.app.resolve_task(&lead).unwrap();
+        h.app.tasks[lead_idx].wake_notices.clear();
+        let c = task_caller(&h, &stranger);
+        h.app
+            .execute_command_as(c, send(&lead, false))
+            .await
+            .unwrap();
+        assert!(h.app.tasks[lead_idx].wake_notices.is_empty());
+        let c = task_caller(&h, &sender);
+        h.app
+            .execute_command_as(c, send(&lead, false))
+            .await
+            .unwrap();
+        assert_eq!(h.app.tasks[lead_idx].wake_notices.len(), 1);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn completing_during_or_after_manual_verify_runs_a_fresh_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let spec = |title: &str| TaskSpec {
+            verify_cmd: Some("sleep 0.3; test ! -f broken".into()),
+            max_verify_retries: Some(0),
+            ..command_task_spec(title, "cat", None)
+        };
+        let verify = |id: &str| AppCommand::TaskVerify {
+            task: id.into(),
+            command: None,
+        };
+        // Completing while a manual run is active must still finish the task.
+        let a = create(&mut h, spec("A")).await;
+        h.app.execute_command(verify(&a)).await.unwrap();
+        assert_eq!(complete(&mut h, &a).await["verifying"], true);
+        assert!(run_until(&mut h, 5000, |h| task_of(h, &a).status == TaskStatus::Done).await);
+
+        // An earlier manual pass does not vouch for later edits.
+        let b = create(&mut h, spec("B")).await;
+        h.app.execute_command(verify(&b)).await.unwrap();
+        assert!(run_until(&mut h, 5000, |h| !task_of(h, &b).verifying).await);
+        assert!(task_of(&h, &b).verification.unwrap().passed);
+        std::fs::write(tmp.path().join("broken"), "").unwrap();
+        complete(&mut h, &b).await;
+        assert!(run_until(&mut h, 5000, |h| !task_of(h, &b).verifying).await);
+        assert_eq!(task_of(&h, &b).status, TaskStatus::Failed);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dependents_survive_merged_branches_and_uncommitted_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo, mut h) = repo_harness(tmp.path());
+        let a = create(&mut h, worktree_spec("A", &[])).await;
+        let c = create(&mut h, worktree_spec("C", &[])).await;
+        let b = create(&mut h, worktree_spec("B", &[&a, &c])).await;
+        commit_file(&worktree_dir(&h, &a), "a.txt");
+        complete(&mut h, &a).await;
+        // A is merged and its branch deleted before C finishes.
+        h.app
+            .execute_command(merge_cmd(&a, None, true))
+            .await
+            .unwrap();
+        // C never commits its work.
+        let c_dir = worktree_dir(&h, &c);
+        std::fs::write(c_dir.join("c.txt"), "work\n").unwrap();
+        complete(&mut h, &c).await;
+        assert!(
+            run_until(&mut h, 5000, |h| task_of(h, &b).status
+                != TaskStatus::Queued)
+            .await
+        );
+        let task_b = task_of(&h, &b);
+        assert_eq!(task_b.status, TaskStatus::Working, "{:?}", task_b.note);
+        let b_dir = worktree_dir(&h, &b);
+        assert!(b_dir.join("a.txt").exists() && b_dir.join("c.txt").exists());
+        assert_eq!(
+            git_in(&c_dir, &["status", "--porcelain"]),
+            "?? c.txt",
+            "the snapshot must leave the dependency's worktree untouched"
+        );
+
+        // A branch deleted without a merge is reported, not silently ignored.
+        let d = create(&mut h, worktree_spec("D", &[])).await;
+        commit_file(&worktree_dir(&h, &d), "d.txt");
+        complete(&mut h, &d).await;
+        h.app
+            .execute_command(AppCommand::WorktreeRemove {
+                path: worktree_dir(&h, &d).to_string_lossy().into_owned(),
+                force: true,
+                delete_branch: true,
+            })
+            .await
+            .unwrap();
+        let err = h
+            .app
+            .execute_command(AppCommand::TaskCreate {
+                spec: worktree_spec("E", &[&d]),
+                activate: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("without being merged"), "{err}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn slots_free_on_tab_close_and_parents_do_not_starve_children() {
+        let mut cfg = fast_cfg();
+        cfg.max_concurrent_tasks = 1;
+        let mut h = harness_with(cfg, std::env::temp_dir());
+        let a = create(&mut h, command_task_spec("A", "cat", None)).await;
+        let b = create(&mut h, command_task_spec("B", "cat", None)).await;
+        assert_eq!(task_of(&h, &b).status, TaskStatus::Queued);
+        let tab = task_of(&h, &a).tab_id.unwrap();
+        h.app
+            .execute_command(AppCommand::TabClose { tab })
+            .await
+            .unwrap();
+        assert!(
+            run_until(&mut h, 3000, |h| task_of(h, &b).status
+                == TaskStatus::Working)
+            .await,
+            "closing a tab must start the next queued task"
+        );
+        // B now delegates: it holds the only slot but waits for its child.
+        let child = create(&mut h, command_task_spec("Child", "cat", Some(&b))).await;
+        assert!(
+            run_until(&mut h, 3000, |h| task_of(h, &child).status
+                == TaskStatus::Working)
+            .await,
+            "a parent must not block its own child"
+        );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn roster_start_at_capacity_queues_once() {
+        let mut cfg = fast_cfg();
+        cfg.max_concurrent_tasks = 1;
+        let mut h = harness_with(cfg, std::env::temp_dir());
+        let blocker = create(&mut h, command_task_spec("Blocker", "cat", None)).await;
+        let room = h
+            .app
+            .create_orchestration("room".into(), Some("goal".into()));
+        h.app.add_agent_to_orchestration(&room, "shell");
+        let start = || AppCommand::OrchestrationStartAgent {
+            orch_id: Some(room.clone()),
+            agent: None,
+        };
+        let first = h.app.execute_command(start()).await.unwrap();
+        assert_eq!(first["queued"].as_array().unwrap().len(), 1, "{first}");
+        let second = h.app.execute_command(start()).await.unwrap();
+        assert_eq!(second["already_running"][0]["status"], "queued");
+        h.app.start_all_orch_agents(&room);
+        h.app.drain_pending().await;
+        let copies = |h: &Harness| h.app.tasks.iter().filter(|t| t.id != blocker).count();
+        assert_eq!(copies(&h), 1);
+        h.app
+            .execute_command(AppCommand::TaskCancel {
+                task: blocker.clone(),
+                close_tab: true,
+                cascade: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            run_until(&mut h, 3000, |h| h.app.orchestrations[0].agents[0]
+                .tab_id
+                .is_some())
+            .await
+        );
+        assert_eq!(copies(&h), 1);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn open_menus_are_never_answered_by_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let approved = tmp.path().join("approved");
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let cmd = format!(
+            "printf 'Do you want to allow this command?\\n❯ 1. Allow once\\n  2. Deny\\n'; read x; touch {}; cat",
+            approved.display()
+        );
+        let id = create(&mut h, command_task_spec("Menu", &cmd, None)).await;
+        assert!(
+            run_until(&mut h, 4000, |h| {
+                let tab = task_of(h, &id).tab_id;
+                h.app
+                    .tabs
+                    .iter()
+                    .position(|t| Some(&t.id) == tab.as_ref())
+                    .is_some_and(|i| h.app.tab_awaits_user_choice(i))
+            })
+            .await
+        );
+        let send = |mode| AppCommand::TaskSend {
+            task: id.clone(),
+            text: "status?".into(),
+            submit: true,
+            mode,
+        };
+        let queued = h.app.execute_command(send(SendMode::Auto)).await.unwrap();
+        assert_eq!(queued["queued"], true);
+        assert!(h.app.execute_command(send(SendMode::Steer)).await.is_err());
+        h.app
+            .execute_command(AppCommand::MessageSend {
+                from: None,
+                to: id.clone(),
+                message: "hello".into(),
+                deliver: true,
+            })
+            .await
+            .unwrap();
+        run_until(&mut h, 1000, |_| false).await;
+        assert!(!approved.exists(), "the menu must be left to the user");
+        assert_eq!(task_of(&h, &id).queue.len(), 2);
+
+        assert!(super::screen_has_blocking_prompt(
+            "Allow once   Allow always   Reject"
+        ));
+        assert!(super::screen_has_blocking_prompt(
+            "Apply this edit? Confirm\n❯ Yes\n  No"
+        ));
+        // Ordinary answers must not hold messages back.
+        assert!(!super::screen_has_blocking_prompt(
+            "● 1. Added the allow list\n  2. Updated tests\nWould you like me to proceed?\n❯ "
+        ));
+        assert!(!super::screen_has_blocking_prompt(
+            "● Now I will confirm the fix\n❯ "
+        ));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_smuggle_critical_commands_into_tasks() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let id = create(&mut h, command_task_spec("Agent", "cat", None)).await;
+        let caller = task_caller(&h, &id);
+        let push = "git push --dry-run";
+        let as_command = command_task_spec("P", push, None);
+        let as_verify = TaskSpec {
+            verify_cmd: Some(push.into()),
+            ..command_task_spec("Q", "cat", None)
+        };
+        for spec in [as_command, as_verify] {
+            for command in [
+                AppCommand::TaskCreate {
+                    spec: spec.clone(),
+                    activate: false,
+                },
+                AppCommand::TaskOrchestrate {
+                    tasks: vec![spec.clone()],
+                    activate: false,
+                },
+            ] {
+                let err = h
+                    .app
+                    .execute_command_as(caller.clone(), command)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("critical"), "{err}");
+            }
+        }
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn parent_hears_about_hooks_and_every_permission_request() {
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let parent = create(&mut h, command_task_spec("Parent", "cat", None)).await;
+        let notices =
+            |h: &Harness, id: &str| h.app.messages.iter().filter(|m| m.from == id).count();
+        for event in ["stop", "permission_request"] {
+            let id = create(&mut h, command_task_spec(event, "cat", Some(&parent))).await;
+            for (ev, expected) in [(event, 1), (event, 1), ("pretooluse", 1), (event, 2)] {
+                h.app
+                    .execute_command(AppCommand::HookEvent {
+                        task: Some(id.clone()),
+                        tab: None,
+                        event: ev.into(),
+                        message: None,
+                        payload: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(notices(&h, &id), expected, "{event}/{ev}");
+            }
+        }
+        // Two approvals within one ACP turn are two separate notices.
+        let id = create(
+            &mut h,
+            TaskSpec {
+                permission_policy: Some(PermissionPolicy::AskUser),
+                ..command_task_spec("Asker", "cat", Some(&parent))
+            },
+        )
+        .await;
+        for expected in 1..=2 {
+            let (reply, _answer) = tokio::sync::oneshot::channel();
+            h.app
+                .handle_acp_event(konsol_acp::AcpEvent::PermissionRequested {
+                    tag: task_of(&h, &id).terminal_id.unwrap(),
+                    session_id: "s".into(),
+                    tool_name: "bash".into(),
+                    title: "Run".into(),
+                    detail: Some("make".into()),
+                    path: None,
+                    kind: "execute".into(),
+                    options: vec![],
+                    reply,
+                });
+            assert_eq!(notices(&h, &id), expected);
+            let request_id = h.app.permissions.last().unwrap().id.clone();
+            h.app
+                .execute_command(AppCommand::PermissionRespond {
+                    request_id,
+                    decision: konsol_core::PermissionDecision::AllowOnce,
+                })
+                .await
+                .unwrap();
+        }
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn slow_trust_prompt_is_confirmed_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("slow_trust.py");
+        // Reacts to the confirmation late, like a CLI on a loaded machine.
+        std::fs::write(
+            &script,
+            r#"
+import sys, time
+print("Do you trust the files in this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r", flush=True)
+time.sleep(1.3)
+sys.stdin.readline()
+print("\x1b[2J\x1b[HREADY> ", flush=True)
+print("GOT:" + sys.stdin.readline().strip(), flush=True)
+time.sleep(5)
+"#,
+        )
+        .unwrap();
+        let mut cfg = mock_agent_cfg();
+        cfg.auto_mode = true;
+        let mock = cfg.agents.get_mut("mock").unwrap();
+        mock.command = "python3".into();
+        mock.args = vec!["-u".into(), script.to_string_lossy().into_owned()];
+        let mut h = harness_with(cfg, tmp.path().to_path_buf());
+        let id = create(
+            &mut h,
+            TaskSpec {
+                prompt: Some("hello-slow".into()),
+                runtime: Some(RuntimeKind::Pty),
+                ..mock_agent_spec("Slow", None)
+            },
+        )
+        .await;
+        let tab = task_of(&h, &id).tab_id.unwrap();
+        let screen = |h: &Harness| {
+            let i = h.app.tabs.iter().position(|t| t.id == tab).unwrap();
+            h.app.terminal_read_value(i, false, 50).unwrap()["text"].to_string()
+        };
+        assert!(
+            run_until(&mut h, 10_000, |h| screen(h).contains("GOT:hello-slow")).await,
+            "{}",
+            screen(&h)
+        );
         h.app.shutdown_all().await;
     }
 }

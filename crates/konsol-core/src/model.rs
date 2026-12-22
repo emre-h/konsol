@@ -1909,6 +1909,10 @@ pub struct WorktreeRef {
     /// Commit SHA the worktree branch was created from, captured at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
+    /// Commit on the target branch that contains this work once merged. Lets
+    /// dependents start correctly after the task branch itself was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1964,6 +1968,10 @@ pub struct Task {
     /// Whether the parent was already warned that this task is waiting for input.
     #[serde(default, skip_serializing_if = "is_false")]
     pub parent_needs_input_notified: bool,
+    /// Informational wake-ups (inbox / child status). Unlike `queue` these are
+    /// not new work: they never reopen a finished task or discard its report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_notices: Vec<String>,
     /// Optional orchestration role (explorer, implementer, reviewer, integrator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRole>,

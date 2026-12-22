@@ -438,8 +438,12 @@ impl StateStore {
             task.tab_id = None;
             task.terminal_id = None;
             task.verifying = false;
-            if !task.status.is_terminal() && task.status != TaskStatus::Queued {
+            task.wake_notices.clear();
+            // Queued tasks waited on a dependency or a free slot of the session
+            // that just ended; never auto-launch agents on the next startup.
+            if !task.status.is_terminal() {
                 task.status = TaskStatus::Cancelled;
+                task.pending_spec = None;
                 if task.note.is_none() {
                     task.note = Some("previous konsol session ended".to_string());
                 }
@@ -604,6 +608,7 @@ mod tests {
                 queue: Vec::new(),
                 parent_notified: false,
                 parent_needs_input_notified: false,
+                wake_notices: Vec::new(),
                 role: None,
                 scope: None,
                 depends_on: Vec::new(),

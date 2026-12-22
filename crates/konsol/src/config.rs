@@ -67,8 +67,11 @@ pub struct Config {
     pub auto_verify: bool,
     /// Default max automatic retry prompts when `verify_cmd` fails.
     pub max_verify_retries: u32,
-    /// Maximum concurrently active (starting/working/waiting) tasks.
-    /// Additional tasks stay queued until a slot frees; 0 means unlimited.
+    /// Hard timeout for `verify_cmd` runs (task gates and merge verification).
+    pub verify_timeout_secs: u64,
+    /// Maximum concurrently working tasks. Idle/waiting tasks and parents that
+    /// wait for unfinished children do not occupy a slot. Additional tasks stay
+    /// queued until a slot frees; 0 means unlimited.
     pub max_concurrent_tasks: usize,
     /// Persist tasks, worktrees, messages and ACP session ids under the state dir.
     pub persist_state: bool,
@@ -94,6 +97,7 @@ impl Default for Config {
             auto_wake_parent: true,
             auto_verify: true,
             max_verify_retries: 2,
+            verify_timeout_secs: 120,
             max_concurrent_tasks: 8,
             persist_state: true,
             agents: default_agents(),

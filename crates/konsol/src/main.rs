@@ -678,9 +678,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 app.needs_draw = true;
             }
             Some(envelope) = cmd_rx.recv() => {
-                let konsol_core::CommandEnvelope { caller, command, reply } = envelope;
-                let result = app.execute_command_as(caller, command).await;
-                let _ = reply.send(result);
+                app.handle_envelope(envelope).await;
                 app.drain_pending().await;
                 app.needs_draw = true;
             }

@@ -883,7 +883,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "worktree_merge",
             title: "Merge git worktree branch",
-            description: "Merge a Konsol-managed worktree branch back into the repository's current branch (or `target_branch`). Supports regular merge or `squash: true`, and optional cleanup (`remove_after: true`). Aborts cleanly if merge conflicts occur.",
+            description: "Merge a Konsol-managed worktree branch back into the repository's current branch (or `target_branch`). Supports regular merge or `squash: true`, and optional cleanup (`remove_after: true`). The merge is built in a temporary worktree and, when the task has a `verify_cmd`, verified before the target branch advances; on conflict or failed verification the target branch and the user's checkout stay unchanged.",
             input_schema: obj(
                 json!({
                     "task": {"type": "string", "description": "Task id/title whose worktree branch should be merged."},

@@ -961,6 +961,13 @@ impl App {
             .as_deref()
             .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
             .map(|t| t.status);
+        if member_status == Some(TaskStatus::Queued) {
+            self.toast(
+                "Agent is already queued — it starts when a slot frees up",
+                Tone::Info,
+            );
+            return;
+        }
         let restart_stopped = matches!(
             member_status,
             Some(TaskStatus::Cancelled | TaskStatus::Failed)
@@ -1187,7 +1194,7 @@ impl App {
                 if live_tab && !stopped {
                     return false;
                 }
-                if status == Some(TaskStatus::Done) {
+                if matches!(status, Some(TaskStatus::Done | TaskStatus::Queued)) {
                     return false;
                 }
                 true
@@ -1360,7 +1367,12 @@ impl App {
 
     /// Link a newly created `Task` back to its `OrchestrationAgent` slot when
     /// `spec.orchestration_id` has the form `"<orch_id>:<agent_id>"`.
-    pub fn link_task_to_orchestration(&mut self, orch_binding: &str, task_id: &str, tab_id: &str) {
+    pub fn link_task_to_orchestration(
+        &mut self,
+        orch_binding: &str,
+        task_id: &str,
+        tab_id: Option<&str>,
+    ) {
         let Some(binding) = OrchestrationBinding::parse(orch_binding) else {
             return;
         };
@@ -1371,7 +1383,7 @@ impl App {
             && let Some(member) = orch.agents.iter_mut().find(|a| a.id == binding.agent_id)
         {
             member.task_id = Some(task_id.to_string());
-            member.tab_id = Some(tab_id.to_string());
+            member.tab_id = tab_id.map(str::to_string);
         }
     }
 
@@ -2147,8 +2159,15 @@ impl App {
                 .find(|o| o.id == orch_id)
                 .and_then(|o| o.agents.get(target_idx - 1))
                 .cloned();
+            let not_started = |task_id: &Option<String>| match task_id.as_deref() {
+                None => true,
+                Some(tid) => self
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == tid && t.status == TaskStatus::Queued),
+            };
             if let Some(member) = member
-                && member.task_id.is_none()
+                && not_started(&member.task_id)
             {
                 let msg_id = self.next_id("msg");
                 self.pending_member_messages
