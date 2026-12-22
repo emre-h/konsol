@@ -132,10 +132,14 @@ fn collect_claude(agent: &mut AgentUsage) {
         ("User-Agent".to_string(), "claude-code/2.1.0".to_string()),
         ("Accept".to_string(), "application/json".to_string()),
     ];
+    // This endpoint is not a documented API and may change or refuse.
     let value = match curl_json("https://api.anthropic.com/api/oauth/usage", &headers) {
         Ok(v) => v,
         Err(err) => {
             agent.error = Some(err);
+            agent
+                .notes
+                .push("Run /usage inside Claude Code to see the limits there.".into());
             return;
         }
     };

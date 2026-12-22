@@ -3733,6 +3733,7 @@ fn render_overlay(
                     "high",
                     "Deep reasoning for complex implementation & debugging",
                 ),
+                ("xhigh", "Extra-deep reasoning, below the maximum"),
                 (
                     "max",
                     "Maximum reasoning budget for hardest architecture tasks",

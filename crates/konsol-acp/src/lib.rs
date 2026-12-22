@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
-use konsol_core::{PermissionOption, PermissionPolicy, TaskScope};
+use konsol_core::{EffortLevel, PermissionOption, PermissionPolicy, TaskScope};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -93,6 +93,56 @@ pub struct AcpSpawnRequest {
     pub permission_policy: PermissionPolicy,
     /// Optional task file scope (readonly/writable patterns).
     pub scope: Option<TaskScope>,
+    /// Model and reasoning effort to select once the session is open.
+    pub model: Option<String>,
+    pub effort: EffortLevel,
+}
+
+const CONFIG_OPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct ConfigChoice {
+    config_id: String,
+    value: String,
+    current: bool,
+}
+
+/// First of `choices` that a config option of `category` offers. Values may be
+/// listed directly or inside groups.
+fn find_config_choice(options: &Value, category: &str, choices: &[&str]) -> Option<ConfigChoice> {
+    let option = options.as_array()?.iter().find(|o| {
+        let is = |key: &str| o.get(key).and_then(Value::as_str) == Some(category);
+        is("category") || is("id")
+    })?;
+    let config_id = option.get("id")?.as_str()?;
+    let values: Vec<&Value> = option
+        .get("options")?
+        .as_array()?
+        .iter()
+        .flat_map(
+            |entry| match entry.get("options").and_then(Value::as_array) {
+                Some(group) => group.iter().collect(),
+                None => vec![entry],
+            },
+        )
+        .collect();
+    let value = choices.iter().find_map(|choice| {
+        let matches = |key: &str| {
+            values.iter().find(|v| {
+                v.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(choice))
+            })
+        };
+        matches("value")
+            .or_else(|| matches("name"))?
+            .get("value")?
+            .as_str()
+    })?;
+    Some(ConfigChoice {
+        config_id: config_id.to_string(),
+        value: value.to_string(),
+        current: option.get("currentValue").and_then(Value::as_str) == Some(value),
+    })
 }
 
 /// Reply sent back to an ACP agent's `session/request_permission` call.
@@ -172,6 +222,11 @@ pub enum AcpEvent {
         kind: String,
         options: Vec<PermissionOption>,
         reply: oneshot::Sender<AcpPermissionOutcome>,
+    },
+    /// Something the user should know about the session's setup.
+    Notice {
+        tag: String,
+        text: String,
     },
     Stderr {
         tag: String,
@@ -327,9 +382,17 @@ impl AcpHandle {
             let mcp_servers = req.mcp_servers.clone();
             let resume = req.resume_session_id.clone();
             let client_version = req.client_version.clone();
+            let model = req.model.clone();
+            let effort = req.effort;
             tokio::spawn(async move {
                 if let Err(err) = h
-                    .run_handshake(&client_version, &mcp_servers, resume.as_deref())
+                    .run_handshake(
+                        &client_version,
+                        &mcp_servers,
+                        resume.as_deref(),
+                        model.as_deref(),
+                        effort,
+                    )
                     .await
                 {
                     let msg = format!("{err:#}");
@@ -505,6 +568,8 @@ impl AcpHandle {
         client_version: &str,
         mcp_servers: &[AcpMcpServer],
         resume_session_id: Option<&str>,
+        model: Option<&str>,
+        effort: EffortLevel,
     ) -> Result<()> {
         let init_res = self
             .request(
@@ -544,8 +609,8 @@ impl AcpHandle {
         let mcp_json: Vec<Value> = mcp_servers.iter().map(AcpMcpServer::to_acp_json).collect();
         let cwd_str = self.inner.cwd.to_string_lossy().into_owned();
 
-        let session_id = if let (Some(prev), true) = (resume_session_id, supports_load) {
-            match self
+        let loaded = match resume_session_id.filter(|_| supports_load) {
+            Some(prev) => self
                 .request(
                     "session/load",
                     json!({
@@ -555,39 +620,32 @@ impl AcpHandle {
                     }),
                 )
                 .await
-            {
-                Ok(res) => res
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(prev)
-                    .to_string(),
-                Err(_) => {
-                    let res = self
-                        .request(
-                            "session/new",
-                            json!({
-                                "cwd": cwd_str,
-                                "mcpServers": mcp_json,
-                            }),
-                        )
-                        .await
-                        .context("ACP session/new failed")?;
-                    extract_session_id(&res)?
-                }
-            }
-        } else {
-            let res = self
-                .request(
-                    "session/new",
-                    json!({
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_json,
-                    }),
-                )
-                .await
-                .context("ACP session/new failed")?;
-            extract_session_id(&res)?
+                .ok()
+                .map(|res| {
+                    let id = res.get("sessionId").and_then(Value::as_str);
+                    (id.unwrap_or(prev).to_string(), res)
+                }),
+            None => None,
         };
+        let (session_id, session) = match loaded {
+            Some(loaded) => loaded,
+            None => {
+                let res = self
+                    .request(
+                        "session/new",
+                        json!({
+                            "cwd": cwd_str,
+                            "mcpServers": mcp_json,
+                        }),
+                    )
+                    .await
+                    .context("ACP session/new failed")?;
+                (extract_session_id(&res)?, res)
+            }
+        };
+        // Before `ready`, so the first prompt already runs with the choice.
+        self.select_model_and_effort(&session_id, &session, model, effort)
+            .await;
 
         if let Ok(mut guard) = self.inner.session_id.lock() {
             *guard = Some(session_id.clone());
@@ -602,6 +660,64 @@ impl AcpHandle {
             agent_version,
         });
         Ok(())
+    }
+
+    /// Apply the chosen model and effort through the session's config options.
+    /// A choice the agent does not offer is reported, never fatal.
+    async fn select_model_and_effort(
+        &self,
+        session_id: &str,
+        session: &Value,
+        model: Option<&str>,
+        effort: EffortLevel,
+    ) {
+        let mut options = session.get("configOptions").cloned().unwrap_or_default();
+        let effort_choices: Vec<&str> = match effort {
+            EffortLevel::Default => Vec::new(),
+            EffortLevel::Max => vec!["max", "xhigh", "high"],
+            EffortLevel::XHigh => vec!["xhigh", "high"],
+            other => vec![other.as_str()],
+        };
+        let wanted = [
+            ("model", model.map(|m| vec![m]).unwrap_or_default()),
+            ("thought_level", effort_choices),
+        ];
+        for (category, choices) in wanted {
+            let Some(first) = choices.first() else {
+                continue;
+            };
+            let problem = match find_config_choice(&options, category, &choices) {
+                None => Some("not offered by this agent".to_string()),
+                Some(choice) if choice.current => None,
+                Some(choice) => {
+                    let set = self.request(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": choice.config_id,
+                            "value": choice.value,
+                        }),
+                    );
+                    match tokio::time::timeout(CONFIG_OPTION_TIMEOUT, set).await {
+                        Ok(Ok(res)) => {
+                            // The offered efforts depend on the model.
+                            if let Some(updated) = res.get("configOptions") {
+                                options = updated.clone();
+                            }
+                            None
+                        }
+                        Ok(Err(err)) => Some(format!("{err:#}")),
+                        Err(_) => Some("no answer from the agent".to_string()),
+                    }
+                }
+            };
+            if let Some(problem) = problem {
+                let _ = self.inner.events.send(AcpEvent::Notice {
+                    tag: self.inner.tag.clone(),
+                    text: format!("{category} '{first}' was not applied: {problem}"),
+                });
+            }
+        }
     }
 
     async fn write_json(&self, value: &Value) -> Result<()> {
@@ -1319,6 +1435,19 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+chosen = {"m": "small", "effort": "low"}
+
+def config():
+    # Efforts depend on the model; the model list is grouped.
+    efforts = ["low", "high"] if chosen["m"] == "big" else ["low"]
+    return [
+        {"id": "m", "category": "model", "currentValue": chosen["m"], "options": [
+            {"group": "g", "name": "G", "options": [
+                {"value": "small", "name": "Small"}, {"value": "big", "name": "Big"}]}]},
+        {"id": "effort", "category": "thought_level", "currentValue": chosen["effort"],
+         "options": [{"value": e, "name": e} for e in efforts]},
+    ]
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1343,8 +1472,11 @@ for line in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {"sessionId": "sess-" + ("+".join(names) or "none")}
+            "result": {"sessionId": "sess-" + ("+".join(names) or "none"), "configOptions": config()}
         })
+    elif method == "session/set_config_option":
+        chosen[params["configId"]] = params["value"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config()}})
     elif method == "session/load":
         send({
             "jsonrpc": "2.0",
@@ -1394,7 +1526,7 @@ for line in sys.stdin:
                     "sessionId": sid,
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "perm=" + outcome}
+                        "content": {"type": "text", "text": "perm=" + outcome + " " + chosen["m"] + "/" + chosen["effort"]}
                     }
                 }
             })
@@ -1450,6 +1582,8 @@ for line in sys.stdin:
                 client_version: "0.2.0-test".into(),
                 permission_policy: PermissionPolicy::AutoInWorktree,
                 scope: None,
+                model: Some("big".into()),
+                effort: EffortLevel::Max,
             },
             tx,
         )
@@ -1514,7 +1648,7 @@ for line in sys.stdin:
 
         assert!(got_ready);
         assert!(got_thought);
-        assert_eq!(got_message, "perm=selected");
+        assert_eq!(got_message, "perm=selected big/high");
         assert!(got_done);
         handle.kill();
     }

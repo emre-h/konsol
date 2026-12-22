@@ -81,7 +81,17 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 
 ## MCP & Agent Integration
 
-Konsol serves Streamable HTTP MCP at `http://127.0.0.1:7777/mcp` and provider webhooks at `/hooks/event`. Every tab receives `KONSOL=1`, `KONSOL_MCP_URL`, `KONSOL_HOOK_URL`, `KONSOL_TASK_TOKEN`, `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (when applicable). ACP tasks get `mcpServers` injected in `session/new`; PTY tasks receive provider-specific MCP injection (`--mcp-config`, Codex `-c`, `OPENCODE_CONFIG_CONTENT`, or Antigravity `mcp_config.json`).
+Konsol serves Streamable HTTP MCP at `http://127.0.0.1:7777/mcp` and provider webhooks at `/hooks/event`. Every tab receives `KONSOL=1`, `KONSOL_MCP_URL`, `KONSOL_HOOK_URL`, `KONSOL_TASK_TOKEN`, `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (when applicable). ACP tasks get `mcpServers` injected in `session/new`; PTY tasks receive provider-specific MCP injection (`--mcp-config`, Codex `-c`, `OPENCODE_CONFIG_CONTENT`, or a per-tab `--add-dir` folder for Antigravity).
+
+What Konsol sets up for each agent it starts in a terminal. Everything applies to that tab only; your own agent configuration is not edited:
+
+| | Claude Code | OpenCode (v2) | Codex | Antigravity (`agy`) |
+|---|---|---|---|---|
+| Status reports | HTTP hooks via `--settings` | plugin | `notify` (end of turn only; your own `notify` still runs) | `hooks.json` (turn start and end) |
+| Continue a session on restart | `--resume` | `--session` | `codex resume` | `--conversation` |
+| Auto mode ON | `--permission-mode auto` | `--auto` | `--approve-for-me` | `--mode auto` |
+
+Flags you put in a preset's `args` win over these, `read_only` tasks never get the Auto mode flag, and a CLI whose `--help` does not list the Auto mode flag is started without it. A restarted agent opens a new session when it runs in a new worktree. In ACP mode the chosen model and effort are set through the session's config options.
 
 External clients can register manually (also shown in `Ctrl+B m`):
 

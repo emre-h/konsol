@@ -15,6 +15,7 @@ use konsol_term::encode;
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::agent_link::{HookKind, classify_hook, hook_session_id};
 use crate::app::{App, AppSignal, clock_now};
 use crate::config::McpInjectMode;
 use crate::worktree;
@@ -1735,6 +1736,7 @@ impl App {
                     effort: konsol_core::EffortLevel::Default,
                     role_label: None,
                     remote: false,
+                    permission_policy: None,
                 };
                 Ok((
                     launch,
@@ -1767,7 +1769,12 @@ impl App {
                 launch.model = spec.model.clone();
                 launch.effort = spec.effort;
                 launch.role_label = spec.role.map(|r| r.as_str().to_string());
-                launch.resume_session_id = spec.resume_session_id.clone();
+                launch.permission_policy = Some(permission_policy);
+                // Agents bind a session to its folder, and a new worktree is a new one.
+                launch.resume_session_id = spec
+                    .resume_session_id
+                    .clone()
+                    .filter(|_| launch.runtime == RuntimeKind::Acp || created_worktree.is_none());
                 let delay = launch.startup_delay_ms;
                 let ready_pat = launch.ready_pattern.clone();
                 let agent_field = launch.agent.clone().or(Some(agent_name.clone()));
@@ -2867,9 +2874,9 @@ impl App {
         tab_ref: Option<String>,
         event: String,
         message: Option<String>,
-        _payload: Option<Value>,
+        payload: Option<Value>,
     ) -> CommandResult {
-        let lower = event.trim().to_ascii_lowercase();
+        let kind = classify_hook(&event, payload.as_ref());
         let task_idx = task_ref
             .as_deref()
             .and_then(|t| self.resolve_task(t).ok())
@@ -2881,14 +2888,31 @@ impl App {
                 })
             });
 
+        let hook_tab = task_idx
+            .and_then(|i| self.tasks[i].tab_id.clone())
+            .or_else(|| tab_ref.clone())
+            .filter(|id| self.tabs.iter().any(|t| &t.id == id));
+        if let Some(id) = hook_tab.clone()
+            && kind == HookKind::TurnStarted
+        {
+            self.hook_tabs.insert(id);
+        }
+        if let Some(session) = hook_session_id(payload.as_ref())
+            && let Some(idx) = task_idx
+            && self.tasks[idx].acp_session_id.as_deref() != Some(session)
+        {
+            self.tasks[idx].acp_session_id = Some(session.to_string());
+            self.persist_state(Some("agent_session"), None);
+        }
+
         let mut updated_task_id: Option<String> = None;
         if let Some(idx) = task_idx {
             let tid = self.tasks[idx].id.clone();
             let title = self.tasks[idx].title.clone();
             let tab_id = self.tasks[idx].tab_id.clone();
             updated_task_id = Some(tid.clone());
-            match lower.as_str() {
-                "stop" | "turn_complete" | "idle" => {
+            match kind {
+                HookKind::TurnEnded => {
                     if !self.tasks[idx].status.is_terminal() && !self.tasks[idx].verifying {
                         self.tasks[idx].status = TaskStatus::Waiting;
                         if let Some(m) = &message {
@@ -2911,7 +2935,7 @@ impl App {
                         Some(tid),
                     );
                 }
-                "permissionrequest" | "permission_request" | "notification" => {
+                HookKind::NeedsInput => {
                     if !self.tasks[idx].status.is_terminal() {
                         self.tasks[idx].status = TaskStatus::Waiting;
                         let note = message.clone().unwrap_or_else(|| format!("hook: {event}"));
@@ -2931,12 +2955,17 @@ impl App {
                         Some(tid),
                     );
                 }
-                "pretooluse" | "posttooluse" | "sessionstart" | "working" => {
-                    if !self.tasks[idx].status.is_terminal() {
+                HookKind::Ignored => {}
+                HookKind::TurnStarted | HookKind::Working => {
+                    let status = self.tasks[idx].status;
+                    if !status.is_terminal()
+                        && status != TaskStatus::Working
+                        && !self.tasks[idx].verifying
+                    {
                         self.resume_turn(idx);
                     }
                 }
-                _ => {
+                HookKind::Info => {
                     self.log_activity(
                         "hook",
                         format!("Hook '{event}' on '{title}'"),
@@ -2946,7 +2975,7 @@ impl App {
                     );
                 }
             }
-        } else {
+        } else if hook_tab.is_none() || matches!(kind, HookKind::TurnEnded | HookKind::NeedsInput) {
             self.log_activity(
                 "hook",
                 format!(
@@ -6337,12 +6366,131 @@ for line in sys.stdin:
             TaskStatus::Waiting
         );
 
+        let idx = h.app.resolve_task(&task_id).unwrap();
+        let send = |event: &str, payload: Value| AppCommand::HookEvent {
+            task: Some(task_id.clone()),
+            tab: None,
+            event: event.into(),
+            message: None,
+            payload: Some(payload),
+        };
+        let session = json!({"session_id": "2611e4f8-e2b4"});
+        for (event, payload, want) in [
+            ("UserPromptSubmit", session, TaskStatus::Working),
+            ("PermissionRequest", json!({}), TaskStatus::Waiting),
+            ("PostToolUse", json!({}), TaskStatus::Working),
+            // Not a question to the user, so the agent is still working.
+            (
+                "Notification",
+                json!({"notification_type": "auth_success"}),
+                TaskStatus::Working,
+            ),
+            (
+                "Stop",
+                json!({"background_tasks": [{}]}),
+                TaskStatus::Working,
+            ),
+            (
+                "session.execution.succeeded",
+                json!({}),
+                TaskStatus::Waiting,
+            ),
+        ] {
+            h.app.execute_command(send(event, payload)).await.unwrap();
+            assert_eq!(h.app.tasks[idx].status, want, "{event}");
+        }
+        assert_eq!(
+            h.app.tasks[idx].acp_session_id.as_deref(),
+            Some("2611e4f8-e2b4")
+        );
+        assert!(
+            h.app
+                .hook_tabs
+                .contains(h.app.tasks[idx].tab_id.as_ref().unwrap())
+        );
+
         // Debounced persist_state flushes on tick (and persist_state_now flushes immediately).
         h.app.persist_state(Some("test_save"), None);
         h.app.on_tick();
         let restored = store.load_snapshot().unwrap().unwrap();
         assert_eq!(restored.tasks.len(), 1);
         assert_eq!(restored.tasks[0].id, task_id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restarted_terminal_agent_continues_its_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let program = tmp.path().join("claude");
+        // Like the real CLI, it refuses a session it does not know.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *gone-session*) exit 1;; esac\nsleep 30\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = fast_cfg();
+        cfg.agents.get_mut("claude").unwrap().command = program.to_string_lossy().into_owned();
+        let mut h = harness_with(cfg, tmp.path().to_path_buf());
+        let spec = |session: Option<&str>, agent: &str| TaskSpec {
+            title: "Resume".into(),
+            agent: Some(agent.into()),
+            runtime: Some(RuntimeKind::Pty),
+            resume_session_id: session.map(str::to_string),
+            ..Default::default()
+        };
+        let lines = |n: usize| {
+            let log = log.clone();
+            async move {
+                for _ in 0..200 {
+                    let text = std::fs::read_to_string(&log).unwrap_or_default();
+                    if text.lines().count() >= n {
+                        return text;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("agent did not start");
+            }
+        };
+        for (n, session) in [None, Some("kept-session"), Some("gone-session")]
+            .into_iter()
+            .enumerate()
+        {
+            let created = h
+                .app
+                .execute_command(AppCommand::TaskCreate {
+                    spec: spec(session, "claude"),
+                    activate: false,
+                })
+                .await
+                .unwrap();
+            let text = lines(n + 1).await;
+            let args = text.lines().last().unwrap();
+            assert_eq!(args.contains("--resume"), session.is_some(), "{args}");
+            let idx = h
+                .app
+                .resolve_task(created["task_id"].as_str().unwrap())
+                .unwrap();
+            if session == Some("gone-session") {
+                for _ in 0..200 {
+                    h.app.on_tick();
+                    if h.app.tasks[idx].status == TaskStatus::Failed {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(h.app.tasks[idx].status, TaskStatus::Failed);
+                // The next start must not try the missing session again.
+                assert_eq!(h.app.tasks[idx].acp_session_id, None);
+            } else {
+                assert_eq!(h.app.tasks[idx].acp_session_id.as_deref(), session);
+            }
+        }
     }
 
     #[tokio::test]
@@ -6751,6 +6899,15 @@ for line in sys.stdin:
             codex_args,
             vec!["-m", "gpt-5.4", "-c", "model_reasoning_effort=\"xhigh\""]
         );
+        for (model, effort, want) in [
+            ("gpt-6.3-astra", EffortLevel::Max, "max"),
+            ("gpt-5.6-sol", EffortLevel::Max, "max"),
+            ("gpt-5.4", EffortLevel::XHigh, "xhigh"),
+        ] {
+            let mut args = Vec::new();
+            crate::app::append_model_effort_args(&mut args, Some("codex"), Some(model), effort);
+            assert_eq!(args[3], format!("model_reasoning_effort=\"{want}\""));
+        }
 
         let mut oc_args = Vec::new();
         crate::app::append_model_effort_args(
@@ -6767,10 +6924,12 @@ for line in sys.stdin:
             Some("http://127.0.0.1:7777/mcp?task=task-1"),
             Some("anthropic/claude-sonnet-4-6"),
             EffortLevel::High,
+            Some(json!({"package": "/x"})),
         )
         .expect("opencode config content");
         let oc_cfg: serde_json::Value = serde_json::from_str(&oc_cfg_raw).unwrap();
         assert_eq!(oc_cfg["model"], "anthropic/claude-sonnet-4-6#high");
+        assert_eq!(oc_cfg["plugins"][0]["package"], "/x");
         assert_eq!(
             oc_cfg["mcp"]["konsol"]["url"],
             "http://127.0.0.1:7777/mcp?task=task-1"

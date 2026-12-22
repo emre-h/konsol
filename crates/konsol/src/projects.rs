@@ -400,6 +400,7 @@ impl App {
                                 "konsol": {
                                     "type": "http",
                                     "url": tab_url,
+                                    "timeout": crate::agent_link::MCP_CALL_TIMEOUT_SECS * 1000,
                                 }
                             }
                         });

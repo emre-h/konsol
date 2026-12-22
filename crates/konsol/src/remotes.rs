@@ -289,6 +289,7 @@ impl App {
             effort: EffortLevel::Default,
             role_label: None,
             remote: true,
+            permission_policy: None,
         };
         match self.create_tab(launch, true, None) {
             Ok(_) => {

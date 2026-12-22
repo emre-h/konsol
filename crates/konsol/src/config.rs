@@ -217,12 +217,13 @@ impl AgentConfig {
 pub fn default_models_for_agent(agent: &str) -> Vec<String> {
     match agent.trim().to_ascii_lowercase().as_str() {
         "opencode" => vec![
-            "anthropic/claude-sonnet-4-6".to_string(),
-            "anthropic/claude-opus-4-6".to_string(),
-            "openai/gpt-5.3-codex".to_string(),
+            "anthropic/claude-sonnet-5-6".to_string(),
+            "anthropic/claude-opus-5-6".to_string(),
+            "openai/gpt-6.3-astra".to_string(),
             "google/gemini-2.5-pro".to_string(),
         ],
         "claude" => vec![
+            "fable".to_string(),
             "opus".to_string(),
             "sonnet".to_string(),
             "haiku".to_string(),
@@ -232,17 +233,18 @@ pub fn default_models_for_agent(agent: &str) -> Vec<String> {
             "best".to_string(),
         ],
         "codex" => vec![
-            "gpt-5.4".to_string(),
-            "gpt-5.3-codex".to_string(),
-            "gpt-5.2-codex".to_string(),
-            "o3".to_string(),
-            "o4-mini".to_string(),
+            "gpt-6.3-astra".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "gpt-6.1-terra".to_string(),
+            "gpt-6-luna".to_string(),
         ],
         "antigravity" | "agy" => vec![
-            "gemini-2.5-pro".to_string(),
-            "gemini-2.5-flash".to_string(),
-            "gemini-3-pro".to_string(),
-            "gemini-4-neon".to_string(),
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-carbon-high".to_string(),
+            "gemini-helium-high".to_string(),
+            "gemini-4-hydrogen-high".to_string(),
+            "claude-opus-5-5-high".to_string(),
+            "claude-sonnet-5-5-high".to_string(),
         ],
         _ => Vec::new(),
     }

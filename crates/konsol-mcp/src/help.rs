@@ -231,7 +231,8 @@ Worktrees and diffs: `worktree_create { name, repo?, base? }`,
 
 Provider webhooks: `POST /hooks/event?task=<id>` accepts JSON events (such as
 Claude Code `Stop` / `Notification` / `PermissionRequest` hooks) to update task
-status immediately without idle-timeout guessing.
+status immediately without idle-timeout guessing. Konsol connects the hooks of
+Claude Code, OpenCode v2, Codex and Antigravity itself for the tabs it starts.
 
 ## How agents talk to each other
 

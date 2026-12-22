@@ -756,15 +756,18 @@ pub enum EffortLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
     Max,
 }
 
 impl EffortLevel {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Default,
         Self::Low,
         Self::Medium,
         Self::High,
+        Self::XHigh,
         Self::Max,
     ];
 
@@ -774,7 +777,8 @@ impl EffortLevel {
             "low" | "l" => Some(Self::Low),
             "medium" | "med" | "m" => Some(Self::Medium),
             "high" | "h" => Some(Self::High),
-            "max" | "xhigh" | "extra_high" => Some(Self::Max),
+            "xhigh" | "x_high" | "extra_high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -785,6 +789,7 @@ impl EffortLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -795,6 +800,7 @@ impl EffortLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -804,7 +810,8 @@ impl EffortLevel {
             Self::Default => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
-            Self::High => Self::Max,
+            Self::High => Self::XHigh,
+            Self::XHigh => Self::Max,
             Self::Max => Self::Default,
         }
     }

@@ -1046,17 +1046,14 @@ impl App {
             return;
         }
         let member = self.orchestrations[oidx].agents[aidx].clone();
-        // If restarting an ACP agent whose previous task recorded an ACP session id,
-        // pass it through so `konsol-acp` attempts `session/load` before falling back to `session/new`.
-        let resume_session_id = if member.runtime != RuntimeKind::Pty {
-            member
-                .task_id
-                .as_deref()
-                .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
-                .and_then(|t| t.acp_session_id.clone())
-        } else {
-            None
-        };
+        // Continue the member's previous session (ACP `session/load`, or the
+        // CLI's resume flag in a terminal) if it belongs to the same agent.
+        let resume_session_id = member
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+            .filter(|t| t.agent.as_deref() == Some(member.agent.as_str()))
+            .and_then(|t| t.acp_session_id.clone());
 
         let mode = self.orchestrations[oidx].mode;
         let is_lead = member.assignment.is_lead_like();

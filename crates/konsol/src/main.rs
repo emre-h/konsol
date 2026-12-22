@@ -1,5 +1,6 @@
 //! Konsol — MCP-customisable terminal workspace and coding-agent orchestrator.
 
+mod agent_link;
 mod app;
 mod clipboard;
 mod commands;
@@ -489,6 +490,21 @@ async fn run_tui(cli: Cli) -> Result<()> {
         signal_tx.clone(),
     );
     app.mcp_actual_port = running_server.as_ref().map(|s| s.port);
+    // Reading a CLI's help takes up to a second; do it before a tab needs it.
+    let programs: Vec<String> = app
+        .cfg
+        .agents
+        .iter()
+        .filter(|(name, _)| agent_link::AgentKind::from_name(Some(name.as_str())).is_some())
+        .map(|(name, agent)| app.resolve_agent_command(name, &agent.command))
+        .filter(|program| app.program_available(program))
+        .collect();
+    std::thread::spawn(move || {
+        agent_link::sweep_stale_links();
+        for program in programs {
+            agent_link::cli_help(&program);
+        }
+    });
     app.attach_store(StateStore::with_orchestrations_dir(
         &state,
         &orchestrations_dir(),

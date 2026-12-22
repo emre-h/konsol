@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
+use crate::agent_link::{self, AgentKind};
 use crate::config::{Config, McpInjectMode, state_dir};
 use crate::plugins::{PluginEntry, default_plugins, spawn_plugin_install};
 use crate::store::{PersistedState, StateStore};
@@ -486,6 +487,8 @@ pub struct Launch {
     /// True for saved Remote SSH/SFTP terminal tabs (keep custom title and
     /// stay open on non-zero exit so connection errors remain readable).
     pub remote: bool,
+    /// The task's policy; `None` uses the configured default.
+    pub permission_policy: Option<PermissionPolicy>,
 }
 
 /// Actions either finish immediately or are deferred as an [`AppCommand`] so
@@ -729,6 +732,10 @@ const MAX_TRANSCRIPT_ENTRIES: usize = 10_000;
 /// Minimum delay before repeating an automatic folder-trust confirmation. A
 /// slow CLI buffers early repeats and would feed them to its *next* prompt.
 pub(crate) const TRUST_RESEND_INTERVAL: Duration = Duration::from_secs(2);
+/// Silence after which a task whose agent reports its turns counts as waiting.
+const HOOKED_IDLE_MS: u64 = 120_000;
+/// A resumed agent that fails this quickly could not open its old session.
+const RESUME_FAILURE_WINDOW: Duration = Duration::from_secs(20);
 
 /// Handle of a running background verification.
 pub(crate) struct VerifyJob {
@@ -823,6 +830,10 @@ pub struct App {
     pub task_tokens: HashMap<String, String>,
     /// Live PTY tabs that use Antigravity's shared `mcp_config.json` injection.
     pub antigravity_tabs: HashSet<String>,
+    /// Tabs whose agent reports the start of its turns through hooks.
+    pub(crate) hook_tabs: HashSet<String>,
+    /// Tabs that continue an earlier agent session, with their start time.
+    resumed_tabs: HashMap<String, Instant>,
     /// Test hook overriding `~/.gemini/config/mcp_config.json`.
     pub antigravity_mcp_path: Option<PathBuf>,
     pub sys_stats: crate::sysmon::SystemStats,
@@ -952,6 +963,8 @@ impl App {
             state_dirty: false,
             task_tokens: HashMap::new(),
             antigravity_tabs: HashSet::new(),
+            hook_tabs: HashSet::new(),
+            resumed_tabs: HashMap::new(),
             antigravity_mcp_path: None,
             sys_stats: crate::sysmon::SystemStats::default(),
             sys_stats_at: Instant::now()
@@ -1656,6 +1669,7 @@ impl App {
                 effort: EffortLevel::Default,
                 role_label: None,
                 remote: false,
+                permission_policy: None,
             });
         }
         let agent_name = spec.agent.as_deref().unwrap_or("shell");
@@ -1690,6 +1704,7 @@ impl App {
                     effort: EffortLevel::Default,
                     role_label: None,
                     remote: false,
+                    permission_policy: None,
                 });
             }
             None => {
@@ -1725,6 +1740,7 @@ impl App {
                 effort: EffortLevel::Default,
                 role_label: None,
                 remote: false,
+                permission_policy: None,
             });
         }
         let requested_runtime = runtime_override.unwrap_or(match preset.runtime {
@@ -1781,6 +1797,7 @@ impl App {
             effort: EffortLevel::Default,
             role_label: None,
             remote: false,
+            permission_policy: None,
         })
     }
 
@@ -1810,6 +1827,7 @@ impl App {
                     effort: EffortLevel::Default,
                     role_label: None,
                     remote: false,
+                    permission_policy: None,
                 }
             }
             None => {
@@ -1844,6 +1862,11 @@ impl App {
         let task_token = task_id.as_deref().map(|tid| self.ensure_task_token(tid));
         let per_task_mcp = self.mcp_url_for(task_id.as_deref(), Some(&tab_id));
         let hook_url = self.hook_url_for(task_id.as_deref(), Some(&tab_id));
+        let policy = launch
+            .permission_policy
+            .unwrap_or(self.cfg.default_permission_policy);
+        let mut resumed = false;
+        let mut agy_linked = false;
 
         let (pty_handle, acp_handle) = if launch.runtime == RuntimeKind::Acp {
             let acp_prog = launch.acp_command.clone().ok_or_else(|| {
@@ -1878,8 +1901,12 @@ impl App {
                 env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
             if launch.agent.as_deref() == Some("opencode")
-                && let Some(oc_json) =
-                    build_opencode_config_content(None, launch.model.as_deref(), launch.effort)
+                && let Some(oc_json) = build_opencode_config_content(
+                    None,
+                    launch.model.as_deref(),
+                    launch.effort,
+                    None,
+                )
             {
                 env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
             }
@@ -1908,9 +1935,13 @@ impl App {
                     mcp_servers,
                     resume_session_id: launch.resume_session_id.clone(),
                     client_version: env!("CARGO_PKG_VERSION").to_string(),
-                    permission_policy: self
-                        .effective_permission_policy(self.cfg.default_permission_policy),
+                    permission_policy: self.effective_permission_policy(policy),
                     scope: None,
+                    model: launch
+                        .model
+                        .clone()
+                        .filter(|m| !m.trim().is_empty() && m != "default"),
+                    effort: launch.effort,
                 },
                 self.acp_tx.clone(),
             )
@@ -1920,6 +1951,18 @@ impl App {
             (None, Some(acp))
         } else {
             let mut args = launch.args.clone();
+            let kind = AgentKind::from_name(launch.agent.as_deref());
+            let auto = self.cfg.auto_mode && policy != PermissionPolicy::ReadOnly;
+            let link_dir = agent_link::link_dir(&tab_id);
+            // Agents want an empty answer; `reply=none` asks for one.
+            let link_url = hook_url.as_ref().map(|url| format!("{url}&reply=none"));
+            if let Some(kind) = kind
+                && auto
+            {
+                let help = agent_link::cli_help(&launch.program);
+                let extra = agent_link::auto_mode_args(kind, &args, &help);
+                args.extend(extra.iter().map(|a| a.to_string()));
+            }
             append_model_effort_args(
                 &mut args,
                 launch.agent.as_deref(),
@@ -1945,6 +1988,11 @@ impl App {
                     per_task_mcp.as_deref(),
                     launch.model.as_deref(),
                     launch.effort,
+                    // Only v2 knows `plugins`; v1 rejects unknown keys.
+                    link_url
+                        .as_deref()
+                        .filter(|_| opencode_supports_standalone(&launch.program))
+                        .and_then(|url| logged(agent_link::opencode_plugin(&link_dir, url))),
                 )
             {
                 extra_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
@@ -1968,6 +2016,8 @@ impl App {
                                     "konsol": {
                                         "type": "http",
                                         "url": url,
+                                        // Without it Claude Code gives up after a minute.
+                                        "timeout": agent_link::MCP_CALL_TIMEOUT_SECS * 1000,
                                     }
                                 }
                             });
@@ -1985,12 +2035,27 @@ impl App {
                     McpInjectMode::CodexFlag => {
                         args.push("-c".to_string());
                         args.push(format!("mcp_servers.konsol.url=\"{url}\""));
+                        args.push("-c".to_string());
+                        args.push(format!(
+                            "mcp_servers.konsol.tool_timeout_sec={}",
+                            agent_link::MCP_CALL_TIMEOUT_SECS
+                        ));
                     }
                     McpInjectMode::OpenCodeEnv => {
                         // Already injected above via `build_opencode_config_content` (includes model/effort + mcp).
                     }
                     McpInjectMode::AntigravityConfig => {
-                        if let Some(agy_mcp) = self.antigravity_mcp_config_path() {
+                        let help = agent_link::cli_help(&launch.program);
+                        if help.contains("--add-dir")
+                            && help.contains("--no-server")
+                            && let Some(hook) = &link_url
+                        {
+                            agy_linked = logged(agent_link::add_antigravity_dir(
+                                &link_dir, url, hook, &mut args,
+                            ))
+                            .is_some();
+                        }
+                        if !agy_linked && let Some(agy_mcp) = self.antigravity_mcp_config_path() {
                             // Write the per-task/per-tab URL (with task+token) so
                             // Antigravity agents keep verified caller identity.
                             let _ = crate::models::upsert_antigravity_mcp_config(
@@ -2001,6 +2066,22 @@ impl App {
                     }
                     McpInjectMode::EnvOnly | McpInjectMode::None => {}
                 }
+            }
+            if let Some(url) = &link_url {
+                match kind {
+                    Some(AgentKind::Claude) => {
+                        logged(agent_link::add_claude_settings(
+                            &link_dir, url, auto, &mut args,
+                        ));
+                    }
+                    Some(AgentKind::Codex) => {
+                        logged(agent_link::add_codex_notify(&link_dir, url, &mut args));
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(kind), Some(id)) = (kind, launch.resume_session_id.as_deref()) {
+                resumed = agent_link::add_resume_args(kind, id, &mut args);
             }
             let mut req = SpawnRequest::new(&term_id, &launch.program, launch.cwd.clone())
                 .size(self.last_center_size.0, self.last_center_size.1)
@@ -2075,8 +2156,12 @@ impl App {
         let idx = self.tabs.len();
         let was_empty = self.tabs.is_empty();
         let is_antigravity_pty = launch.mcp_inject == McpInjectMode::AntigravityConfig
-            && launch.runtime == RuntimeKind::Pty;
+            && launch.runtime == RuntimeKind::Pty
+            && !agy_linked;
         self.tabs.push(tab);
+        if resumed {
+            self.resumed_tabs.insert(tab_id.clone(), Instant::now());
+        }
         if is_antigravity_pty {
             self.antigravity_tabs.insert(tab_id.clone());
             self.sync_antigravity_mcp_config();
@@ -2213,6 +2298,9 @@ impl App {
         self.tabs.remove(idx);
         drop(handle);
         drop(acp);
+        self.hook_tabs.remove(&tab_id);
+        self.resumed_tabs.remove(&tab_id);
+        agent_link::remove_link_dir(&tab_id);
         if self.antigravity_tabs.remove(&tab_id) {
             self.sync_antigravity_mcp_config();
         }
@@ -3845,6 +3933,19 @@ impl App {
                     self.schedule_dependents();
                 }
             }
+            AcpEvent::Notice { tag, text } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::System,
+                        title: Some("Agent settings".into()),
+                        text,
+                        tone: Tone::Warning,
+                        status: None,
+                        call_id: None,
+                    });
+                }
+            }
             AcpEvent::Stderr { tag, line } => {
                 tracing::debug!("acp[{tag}] stderr: {line}");
             }
@@ -4628,7 +4729,14 @@ impl App {
                     TaskStatus::Failed
                 };
                 updates.push((i, status, Some(rt.exit_code)));
-            } else if rt.idle_ms() >= idle_after
+            } else if rt.idle_ms()
+                >= if self.hook_tabs.contains(&tab.id) {
+                    // The agent says itself when a turn ends; silence only
+                    // matters as a fallback for a lost report.
+                    idle_after.max(HOOKED_IDLE_MS)
+                } else {
+                    idle_after
+                }
                 && matches!(task.status, TaskStatus::Working | TaskStatus::Starting)
             {
                 updates.push((i, TaskStatus::Waiting, None));
@@ -4656,6 +4764,23 @@ impl App {
             }
             let (title, task_id, exit_code) = (task.title.clone(), task.id.clone(), task.exit_code);
             changed = true;
+            if status == TaskStatus::Failed
+                && let Some(tab) = &self.tasks[i].tab_id
+                && let Some(started) = self.resumed_tabs.remove(tab)
+                && started.elapsed() < RESUME_FAILURE_WINDOW
+            {
+                // The old session is gone; the next start opens a new one.
+                self.tasks[i].acp_session_id = None;
+                self.log_activity(
+                    "task",
+                    format!(
+                        "{title}: earlier session could not be resumed; start again for a new one"
+                    ),
+                    Tone::Warning,
+                    None,
+                    Some(task_id.clone()),
+                );
+            }
             match status {
                 TaskStatus::Waiting => {
                     self.log_activity(
@@ -5784,6 +5909,7 @@ impl App {
                 .join("mcp-configs")
                 .join(format!("{}.json", tab.id));
             let _ = std::fs::remove_file(tmp_mcp);
+            agent_link::remove_link_dir(&tab.id);
         }
     }
 
@@ -12447,8 +12573,13 @@ pub(crate) fn append_model_effort_args(
                 args.push(m.to_string());
             }
             if effort != EffortLevel::Default {
+                // `max` exists from gpt-5.6 on; without a chosen model the
+                // user's default may be older.
+                let has_max = clean_model.is_some_and(|m| {
+                    m.starts_with("gpt-") && (!m.starts_with("gpt-5") || m.starts_with("gpt-5.6"))
+                });
                 let codex_effort = match effort {
-                    EffortLevel::Max => "xhigh",
+                    EffortLevel::Max if !has_max => "xhigh",
                     other => other.as_str(),
                 };
                 args.push("-c".to_string());
@@ -12482,6 +12613,7 @@ pub(crate) fn build_opencode_config_content(
     mcp_url: Option<&str>,
     model: Option<&str>,
     effort: EffortLevel,
+    plugin: Option<serde_json::Value>,
 ) -> Option<String> {
     let mut root = serde_json::Map::new();
     if let Some(url) = mcp_url.map(str::trim).filter(|u| !u.is_empty()) {
@@ -12506,6 +12638,9 @@ pub(crate) fn build_opencode_config_content(
         };
         root.insert("model".to_string(), serde_json::Value::String(value));
     }
+    if let Some(plugin) = plugin {
+        root.insert("plugins".to_string(), json!([plugin]));
+    }
     if root.is_empty() {
         None
     } else {
@@ -12517,33 +12652,12 @@ pub(crate) fn build_opencode_config_content(
 /// (OpenCode v2+), which ensures per-tab `OPENCODE_CONFIG_CONTENT` is honored instead
 /// of attaching to a shared background server.
 fn opencode_supports_standalone(program: &str) -> bool {
-    #[cfg(test)]
-    {
-        let _ = program;
-        false
-    }
-    #[cfg(not(test))]
-    {
-        use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(map) = cache.lock()
-            && let Some(&supported) = map.get(program)
-        {
-            return supported;
-        }
-        let supported = std::process::Command::new(program)
-            .arg("--help")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| {
-                String::from_utf8_lossy(&out.stdout).contains("--standalone")
-                    || String::from_utf8_lossy(&out.stderr).contains("--standalone")
-            });
-        if let Ok(mut map) = cache.lock() {
-            map.insert(program.to_string(), supported);
-        }
-        supported
-    }
+    agent_link::cli_help(program).contains("--standalone")
+}
+
+/// A tab still works without its hooks, so failures are only logged.
+fn logged<T>(result: std::io::Result<T>) -> Option<T> {
+    result
+        .inspect_err(|err| tracing::warn!("agent link files not written: {err}"))
+        .ok()
 }

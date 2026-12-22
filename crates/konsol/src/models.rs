@@ -333,6 +333,7 @@ pub async fn discover_models(agent_name: &str, resolved_cmd: &str) -> Discovered
             // Official always-current Claude Code dynamic aliases first
             // (resolved by Claude Code to the newest release automatically).
             for alias in [
+                "fable",
                 "opus",
                 "sonnet",
                 "haiku",
@@ -358,6 +359,7 @@ pub async fn discover_models(agent_name: &str, resolved_cmd: &str) -> Discovered
             }
             for env_key in [
                 "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL",

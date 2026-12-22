@@ -53,10 +53,11 @@ Konsol is a six-crate Rust workspace. Its goal is to keep the **hybrid ACP + PTY
   4. Incoming `session/request_permission` requests are handled asynchronously in a spawned task so stdout reading never blocks while waiting for user approval.
 - **PTY automatic MCP injection (`McpInjectMode`):**
   - `claude_config`: Writes `<state_dir>/mcp-configs/<tab_id>.json` and appends `--mcp-config <path>`.
-  - `codex_flag`: Appends `-c mcp_servers.konsol.url="<url>"`.
+  - `codex_flag`: Appends `-c mcp_servers.konsol.url="<url>"` and a matching `tool_timeout_sec`.
   - `open_code_env`: Sets `OPENCODE_CONFIG_CONTENT` JSON.
-  - `antigravity_config`: Safely upserts `mcpServers.konsol.url` into `~/.gemini/config/mcp_config.json` (preserving all existing user MCP servers).
+  - `antigravity_config`: Adds a per-tab folder with `.agents/mcp_config.json` and `hooks.json` (`--add-dir`, `--no-server`). Versions without these flags fall back to one shared entry: it safely upserts `mcpServers.konsol.url` into `~/.gemini/config/mcp_config.json` (preserving all existing user MCP servers).
   - Every tab also receives per-session `KONSOL_MCP_URL` and `KONSOL_HOOK_URL`.
+- **Agent link (`agent_link.rs`):** status hooks, session resume, Auto mode flags and MCP time limits per CLI. Files live in `<state_dir>/agent-links/<pid>-<tab_id>/` (0600, they hold the task token) and are removed with the tab. Once an agent has reported a turn start, silence counts as waiting only after two minutes instead of `idle_after_ms`.
   - When `ready_pattern` is configured on a PTY preset, prompt delivery watches the terminal screen for a regex match instead of sleeping blindly.
 
 ## Structured Orchestration Flow
