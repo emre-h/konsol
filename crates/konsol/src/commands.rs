@@ -114,8 +114,14 @@ async fn run_merge(plan: &MergePlan) -> Result<MergeResult, String> {
 
 /// Critical commands always need the user's approval, so agents may not smuggle
 /// them in as a shell task or verification command.
-fn reject_critical_spec(spec: &TaskSpec) -> Result<(), CommandError> {
-    for (field, cmd) in [("command", &spec.command), ("verify_cmd", &spec.verify_cmd)] {
+fn reject_critical_spec(spec: &TaskSpec, shell_agent: bool) -> Result<(), CommandError> {
+    // The prompt of a plain shell task is executed like a command.
+    let prompt = if shell_agent { &spec.prompt } else { &None };
+    for (field, cmd) in [
+        ("command", &spec.command),
+        ("verify_cmd", &spec.verify_cmd),
+        ("prompt", prompt),
+    ] {
         if crate::app::permission_command_is_critical(cmd.as_deref()) {
             return Err(CommandError::new(format!(
                 "unauthorized: agent tasks cannot run critical commands via task `{field}`; ask the user"
@@ -126,6 +132,12 @@ fn reject_critical_spec(spec: &TaskSpec) -> Result<(), CommandError> {
 }
 
 impl App {
+    fn spec_uses_shell(&self, spec: &TaskSpec) -> bool {
+        let agent = spec.agent.as_deref().map(str::trim);
+        let agent = agent.filter(|a| !a.is_empty());
+        !self.is_non_shell_agent(agent.or(Some(&self.cfg.default_agent)))
+    }
+
     /// Execute a command received over the MCP bus. Long-running commands may
     /// take the reply channel and answer later without blocking the UI.
     pub async fn handle_envelope(&mut self, envelope: konsol_core::CommandEnvelope) {
@@ -595,7 +607,7 @@ impl App {
                         spec.parent = Some(cid.to_string());
                     }
                     check_readonly_child(self, spec)?;
-                    reject_critical_spec(spec)?;
+                    reject_critical_spec(spec, self.spec_uses_shell(spec))?;
                     clamp_policy(spec);
                 }
                 AppCommand::TaskOrchestrate { tasks, .. } => {
@@ -604,7 +616,7 @@ impl App {
                             spec.parent = Some(cid.to_string());
                         }
                         check_readonly_child(self, spec)?;
-                        reject_critical_spec(spec)?;
+                        reject_critical_spec(spec, self.spec_uses_shell(spec))?;
                         clamp_policy(spec);
                     }
                 }
@@ -1758,7 +1770,9 @@ impl App {
                     let prompt = prompt.trim();
                     if !prompt.is_empty() {
                         let mut full = prompt.to_string();
-                        if self.cfg.inject_agent_context {
+                        if self.cfg.inject_agent_context
+                            && self.is_non_shell_agent(Some(&agent_name))
+                        {
                             full.push_str(&self.orchestration_footer(
                                 &task_id,
                                 &title,
@@ -1895,6 +1909,7 @@ impl App {
             acp.set_fs_policy(self.effective_permission_policy(permission_policy), scope);
         }
 
+        let shell_agent = !self.is_non_shell_agent(task.agent.as_deref());
         // Flush any Comms messages queued while this orchestration member was unstarted.
         if let Some(binding) = spec
             .orchestration_id
@@ -1903,8 +1918,9 @@ impl App {
             && let Some(queued_msgs) = self.pending_member_messages.remove(&binding.agent_id)
             && let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id)
         {
-            for msg in queued_msgs {
-                t.queue.push(msg);
+            // A plain shell would execute them; they stay in the inbox.
+            if !shell_agent {
+                t.queue.extend(queued_msgs);
             }
         }
 
@@ -3768,6 +3784,14 @@ impl App {
         let delivered_text = format!("[konsol message from {from}] {message}");
         for (tab_idx, task_idx) in deliver_targets {
             let awaits_user = self.tab_awaits_user_choice(tab_idx);
+            if self.tabs[tab_idx].terminal.is_bare_shell() {
+                if is_orch_broadcast {
+                    continue;
+                }
+                return Err(CommandError::new(format!(
+                    "'{to}' is a plain shell and would run the message as a command; it was only stored in the inbox (use task_send or terminal_send to run a command)"
+                )));
+            }
             let Some(ti) = task_idx else {
                 if awaits_user {
                     return Err(CommandError::new(format!(
@@ -5185,12 +5209,20 @@ mod tests {
     }
 
     fn fast_cfg() -> Config {
-        Config {
+        let mut cfg = Config {
             inject_agent_context: false,
             queue_idle_ms: 200,
             auto_mode: false,
             ..Default::default()
-        }
+        };
+        // A stand-in agent CLI that just echoes what it is told.
+        let echo = crate::config::AgentConfig {
+            command: "cat".into(),
+            runtime: RuntimeKind::Pty,
+            ..cfg.agents["shell"].clone()
+        };
+        cfg.agents.insert("echo-agent".into(), echo);
+        cfg
     }
 
     #[tokio::test]
@@ -5199,7 +5231,10 @@ mod tests {
         let lead = h
             .app
             .execute_command(AppCommand::TaskCreate {
-                spec: shell_task_spec("Lead", None),
+                spec: TaskSpec {
+                    agent: Some("echo-agent".into()),
+                    ..shell_task_spec("Lead", None)
+                },
                 activate: false,
             })
             .await
@@ -5256,7 +5291,7 @@ mod tests {
             "result message with screen tail reaches the parent inbox: {inbox_texts:?}"
         );
 
-        // Parent's wake prompt is queued and then delivered into the shell.
+        // Parent's wake prompt is queued and then delivered into its terminal.
         let start = Instant::now();
         let mut woke = false;
         while start.elapsed() < Duration::from_secs(5) {
@@ -5276,7 +5311,7 @@ mod tests {
         }
         assert!(
             woke,
-            "wake prompt was delivered to the parent shell after it went idle"
+            "wake prompt was delivered to the parent agent after it went idle"
         );
 
         // The finished child stays done.
@@ -6904,8 +6939,14 @@ time.sleep(2)
         let orch_id = h
             .app
             .create_orchestration("Spacecraft".into(), Some("Build telemetry".into()));
-        let a1 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
-        let a2 = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let a1 = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
+        let a2 = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
         h.app
             .apply_orch_role(&orch_id, &a1, AgentAssignment::Implementation);
         h.app
@@ -8697,8 +8738,14 @@ time.sleep(2)
         assert_eq!(h.app.orchestrations[0].mode, OrchestrationMode::LeadDriven);
 
         // In Lead-driven mode the first added agent becomes the Lead; the next is a specialist.
-        let _lead_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
-        let spec_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let _lead_id = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
+        let spec_id = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
         assert!(matches!(
             h.app.orchestrations[0].agents[0].assignment,
             AgentAssignment::Lead
@@ -9182,8 +9229,14 @@ time.sleep(2)
             .app
             .create_orchestration("Crew".into(), Some("Ship it".into()));
         h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
-        let _lead_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
-        let spec_id = h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        let _lead_id = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
+        let spec_id = h
+            .app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
         h.app.start_all_orch_agents(&orch_id);
         h.app.drain_pending().await;
         let lead_task_id = h.app.orchestrations[0].agents[0].task_id.clone().unwrap();
@@ -12161,7 +12214,9 @@ for line in sys.stdin:
             .app
             .create_orchestration("Team".into(), Some("Goal one".into()));
         h.app.set_orch_mode(&orch_id, OrchestrationMode::LeadDriven);
-        h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app
+            .add_agent_to_orchestration(&orch_id, "echo-agent")
+            .unwrap();
         let created = h
             .app
             .execute_command(AppCommand::TaskCreate {
@@ -16307,6 +16362,93 @@ time.sleep(5)
             "{}",
             screen(&h)
         );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn plain_shells_never_execute_prose() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("executed");
+        let evil = format!("hi $(touch {0}); touch {0}", marker.display());
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+
+        // Orchestration instructions are not typed into a shell member.
+        let orch_id = h
+            .app
+            .create_orchestration("Shells".into(), Some(evil.clone()));
+        h.app.add_agent_to_orchestration(&orch_id, "shell").unwrap();
+        h.app.start_all_orch_agents(&orch_id);
+        let pending = std::mem::take(&mut h.app.pending_commands);
+        assert_eq!(pending.len(), 1);
+        let mut ids = Vec::new();
+        for cmd in pending {
+            let made = h.app.execute_command(cmd).await.unwrap();
+            assert!(made["task"]["prompt"].is_null(), "{made}");
+            ids.push(made["task_id"].as_str().unwrap().to_string());
+        }
+        let shell_id = ids.pop().unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // Direct messages are refused, wake notices are dropped.
+        let err = h
+            .app
+            .execute_command(AppCommand::MessageSend {
+                from: Some("you".into()),
+                to: shell_id.clone(),
+                message: evil.clone(),
+                deliver: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("plain shell"), "{err}");
+        let idx = h.app.tasks.iter().position(|t| t.id == shell_id).unwrap();
+        h.app.tasks[idx].wake_notices.push(evil);
+        for _ in 0..12 {
+            h.pump();
+            h.app.on_tick();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(h.app.tasks[idx].wake_notices.is_empty());
+        assert!(!marker.exists(), "prose must never run as a command");
+
+        // An explicit command still works.
+        h.app
+            .execute_command(AppCommand::TaskSend {
+                task: shell_id.clone(),
+                text: format!("touch {}", marker.display()),
+                submit: true,
+                mode: SendMode::Steer,
+            })
+            .await
+            .unwrap();
+        let start = Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(marker.exists());
+
+        // Agents cannot smuggle critical commands in as a shell "prompt".
+        let caller = konsol_core::CallerIdentity {
+            token: h.app.task_tokens.get(&shell_id).cloned(),
+            task_id: Some(shell_id),
+            tab_id: None,
+            operator: false,
+        };
+        let err = h
+            .app
+            .execute_command_as(
+                caller,
+                AppCommand::TaskCreate {
+                    spec: TaskSpec {
+                        prompt: Some("git push --force".into()),
+                        ..shell_task_spec("Push", None)
+                    },
+                    activate: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("critical"), "{err}");
         h.app.shutdown_all().await;
     }
 }

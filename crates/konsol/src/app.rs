@@ -131,6 +131,12 @@ impl TerminalSlot {
         }
     }
 
+    /// A bare shell would execute any text sent to it, so prose (messages,
+    /// notices, orchestration prompts) must not be typed there.
+    pub fn is_bare_shell(&self) -> bool {
+        self.acp.is_none() && self.handle.as_ref().is_some_and(|h| h.at_shell_prompt())
+    }
+
     pub fn is_busy(&self) -> bool {
         if let Some(acp) = &self.acp {
             acp.is_busy()
@@ -1968,6 +1974,15 @@ impl App {
                 .args(args.iter().cloned());
             req.scrollback = self.cfg.scrollback_lines;
             req.env.push(("KONSOL_TAB_ID".to_string(), tab_id.clone()));
+            // Task shells run agent-written input; keep it out of the user's
+            // shell history. The user's own shell tabs keep their history.
+            if (task_id.is_some() || cfg!(test))
+                && konsol_term::is_interactive_shell(&launch.program, &args)
+            {
+                req.env.extend(
+                    konsol_term::NO_HISTORY_ENV.map(|(k, v)| (k.to_string(), v.to_string())),
+                );
+            }
             if let Some(url) = &per_task_mcp {
                 req.env.push(("KONSOL_MCP_URL".to_string(), url.clone()));
             }
@@ -2427,8 +2442,12 @@ impl App {
         }
         tab.scrollback = 0;
         handle.set_scrollback(0);
-        handle
-            .write_text(text, submit)
+        let written = if submit {
+            handle.submit_text(text)
+        } else {
+            handle.write_text(text, false)
+        };
+        written
             .map_err(|e| CommandError::new(format!("failed to write to terminal '{title}': {e}")))
     }
 
@@ -3306,7 +3325,7 @@ impl App {
             );
             if self.tab_awaits_user_choice(ti) {
                 self.tasks[idx].wake_notices.push(feedback);
-            } else {
+            } else if !self.tabs[ti].terminal.is_bare_shell() {
                 let _ = self.write_terminal(ti, &feedback, true);
             }
             let task = &mut self.tasks[idx];
@@ -4638,6 +4657,11 @@ impl App {
                 continue;
             }
             let is_work = !task.queue.is_empty();
+            if !is_work && terminal.is_bare_shell() {
+                // The text stays available in the inbox / task view.
+                self.tasks[i].wake_notices.clear();
+                continue;
+            }
             let prompt = if is_work {
                 task.queue[0].clone()
             } else {

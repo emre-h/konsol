@@ -393,7 +393,8 @@ impl Config {
     pub fn shell(&self) -> String {
         self.default_shell
             .clone()
-            .or_else(|| std::env::var("SHELL").ok())
+            // Tests type into shells; never use (and pollute) the user's own.
+            .or_else(|| (!cfg!(test)).then(|| std::env::var("SHELL").ok()).flatten())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string())
     }

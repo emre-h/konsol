@@ -1116,7 +1116,10 @@ impl App {
         let title = format!("{} · {}", member.agent, member.assignment.title());
         let spec = TaskSpec {
             title,
-            prompt: Some(prompt),
+            // A plain shell would execute the instructions as commands.
+            prompt: self
+                .is_non_shell_agent(Some(&member.agent))
+                .then_some(prompt),
             agent: Some(member.agent.clone()),
             command: None,
             cwd: Some(orch_cwd),

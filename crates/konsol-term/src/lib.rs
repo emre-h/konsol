@@ -9,6 +9,7 @@ pub mod encode;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -315,6 +316,26 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// Whether this command line starts an interactive shell reading typed commands
+/// (as opposed to `sh -c "..."` or another program).
+pub fn is_interactive_shell(program: &str, args: &[String]) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let known = [
+        "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
+        "xonsh",
+    ];
+    // Any plain argument is a script; `-c` (also as `-lc`) is a one-off command.
+    known.contains(&name)
+        && args.iter().all(|a| {
+            a.starts_with("--") && !a.starts_with("--command")
+                || a.starts_with('-') && !a.starts_with("--") && !a.contains('c')
+        })
+}
+
+/// Environment that keeps a shell's input out of the user's history file:
+/// `fish_history` for fish, `HISTFILE` for bash/zsh/ksh.
+pub const NO_HISTORY_ENV: [(&str, &str); 2] = [("fish_history", ""), ("HISTFILE", "")];
+
 /// Everything needed to spawn a program inside a new PTY.
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
@@ -402,6 +423,9 @@ struct TerminalInner {
     parser: Mutex<Parser<TerminalCallbacks>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
+    interactive_shell: bool,
+    /// Nothing was typed since the last Enter (or Ctrl+C/Ctrl+U).
+    line_empty: AtomicBool,
     size: Mutex<(u16, u16)>,
     runtime: Mutex<RuntimeState>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -514,6 +538,8 @@ impl TerminalHandle {
             )),
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
+            interactive_shell: is_interactive_shell(&req.program, &req.args),
+            line_empty: AtomicBool::new(true),
             size: Mutex::new((rows.get(), cols.get())),
             runtime: Mutex::new(RuntimeState {
                 alive: true,
@@ -779,7 +805,58 @@ impl TerminalHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         writer.write_all(bytes)?;
+        // Focus reports are not typed text.
+        if let Some(last) = bytes.last()
+            && !matches!(bytes, b"\x1b[I" | b"\x1b[O")
+        {
+            let empty = matches!(last, b'\r' | b'\n' | 0x03 | 0x15);
+            self.inner.line_empty.store(empty, Ordering::Relaxed);
+        }
         writer.flush()
+    }
+
+    /// True while an interactive shell itself (not a program started from it)
+    /// is in the foreground, so submitted text would run as a command.
+    pub fn at_shell_prompt(&self) -> bool {
+        if !self.inner.interactive_shell || !self.is_alive() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let leader = self
+                .inner
+                .master
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .process_group_leader();
+            match (leader, self.inner.child_pid) {
+                (Some(leader), Some(pid)) => u32::try_from(leader) == Ok(pid),
+                _ => true,
+            }
+        }
+        #[cfg(not(unix))]
+        true
+    }
+
+    /// Submit `text`; at a shell prompt it is prefixed with a space, which fish
+    /// (and bash/zsh with ignore-space) take as "do not save to history".
+    pub fn submit_text(&self, text: &str) -> std::io::Result<()> {
+        let fresh_command = !text.is_empty()
+            && !text.starts_with(char::is_whitespace)
+            && self.inner.line_empty.load(Ordering::Relaxed)
+            && self.at_shell_prompt()
+            && !self.with_screen(|s| {
+                // Continuation prompt: a space would change a heredoc or string.
+                let (row, col) = s.cursor_position();
+                let line = s.contents_between(row, 0, row, col);
+                let line = line.trim();
+                line == ">" || line.ends_with("heredoc>") || line.ends_with("quote>")
+            });
+        if fresh_command {
+            self.write_text(&format!(" {text}"), true)
+        } else {
+            self.write_text(text, true)
+        }
     }
 
     /// Type text, handling multi-line input via bracketed paste when the
@@ -1125,5 +1202,95 @@ mod tests {
         }
         assert_eq!(saw_cwd, Some(PathBuf::from("/tmp/my project")));
         handle.kill();
+    }
+
+    #[test]
+    fn interactive_shell_detection() {
+        let shell = |p: &str, a: &[&str]| {
+            is_interactive_shell(p, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(shell("/usr/bin/fish", &[]));
+        assert!(shell("bash", &["-l"]));
+        assert!(shell("bash", &["--norc", "-i"]));
+        assert!(!shell("/bin/sh", &["-c", "sleep 1"]));
+        assert!(!shell("bash", &["-lc", "sleep 1"]));
+        assert!(!shell("bash", &["script.sh"]));
+        assert!(!shell("claude", &[]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn submitted_commands_stay_out_of_shell_history() {
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let wait = |h: TerminalHandle, needle: &'static str| async move {
+            for _ in 0..200 {
+                if h.screen_text(true, 200).contains(needle) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("{needle} missing:\n{}", h.screen_text(true, 200));
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, private) in [("user", false), ("task", true)] {
+            let hist = tmp.path().join(name);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut req = SpawnRequest::new(name, "/bin/bash", tmp.path().to_path_buf())
+                .args(["--norc", "--noprofile"])
+                .env("HOME", tmp.path().to_string_lossy())
+                .env("PS1", "READY$ ")
+                .env("HISTCONTROL", "ignorespace")
+                .env("HISTFILE", hist.to_string_lossy());
+            if private {
+                req.env
+                    .extend(NO_HISTORY_ENV.map(|(k, v)| (k.to_string(), v.to_string())));
+            }
+            let h = TerminalHandle::spawn(req, tx).unwrap();
+            wait(h.clone(), "READY$").await;
+            assert!(h.at_shell_prompt());
+
+            h.write_text("echo typed-$((40+2))", true).unwrap();
+            wait(h.clone(), "typed-42").await;
+            h.submit_text("echo agent-$((50+3))").unwrap();
+            wait(h.clone(), "agent-53").await;
+            // Finishing a partly typed word must not split it.
+            h.write_text("echo par", false).unwrap();
+            h.submit_text("tial-$((60+4))").unwrap();
+            wait(h.clone(), "partial-64").await;
+            // Another program in the foreground gets the text unchanged.
+            h.submit_text("cat -A").unwrap();
+            for _ in 0..200 {
+                if !h.at_shell_prompt() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(!h.at_shell_prompt());
+            h.submit_text("x = 1").unwrap();
+            wait(h.clone(), "\nx = 1$").await;
+            h.write(b"\x04").unwrap();
+            for _ in 0..200 {
+                if h.at_shell_prompt() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            h.write_text("exit", true).unwrap();
+            for _ in 0..200 {
+                if !h.is_alive() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let saved = std::fs::read_to_string(&hist).unwrap_or_default();
+            if private {
+                assert!(saved.is_empty(), "{saved}");
+            } else {
+                assert!(saved.contains("echo typed-"), "{saved}");
+                assert!(!saved.contains("echo agent-"), "{saved}");
+            }
+        }
     }
 }
