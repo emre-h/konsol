@@ -34,6 +34,34 @@ pub fn ellipsize(text: &str, width: usize) -> String {
     out
 }
 
+/// The part of `line` between display columns `from` and `to` (inclusive). A
+/// wide glyph is included when any of its columns is.
+pub fn slice_columns(line: &str, from: usize, to: usize) -> &str {
+    let (mut start, mut end) = (None, 0);
+    let mut col = 0;
+    let mut joined = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        let mut width = if joined { 0 } else { ch.width().unwrap_or(0) };
+        joined = ch == '\u{200D}';
+        // An emoji variation selector makes the glyph two columns wide.
+        if width == 1 && chars.peek().is_some_and(|(_, next)| *next == '\u{FE0F}') {
+            width = 2;
+        }
+        let selected = if width == 0 {
+            start.is_some() && end == i
+        } else {
+            col <= to && col + width > from
+        };
+        if selected {
+            start.get_or_insert(i);
+            end = i + ch.len_utf8();
+        }
+        col += width;
+    }
+    start.map_or("", |start| &line[start..end])
+}
+
 /// Truncate and pad with spaces to exactly `width` display columns.
 pub fn fit(text: &str, width: usize) -> String {
     let mut out = ellipsize(text, width);
@@ -248,5 +276,17 @@ mod tests {
     fn handles_wide_characters() {
         let lines = wrap_plain("你好世界", 4);
         assert_eq!(lines, vec!["你好", "世界"]);
+    }
+
+    #[test]
+    fn slices_by_display_column() {
+        assert_eq!(slice_columns("hello", 1, 3), "ell");
+        assert_eq!(slice_columns("hello", 3, 99), "lo");
+        assert_eq!(slice_columns("hi", 5, 9), "");
+        // 世 spans columns 1-2 and is taken whole from either half.
+        assert_eq!(slice_columns("a世b", 2, 3), "世b");
+        assert_eq!(slice_columns("⚙️x", 2, 2), "x");
+        assert_eq!(slice_columns("👨‍👩‍👧x", 0, 0), "👨‍👩‍👧");
+        assert_eq!(slice_columns("e\u{301}x", 0, 0), "e\u{301}");
     }
 }

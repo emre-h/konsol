@@ -10177,7 +10177,7 @@ time.sleep(2)
         let proj_dir = tmp.path().join("proj-dir");
         std::fs::create_dir_all(&proj_dir).unwrap();
         let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
-        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
         let pid = h.app.ensure_project_for_path(&proj_dir, true);
         h.app.select_project(&pid);
         assert_eq!(h.app.active_project.as_deref(), Some(pid.as_str()));
@@ -16615,6 +16615,245 @@ time.sleep(5)
         let c_dir = worktree_dir(&h, &c);
         for file in ["a.txt", "main1.txt", "late.txt"] {
             assert!(c_dir.join(file).exists(), "{file} missing");
+        }
+        h.app.shutdown_all().await;
+    }
+
+    fn left_mouse(app: &mut App, kind: &str, column: u16, row: u16) {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let kind = match kind {
+            "down" => MouseEventKind::Down(MouseButton::Left),
+            "drag" => MouseEventKind::Drag(MouseButton::Left),
+            "up" => MouseEventKind::Up(MouseButton::Left),
+            "wheel-up" => MouseEventKind::ScrollUp,
+            _ => MouseEventKind::ScrollDown,
+        };
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    fn row_of(app: &App, needle: &str) -> u16 {
+        let lines = &app.hits.center_lines;
+        let row = lines.iter().position(|l| l.contains(needle));
+        app.hits.center_inner.unwrap().y
+            + row.unwrap_or_else(|| panic!("{needle} not in {lines:#?}")) as u16
+    }
+
+    #[tokio::test]
+    async fn selecting_past_the_edge_scrolls_agent_chat_and_shell() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut cfg = fast_cfg();
+        let mock = crate::config::AgentConfig {
+            runtime: RuntimeKind::Acp,
+            acp_command: Some("sleep".into()),
+            acp_args: vec!["60".into()],
+            command: "sleep".into(),
+            ..cfg.agents["shell"].clone()
+        };
+        cfg.agents.insert("mockacp".into(), mock);
+        let mut h = harness_with(cfg, std::env::temp_dir());
+        let spec = TaskSpec {
+            title: "Chat".into(),
+            agent: Some("mockacp".into()),
+            runtime: Some(RuntimeKind::Acp),
+            ..Default::default()
+        };
+        let chat = create(&mut h, spec).await;
+        let tab = task_of(&h, &chat).tab_id.unwrap();
+        let ti = h.app.resolve_tab(Some(&tab)).unwrap();
+        h.app.select_tab(ti);
+        assert!(h.app.tabs[ti].terminal.is_acp());
+        let entry = |text: String| konsol_core::TranscriptEntry {
+            at: "10:00".into(),
+            kind: konsol_core::TranscriptKind::Message,
+            title: None,
+            text,
+            tone: Tone::Neutral,
+            status: None,
+            call_id: None,
+        };
+        let text = |from: usize, to: usize| {
+            let lines: Vec<String> = (from..to).map(|i| format!("chat-{i:03} 世界 x")).collect();
+            lines.join("\n")
+        };
+        h.app.tabs[ti].terminal.transcript = vec![entry(text(0, 200))];
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        h.app.draw(&mut term).unwrap();
+
+        // Scrolling far past the top does not have to be undone later.
+        let inner = h.app.hits.center_inner.unwrap();
+        for _ in 0..100 {
+            left_mouse(&mut h.app, "wheel-up", inner.x + 5, inner.y + 5);
+            h.app.draw(&mut term).unwrap();
+        }
+        assert_eq!(h.app.hits.center_scroll.unwrap().top, 0);
+        left_mouse(&mut h.app, "wheel-down", inner.x + 5, inner.y + 5);
+        h.app.draw(&mut term).unwrap();
+        assert_eq!(h.app.hits.center_scroll.unwrap().top, 3);
+        h.app.tabs[ti].scrollback = 0;
+        h.app.draw(&mut term).unwrap();
+
+        // Drag upwards out of the pane: it scrolls until released.
+        let end_row = row_of(&h.app, "chat-198");
+        left_mouse(&mut h.app, "down", inner.x + 11, end_row);
+        left_mouse(&mut h.app, "drag", inner.x, inner.y);
+        assert_eq!(h.app.autoscroll_step(), 0, "no scrolling inside the pane");
+        left_mouse(&mut h.app, "drag", inner.x, inner.y - 1);
+        assert!(h.app.autoscroll_step() < 0);
+        // New output while selecting must not move the selected text.
+        h.app.tabs[ti]
+            .terminal
+            .transcript
+            .push(entry("later\n".repeat(20)));
+        for _ in 0..60 {
+            h.app.autoscroll_selection();
+            h.app.draw(&mut term).unwrap();
+        }
+        let first = h.app.hits.center_lines[0].trim().to_string();
+        let first = first.split(' ').next().unwrap().to_string();
+        let sel = h.app.selection.unwrap();
+        let copied = h.app.extract_selection_text(sel);
+        let lines: Vec<&str> = copied.lines().map(str::trim).collect();
+        assert_eq!(lines[0].split(' ').next().unwrap(), first);
+        assert!(lines.len() > 60, "{}", lines.len());
+        assert_eq!(*lines.last().unwrap(), "chat-198");
+        assert_eq!(lines[lines.len() - 2], "chat-197 世界 x");
+        let n: usize = first["chat-".len()..].parse().unwrap();
+        assert_eq!(lines.len(), 198 - n + 1, "no row lost or duplicated");
+        left_mouse(&mut h.app, "up", inner.x, inner.y - 1);
+        assert_eq!(h.app.autoscroll_step(), 0);
+        assert!(h.app.toasts.iter().any(|t| t.message.contains("Copied")));
+
+        // The same in the scrollback of a plain shell, and downwards.
+        h.app.select_tab(0);
+        h.app.draw(&mut term).unwrap();
+        assert!(h.app.selection.is_none(), "selection belongs to its view");
+        let cmd = "i=0; while [ $i -lt 200 ]; do echo row-$i.; i=$((i+1)); done";
+        h.app.write_terminal(0, cmd, true).unwrap();
+        assert!(wait_contains(&h.app, "row-199.", 5000).await);
+        h.app.draw(&mut term).unwrap();
+        let start = row_of(&h.app, "row-198.");
+        left_mouse(&mut h.app, "down", inner.x + 7, start);
+        left_mouse(&mut h.app, "drag", inner.x, inner.y - 1);
+        for _ in 0..80 {
+            h.app.autoscroll_selection();
+            h.app.draw(&mut term).unwrap();
+        }
+        let copied = h.app.extract_selection_text(h.app.selection.unwrap());
+        assert!(copied.contains("row-150.\nrow-151.") && copied.ends_with("row-198."));
+        left_mouse(&mut h.app, "up", inner.x, inner.y - 1);
+        let top = h.app.hits.center_scroll.unwrap().top;
+        left_mouse(&mut h.app, "down", inner.x, inner.y + 2);
+        left_mouse(&mut h.app, "drag", inner.x + 3, inner.bottom() + 1);
+        h.app.autoscroll_selection();
+        h.app.draw(&mut term).unwrap();
+        assert!(h.app.hits.center_scroll.unwrap().top > top);
+        left_mouse(&mut h.app, "up", inner.x + 3, inner.bottom() + 1);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_apps_see_drags_and_releases_outside_the_pane() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+        let app = "stty raw -echo; printf '\\033[?1002h\\033[?1006hREADY'; cat -v";
+        let id = create(&mut h, command_task_spec("Tui", app, None)).await;
+        let tab = task_of(&h, &id).tab_id.unwrap();
+        let ti = h.app.resolve_tab(Some(&tab)).unwrap();
+        h.app.select_tab(ti);
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let screen = |h: &Harness| {
+            let v = h.app.terminal_read_value(ti, false, 50).unwrap();
+            v["text"].as_str().unwrap().replace('\n', "")
+        };
+        assert!(run_until(&mut h, 5000, |h| screen(h).contains("READY")).await);
+        h.app.draw(&mut term).unwrap();
+        let inner = h.app.hits.center_inner.unwrap();
+        left_mouse(&mut h.app, "down", inner.x + 4, inner.y + 3);
+        left_mouse(&mut h.app, "drag", inner.x + 4, 0);
+        left_mouse(&mut h.app, "up", 0, 0);
+        assert!(
+            run_until(&mut h, 5000, |h| screen(h).contains("[<0;1;1m")).await,
+            "{}",
+            screen(&h)
+        );
+        assert!(screen(&h).contains("[<32;5;1M"), "{}", screen(&h));
+        // Without a press inside the pane nothing is forwarded.
+        let before = screen(&h);
+        left_mouse(&mut h.app, "drag", inner.x + 4, 0);
+        run_until(&mut h, 200, |_| false).await;
+        assert_eq!(screen(&h), before);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn toolbar_icons_can_be_picked_named_or_typed() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for (i, (name, glyph)) in konsol_core::TOOLBAR_ICONS.iter().enumerate() {
+            let width = konsol_ui::text::str_width(glyph);
+            assert!((1..=2).contains(&width), "{name}");
+            let same = |o: &(&str, &str)| o.0 == *name || o.1 == *glyph;
+            assert_eq!(
+                konsol_core::TOOLBAR_ICONS.iter().position(same),
+                Some(i),
+                "{name} is not unique"
+            );
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let global = konsol_core::ToolbarScope::Global;
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        h.app.open_toolbar_editor(global, None);
+        h.app.draw(&mut term).unwrap();
+        let click = |h: &mut Harness, token: &str| {
+            let hit = h.app.hits.overlay_hits.iter().find(|(_, t)| t == token);
+            let rect = hit.unwrap_or_else(|| panic!("{token} not clickable")).0;
+            left_mouse(&mut h.app, "down", rect.x + 1, rect.y);
+        };
+        let rect = |h: &Harness, token: &str| {
+            h.app
+                .hits
+                .overlay_hits
+                .iter()
+                .find(|(_, t)| t == token)
+                .unwrap()
+                .0
+        };
+        let cell = |term: &Terminal<TestBackend>, r: ratatui::layout::Rect, dx: u16| {
+            term.backend().buffer()[(r.x + dx, r.y)]
+                .symbol()
+                .to_string()
+        };
+        assert_eq!(cell(&term, rect(&h, "@tbed:icon:rocket"), 1), "🚀");
+        assert_eq!(cell(&term, rect(&h, "@tbed:save"), 2), "S");
+        click(&mut h, "@tbed:icon:rocket");
+        let icon = |h: &Harness| match &h.app.overlay {
+            Some(Overlay::ToolbarEditor { icon_input, .. }) => icon_input.clone(),
+            _ => panic!("editor closed"),
+        };
+        assert_eq!(icon(&h), "🚀");
+        let right = KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL);
+        h.app.handle_event(Event::Key(right));
+        assert_eq!(icon(&h), "🐛");
+
+        for (input, stored) in [("Branch", "⎇"), ("🧠", "🧠"), (">_", ">_")] {
+            h.app
+                .save_toolbar_editor(
+                    Some("x".into()),
+                    global,
+                    "X".into(),
+                    input.into(),
+                    "true".into(),
+                    Tone::Info,
+                    false,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(h.app.global_toolbar.last().unwrap().icon, [stored]);
         }
         h.app.shutdown_all().await;
     }

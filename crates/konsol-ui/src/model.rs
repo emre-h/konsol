@@ -110,7 +110,11 @@ pub struct PanelModel<'a> {
 /// Structured transcript view for ACP-driven agent tabs.
 pub struct AcpTranscriptView<'a> {
     pub entries: &'a [TranscriptEntry],
+    /// Rows scrolled up from the bottom.
     pub scroll: usize,
+    /// Keep this content row on top instead of following the bottom, so new
+    /// output does not move text that is being read or selected.
+    pub pinned_top: Option<usize>,
     pub input: &'a str,
     pub input_cursor: usize,
     pub pending_permissions: usize,
@@ -353,16 +357,29 @@ pub struct NewThreadModel<'a> {
     pub error: Option<&'a str>,
 }
 
-/// Active mouse drag text selection inside the center pane (screen coordinates).
+/// Mouse text selection inside the center pane as `(column, content row)`, so it
+/// stays on its text while the pane scrolls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSelection {
-    pub start: (u16, u16),
-    pub end: (u16, u16),
+    pub start: (u16, usize),
+    pub end: (u16, usize),
+    /// Outside the scrollable part (e.g. the prompt line): rows count from the
+    /// top of the pane and never scroll.
+    pub fixed: bool,
+}
+
+/// Scroll state of the rendered center pane. `rect` is the scrollable part and
+/// `top` the content row shown in its first line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollArea {
+    pub rect: ratatui::layout::Rect,
+    pub top: usize,
+    pub max_top: usize,
 }
 
 impl TextSelection {
     /// Return endpoints ordered top-to-bottom, left-to-right as `((col, row), (col, row))`.
-    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+    pub fn normalized(&self) -> ((u16, usize), (u16, usize)) {
         if (self.start.1, self.start.0) <= (self.end.1, self.end.0) {
             (self.start, self.end)
         } else {
@@ -735,6 +752,7 @@ pub struct UiHits {
     pub center_rect: Option<Rect>,
     pub center_inner: Option<Rect>,
     pub center_lines: Vec<String>,
+    pub center_scroll: Option<ScrollArea>,
     pub right_rect: Option<Rect>,
     /// Every clickable line in each panel: (absolute line index, action id).
     pub action_positions: [Vec<(u16, String)>; 2],

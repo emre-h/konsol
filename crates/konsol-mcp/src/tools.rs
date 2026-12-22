@@ -942,7 +942,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                             "id": {"type": "string", "description": "Stable button id (auto-generated if omitted; reuse to update in place)."},
                             "label": {"type": "string", "description": "Short button label (max 32 chars)."},
                             "icon": {
-                                "description": "Optional single-line glyph string (e.g. \"▶\") or array of 1-2 ASCII/Unicode TUI art lines (max 20 chars each) shown above the label.",
+                                "description": "Optional icon: a predefined name (see `get_help`: run, test, build, branch, deploy, docker, ...), a single-line glyph or emoji (e.g. \"▶\", \"🚀\"), or array of 1-2 ASCII/Unicode TUI art lines (max 20 chars each) shown above the label.",
                                 "oneOf": [
                                     {"type": "string"},
                                     {"type": "array", "items": {"type": "string"}, "maxItems": 2}

@@ -959,6 +959,58 @@ impl ToolbarScope {
     }
 }
 
+/// Named icons for Action Ribbon buttons. Plain Unicode and emoji only, so they
+/// need no special font.
+pub const TOOLBAR_ICONS: &[(&str, &str)] = &[
+    ("run", "▶"),
+    ("stop", "■"),
+    ("restart", "↻"),
+    ("build", "⚒"),
+    ("test", "✓"),
+    ("debug", "◉"),
+    ("settings", "⚙"),
+    ("search", "⌕"),
+    ("edit", "✎"),
+    ("format", "≡"),
+    ("clean", "✂"),
+    ("delete", "✗"),
+    ("add", "✚"),
+    ("file", "▤"),
+    ("folder", "▣"),
+    ("terminal", "❯"),
+    ("database", "⛁"),
+    ("package", "⬢"),
+    ("deploy", "☁"),
+    ("branch", "⎇"),
+    ("commit", "◆"),
+    ("push", "⇡"),
+    ("pull", "⇣"),
+    ("sync", "⇄"),
+    ("home", "⌂"),
+    ("chat", "✉"),
+    ("star", "★"),
+    ("warning", "⚠"),
+    ("rocket", "🚀"),
+    ("bug", "🐛"),
+    ("lab", "🧪"),
+    ("docker", "🐳"),
+    ("wrench", "🔧"),
+    ("key", "🔑"),
+    ("web", "🌐"),
+    ("chart", "📊"),
+    ("robot", "🤖"),
+    ("docs", "📖"),
+];
+
+/// Replace an icon name such as `branch` by its glyph; other text is kept.
+pub fn resolve_toolbar_icon(icon: &str) -> &str {
+    let name = icon.trim();
+    TOOLBAR_ICONS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map_or(icon, |(_, glyph)| glyph)
+}
+
 /// One customizable button displayed in the Action Ribbon between the top tab bar
 /// and the main workspace area. Supports single-line glyphs (`icon.len() <= 1`)
 /// and multi-line TUI ASCII/Unicode art icons (`icon.len() >= 2`, rendered as

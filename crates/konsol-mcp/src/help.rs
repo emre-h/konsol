@@ -309,6 +309,14 @@ toolbar_upsert_button {
 }
 ```
 
+### Predefined icons
+
+`icon` also accepts any emoji or one of these names:
+run, stop, restart, build, test, debug, settings, search, edit, format,
+clean, delete, add, file, folder, terminal, database, package, deploy,
+branch, commit, push, pull, sync, home, chat, star, warning, rocket, bug,
+lab, docker, wrench, key, web, chart, robot, docs.
+
 ### Icon-only buttons
 
 Set `"icon_only": true` to render just the plain icon glyph/art (the `label` is

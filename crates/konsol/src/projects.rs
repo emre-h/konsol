@@ -1528,6 +1528,9 @@ impl App {
         cwd: Option<&str>,
         mut button: ToolbarButton,
     ) -> Result<Value, konsol_core::CommandError> {
+        for line in &mut button.icon {
+            *line = konsol_core::resolve_toolbar_icon(line).to_string();
+        }
         button.validate().map_err(konsol_core::CommandError::new)?;
         button
             .action

@@ -533,6 +533,9 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Only polled while a selection is dragged past the edge of the pane.
+    let mut autoscroll = tokio::time::interval(Duration::from_millis(40));
+    autoscroll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
     let (mcp_restart_tx, mut mcp_restart_rx) = unbounded_channel::<McpRestartOutcome>();
     let mut mcp_restart_gen: u64 = 0;
@@ -664,32 +667,8 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 app.on_mcp_server_restarted(enabled, requested_port, url, port, err);
                 app.needs_draw = true;
             }
-            Some(signal) = signal_rx.recv() => {
-                app.handle_signal(signal);
-                app.drain_pending().await;
-                app.needs_draw = true;
-            }
-            Some(acp_event) = acp_rx.recv() => {
-                app.handle_acp_event(acp_event);
-                while let Ok(more) = acp_rx.try_recv() {
-                    app.handle_acp_event(more);
-                }
-                app.drain_pending().await;
-                app.needs_draw = true;
-            }
-            Some(envelope) = cmd_rx.recv() => {
-                app.handle_envelope(envelope).await;
-                app.drain_pending().await;
-                app.needs_draw = true;
-            }
-            Some(event) = term_rx.recv() => {
-                app.handle_terminal_event(event);
-                while let Ok(more) = term_rx.try_recv() {
-                    app.handle_terminal_event(more);
-                }
-                app.drain_pending().await;
-                app.needs_draw = true;
-            }
+            // User input goes before output: a busy agent must not block keys,
+            // selecting or scrolling.
             Some(event) = events.next() => {
                 match event {
                     Ok(crossterm::event::Event::FocusGained) => {
@@ -719,6 +698,35 @@ async fn run_tui(cli: Cli) -> Result<()> {
                     }
                     Err(err) => tracing::warn!("terminal event error: {err}"),
                 }
+            }
+            _ = autoscroll.tick(), if app.autoscroll_step() != 0 => {
+                app.autoscroll_selection();
+            }
+            Some(signal) = signal_rx.recv() => {
+                app.handle_signal(signal);
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(acp_event) = acp_rx.recv() => {
+                app.handle_acp_event(acp_event);
+                while let Ok(more) = acp_rx.try_recv() {
+                    app.handle_acp_event(more);
+                }
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(envelope) = cmd_rx.recv() => {
+                app.handle_envelope(envelope).await;
+                app.drain_pending().await;
+                app.needs_draw = true;
+            }
+            Some(event) = term_rx.recv() => {
+                app.handle_terminal_event(event);
+                while let Ok(more) = term_rx.try_recv() {
+                    app.handle_terminal_event(more);
+                }
+                app.drain_pending().await;
+                app.needs_draw = true;
             }
             _ = tick.tick() => {
                 if app.on_tick() {

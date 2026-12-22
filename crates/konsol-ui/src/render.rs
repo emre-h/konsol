@@ -2,8 +2,8 @@
 //! returns the [`UiHits`] needed for interaction.
 
 use konsol_core::{
-    AgentColor, Side, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry, TranscriptKind,
-    parse_hex_rgb,
+    AgentColor, Side, TOOLBAR_ICONS, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry,
+    TranscriptKind, parse_hex_rgb, resolve_toolbar_icon,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -454,12 +454,20 @@ fn render_center(
 
     hits.center_inner = Some(inner);
     if let Some(proj) = &center.project {
-        render_project_screen(frame, inner, proj, &mut hits.center_hits, theme);
+        hits.center_scroll =
+            render_project_screen(frame, inner, proj, &mut hits.center_hits, theme);
     } else if let Some(orch) = &center.orchestration {
-        render_orchestration_screen(frame, inner, orch, &mut hits.center_hits, theme);
+        hits.center_scroll =
+            render_orchestration_screen(frame, inner, orch, &mut hits.center_hits, theme);
     } else if let Some(handle) = center.handle {
         handle.resize(inner.height, inner.width);
         term_view::render_terminal(frame.buffer_mut(), inner, handle, theme);
+        let (len, offset) = handle.with_screen(|s| (s.scrollback_len(), s.scrollback()));
+        hits.center_scroll = Some(ScrollArea {
+            rect: inner,
+            top: len.saturating_sub(offset),
+            max_top: len,
+        });
         if center.focused {
             let (pos, hidden) = handle.with_screen(|s| (s.cursor_position(), s.hide_cursor()));
             if !hidden {
@@ -469,7 +477,13 @@ fn render_center(
             }
         }
     } else if let Some(view) = &center.transcript {
-        render_acp_transcript(frame, inner, view, center.focused, theme);
+        hits.center_scroll = Some(render_acp_transcript(
+            frame,
+            inner,
+            view,
+            center.focused,
+            theme,
+        ));
     } else if let Some(err) = center.error {
         let lines: Vec<Line<'static>> = wrap_plain(err, inner.width as usize)
             .into_iter()
@@ -499,10 +513,20 @@ fn render_center(
     for row in 0..inner.height {
         let y = inner.y + row;
         let mut s = String::with_capacity(inner.width as usize);
+        let mut skip = 0;
         for col in 0..inner.width {
             let x = inner.x + col;
+            if skip > 0 {
+                // Trailing cell of a wide glyph.
+                skip -= 1;
+                continue;
+            }
             if let Some(cell) = buf.cell((x, y)) {
-                s.push_str(cell.symbol());
+                let symbol = cell.symbol();
+                s.push_str(symbol);
+                if symbol.len() > 1 {
+                    skip = str_width(symbol).saturating_sub(1);
+                }
             } else {
                 s.push(' ');
             }
@@ -517,12 +541,24 @@ fn render_center(
             .bg(theme.selection_bg)
             .fg(theme.selection_fg)
             .add_modifier(Modifier::BOLD);
-        for y in sr.max(inner.y)..=er.min(inner.bottom().saturating_sub(1)) {
-            let x_start = if y == sr { sc.max(inner.x) } else { inner.x };
-            let x_end = if y == er {
-                ec.min(inner.right().saturating_sub(1))
+        let (top, visible_h) = match hits.center_scroll {
+            Some(area) if !sel.fixed => (area.top, area.rect.height),
+            _ => (0, inner.height),
+        };
+        let last_x = inner.right().saturating_sub(1);
+        for row in sr.max(top)..=er {
+            let Some(y) = u16::try_from(row - top)
+                .ok()
+                .filter(|dy| *dy < visible_h)
+                .map(|dy| inner.y + dy)
+            else {
+                break;
+            };
+            let x_start = if row == sr { inner.x + sc } else { inner.x };
+            let x_end = if row == er {
+                (inner.x + ec).min(last_x)
             } else {
-                inner.right().saturating_sub(1)
+                last_x
             };
             for x in x_start..=x_end {
                 if let Some(cell) = buf.cell_mut((x, y)) {
@@ -890,11 +926,11 @@ fn render_project_screen(
     proj: &ProjectView<'_>,
     center_hits: &mut Vec<(Rect, String)>,
     theme: &Theme,
-) {
+) -> Option<ScrollArea> {
     let buf = frame.buffer_mut();
     buf.set_style(area, Style::new().bg(theme.terminal_bg).fg(theme.text));
     if area.width < 24 || area.height < 6 {
-        return;
+        return None;
     }
     let pad_x = area.x + 2;
     let content_w = (area.width as usize).saturating_sub(4).max(20);
@@ -1218,6 +1254,11 @@ fn render_project_screen(
             content_w as u16,
         );
     }
+    Some(ScrollArea {
+        rect: Rect::new(area.x, area.y, area.width, view_h as u16),
+        top: scroll,
+        max_top: max_scroll,
+    })
 }
 
 fn render_acp_transcript(
@@ -1226,7 +1267,7 @@ fn render_acp_transcript(
     view: &AcpTranscriptView<'_>,
     focused: bool,
     theme: &Theme,
-) {
+) -> ScrollArea {
     let input_h: u16 = if area.height >= 4 { 2 } else { 0 };
     let body_h = area.height.saturating_sub(input_h);
     let body_rect = Rect::new(area.x, area.y, area.width, body_h);
@@ -1269,8 +1310,10 @@ fn render_acp_transcript(
     let total = lines.len();
     let visible_h = body_h as usize;
     let max_offset = total.saturating_sub(visible_h);
-    let scroll_from_bottom = view.scroll.min(max_offset);
-    let skip = max_offset.saturating_sub(scroll_from_bottom);
+    let skip = match view.pinned_top {
+        Some(top) => top.min(max_offset),
+        None => max_offset.saturating_sub(view.scroll),
+    };
     let visible: Vec<Line<'static>> = lines.into_iter().skip(skip).take(visible_h).collect();
     frame.render_widget(
         Paragraph::new(Text::from(visible))
@@ -1345,6 +1388,11 @@ fn render_acp_transcript(
             let cx = (area.x + 3 + cursor_col as u16).min(area.right().saturating_sub(1));
             frame.set_cursor_position(Position::new(cx, prompt_y));
         }
+    }
+    ScrollArea {
+        rect: body_rect,
+        top: skip,
+        max_top: max_offset,
     }
 }
 
@@ -1473,9 +1521,9 @@ fn render_orchestration_screen(
     orch: &OrchestrationView<'_>,
     center_hits: &mut Vec<(Rect, String)>,
     theme: &Theme,
-) {
+) -> Option<ScrollArea> {
     if area.width < 12 || area.height < 6 {
-        return;
+        return None;
     }
     let buf = frame.buffer_mut();
     let pad_x = area.x + 1;
@@ -1765,8 +1813,14 @@ fn render_orchestration_screen(
     rows.push((rule_spans, None));
 
     if cm_active {
-        render_orchestration_comms_tab(buf, area, orch, rows, center_hits, theme);
-        return;
+        return Some(render_orchestration_comms_tab(
+            buf,
+            area,
+            orch,
+            rows,
+            center_hits,
+            theme,
+        ));
     }
 
     // Compact status strip with quick actions for a finished/stopped/failed run.
@@ -2422,6 +2476,11 @@ fn render_orchestration_screen(
             content_w as u16,
         );
     }
+    Some(ScrollArea {
+        rect: Rect::new(area.x, area.y, area.width, view_h as u16),
+        top: scroll,
+        max_top: max_scroll,
+    })
 }
 
 /// Clean Agent Communication UI rendered when the Orchestration's `Comms` tab is
@@ -2434,7 +2493,7 @@ fn render_orchestration_comms_tab(
     mut rows: Vec<(Vec<HitSpan>, Option<String>)>,
     center_hits: &mut Vec<(Rect, String)>,
     theme: &Theme,
-) {
+) -> ScrollArea {
     let pad_x = area.x + 1;
     let content_w = area.width.saturating_sub(2) as usize;
     let composer_h: u16 = if area.height >= 10 { 3 } else { 0 };
@@ -2793,6 +2852,11 @@ fn render_orchestration_comms_tab(
 
     let max_scroll = rows.len().saturating_sub(feed_h);
     let start_row = max_scroll.saturating_sub(orch.scroll.min(max_scroll));
+    let scroll_area = ScrollArea {
+        rect: Rect::new(area.x, area.y, area.width, feed_h as u16),
+        top: start_row,
+        max_top: max_scroll,
+    };
     let right = area.right().saturating_sub(1);
     for (vi, (spans, fallback_hit)) in rows.into_iter().skip(start_row).take(feed_h).enumerate() {
         let y = area.y + vi as u16;
@@ -2945,6 +3009,7 @@ fn render_orchestration_comms_tab(
             1,
         );
     }
+    scroll_area
 }
 
 /// Up to 5 wrapped summary lines shown in the Next Goal mode chooser.
@@ -5478,7 +5543,7 @@ fn render_overlay(
                 },
                 Line::default(),
                 plain_line(
-                    "Icon (optional: single glyph e.g. ▶, or 2 TUI lines separated by | e.g. ╭▶╮|╰─╯):",
+                    "Icon (optional: pick below, or type a name, glyph, emoji or 2 art lines like ╭▶╮|╰─╯):",
                     field_lbl(2),
                 ),
                 if *active_field == 2 {
@@ -5486,6 +5551,8 @@ fn render_overlay(
                 } else {
                     plain_line(format!("  {icon_input}"), Style::new().fg(theme.text))
                 },
+                icon_palette_row(0, icon_input, theme),
+                icon_palette_row(1, icon_input, theme),
                 Line::default(),
                 plain_line(
                     "Command to run (executes in project workspace):",
@@ -5547,7 +5614,7 @@ fn render_overlay(
                 ),
             ]));
             lines.push(plain_line(
-                "Tab / ↑↓ switch field · Space cycle Scope/Tone/Icon-only · Enter save · Esc cancel",
+                "Tab / ↑↓ field · Ctrl+←→ or click: icon · Space cycle/toggle · Enter save · Esc cancel",
                 Style::new().fg(theme.dim),
             ));
             let title = if *is_edit {
@@ -6268,7 +6335,17 @@ fn render_overlay(
         }
         OverlayModel::ToolbarEditor { error, .. } => {
             let err_rows = usize::from(error.is_some());
-            let btn_row = (14 + err_rows) as u16;
+            for (i, (name, _)) in TOOLBAR_ICONS.iter().enumerate() {
+                let x = (i % ICONS_PER_ROW * ICON_CELL_W) as u16;
+                let y = 7 + (i / ICONS_PER_ROW) as u16;
+                if y < padded.height && x + ICON_CELL_W as u16 <= padded.width {
+                    overlay_hits.push((
+                        Rect::new(padded.x + x, padded.y + y, ICON_CELL_W as u16, 1),
+                        format!("@tbed:icon:{name}"),
+                    ));
+                }
+            }
+            let btn_row = (16 + err_rows) as u16;
             if btn_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + btn_row, 8, 1),
@@ -6283,6 +6360,30 @@ fn render_overlay(
         _ => {}
     }
     overlay_hits
+}
+
+const ICONS_PER_ROW: usize = 19;
+const ICON_CELL_W: usize = 4;
+
+/// One row of the predefined icons in the Action Ribbon button editor.
+fn icon_palette_row(row: usize, current: &str, theme: &Theme) -> Line<'static> {
+    let current = resolve_toolbar_icon(current).trim();
+    let cells = TOOLBAR_ICONS
+        .iter()
+        .skip(row * ICONS_PER_ROW)
+        .take(ICONS_PER_ROW)
+        .map(|(_, glyph)| {
+            let style = if *glyph == current {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.text)
+            };
+            Span::styled(crate::text::fit(&format!(" {glyph}"), ICON_CELL_W), style)
+        });
+    Line::from(cells.collect::<Vec<_>>())
 }
 
 /// Spans rendering a single-line text value with an inline block cursor at
@@ -6662,6 +6763,7 @@ mod tests {
                 program: "opencode [acp]",
                 handle: None,
                 transcript: Some(AcpTranscriptView {
+                    pinned_top: None,
                     entries: &entries,
                     scroll: 0,
                     input: "add tests",

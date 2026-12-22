@@ -831,6 +831,16 @@ pub struct App {
     pub plugins: Vec<PluginEntry>,
     pub selection: Option<TextSelection>,
     pub selecting_mouse: bool,
+    /// Last mouse position while selecting; may be outside the pane.
+    drag_pos: Option<(u16, u16)>,
+    /// Text of the rows seen while selecting, by content row.
+    selected_rows: std::collections::BTreeMap<usize, String>,
+    selection_view: String,
+    selection_follows_bottom: bool,
+    /// The button was pressed inside a terminal app that handles the mouse.
+    pty_drag: bool,
+    /// Transcript position of the last frame: (tab id, width, top, scrollback).
+    acp_view: Option<(String, u16, usize, usize)>,
     #[cfg_attr(test, allow(dead_code))]
     pub last_cwd_poll: Instant,
     pub needs_draw: bool,
@@ -945,6 +955,12 @@ impl App {
             plugins: default_plugins(),
             selection: None,
             selecting_mouse: false,
+            drag_pos: None,
+            selected_rows: Default::default(),
+            selection_view: String::new(),
+            selection_follows_bottom: false,
+            pty_drag: false,
+            acp_view: None,
             last_cwd_poll: Instant::now(),
             needs_draw: true,
             needs_full_redraw: false,
@@ -2385,8 +2401,7 @@ impl App {
         if self.left_collapsed && self.focus == Focus::Left {
             self.focus = Focus::Center;
         }
-        self.selection = None;
-        self.selecting_mouse = false;
+        self.clear_selection();
         self.resizing_left = None;
         self.needs_draw = true;
     }
@@ -5412,45 +5427,202 @@ impl App {
         }
     }
 
-    /// Extract selected text from the last rendered center pane buffer.
+    /// Text of the selection, including rows that were scrolled out of view.
     pub fn extract_selection_text(&self, sel: TextSelection) -> String {
-        let Some(inner) = self.hits.center_inner else {
-            return String::new();
-        };
-        if !sel.is_non_empty() || self.hits.center_lines.is_empty() {
+        if !sel.is_non_empty() || self.selected_rows.is_empty() {
             return String::new();
         }
         let ((sc, sr), (ec, er)) = sel.normalized();
-        let r0 = sr.max(inner.y);
-        let r1 = er.min(inner.bottom().saturating_sub(1));
-        let mut out_lines: Vec<String> = Vec::new();
-        for y in r0..=r1 {
-            let rel_y = (y - inner.y) as usize;
-            let Some(line) = self.hits.center_lines.get(rel_y) else {
-                continue;
-            };
-            let chars: Vec<char> = line.chars().collect();
-            let c0 = if y == sr {
-                sc.saturating_sub(inner.x) as usize
-            } else {
-                0
-            };
-            let c1 = if y == er {
-                (ec.saturating_sub(inner.x) as usize).min(chars.len().saturating_sub(1))
-            } else {
-                chars.len().saturating_sub(1)
-            };
-            if c0 <= c1 && c0 < chars.len() {
-                let seg: String = chars[c0..=c1].iter().collect();
-                out_lines.push(seg.trim_end().to_string());
-            } else {
-                out_lines.push(String::new());
-            }
+        let mut out_lines: Vec<&str> = Vec::new();
+        for row in sr..=er {
+            let line = self.selected_rows.get(&row).map_or("", String::as_str);
+            let from = if row == sr { sc as usize } else { 0 };
+            let to = if row == er { ec as usize } else { usize::MAX };
+            out_lines.push(konsol_ui::text::slice_columns(line, from, to).trim_end());
         }
         while out_lines.last().is_some_and(|l| l.is_empty()) {
             out_lines.pop();
         }
         out_lines.join("\n")
+    }
+
+    /// Identifies what the center pane shows; a selection is only valid there.
+    fn center_view_key(&self) -> String {
+        let width = self.hits.center_inner.map_or(0, |r| r.width);
+        let view = if let Some(id) = &self.active_orchestration {
+            format!("orch:{id}:{:?}", self.orch_tab.get(id))
+        } else if let Some(id) = &self.active_project {
+            format!("project:{id}")
+        } else {
+            let tab = self.tabs.get(self.active);
+            format!("tab:{}", tab.map_or("", |t| t.id.as_str()))
+        };
+        format!("{view}:{width}")
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting_mouse = false;
+        self.drag_pos = None;
+        self.selected_rows.clear();
+    }
+
+    /// Map a screen position, clamped to the pane, to a selection position.
+    fn selection_pos(&self, col: u16, row: u16, fixed: bool) -> Option<(u16, usize)> {
+        let inner = self.hits.center_inner?;
+        let (rect, top) = match self.hits.center_scroll {
+            Some(area) if !fixed => (area.rect, area.top),
+            _ => (inner, 0),
+        };
+        let x = col.clamp(inner.x, inner.right().saturating_sub(1)) - inner.x;
+        let y = row.clamp(rect.y, rect.bottom().saturating_sub(1).max(rect.y)) - rect.y;
+        Some((x, top + y as usize))
+    }
+
+    fn begin_selection(&mut self, col: u16, row: u16) {
+        self.clear_selection();
+        let fixed = self
+            .hits
+            .center_scroll
+            .is_none_or(|area| !area.rect.contains(Position::new(col, row)));
+        let Some(pos) = self.selection_pos(col, row, fixed) else {
+            return;
+        };
+        self.selection = Some(TextSelection {
+            start: pos,
+            end: pos,
+            fixed,
+        });
+        self.selecting_mouse = true;
+        self.drag_pos = Some((col, row));
+        self.selection_view = self.center_view_key();
+        self.selection_follows_bottom = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.scrollback == 0);
+        self.capture_selected_rows();
+    }
+
+    /// Remember the visible rows, so text that scrolls away can still be copied.
+    fn capture_selected_rows(&mut self) {
+        let Some(sel) = self.selection else { return };
+        let (top, height) = match self.hits.center_scroll {
+            Some(area) if !sel.fixed => (area.top, area.rect.height as usize),
+            _ => (0, self.hits.center_lines.len()),
+        };
+        for (i, line) in self.hits.center_lines.iter().take(height).enumerate() {
+            self.selected_rows.insert(top + i, line.clone());
+        }
+    }
+
+    /// Move the end of the selection to the text currently under the mouse.
+    fn update_selection_end(&mut self) -> bool {
+        if !self.selecting_mouse {
+            return false;
+        }
+        let (Some(sel), Some((col, row))) = (self.selection, self.drag_pos) else {
+            return false;
+        };
+        let Some(end) = self.selection_pos(col, row, sel.fixed) else {
+            return false;
+        };
+        self.selection = Some(TextSelection { end, ..sel });
+        end != sel.end
+    }
+
+    fn finish_selection(&mut self) {
+        self.selecting_mouse = false;
+        self.drag_pos = None;
+        if let Some(sel) = self.selection.filter(|s| s.is_non_empty()) {
+            let text = self.extract_selection_text(sel);
+            if !text.is_empty() {
+                self.copy_text_to_clipboard(&text);
+            }
+        } else {
+            self.clear_selection();
+        }
+        // The transcript was held still for selecting; follow new output again.
+        if self.selection_follows_bottom
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.terminal.is_acp()
+        {
+            tab.scrollback = 0;
+        }
+    }
+
+    /// Rows to scroll per step while a selection is dragged past the top
+    /// (negative) or bottom edge of the pane; faster further away.
+    pub fn autoscroll_step(&self) -> i32 {
+        if !self.selecting_mouse || self.overlay.is_some() {
+            return 0;
+        }
+        let (Some(sel), Some((_, row)), Some(area)) =
+            (self.selection, self.drag_pos, self.hits.center_scroll)
+        else {
+            return 0;
+        };
+        if sel.fixed {
+            return 0;
+        }
+        let speed = |distance: u16| i32::from(distance.div_ceil(2).clamp(1, 5));
+        if row < area.rect.y && area.top > 0 {
+            -speed(area.rect.y - row)
+        } else if row >= area.rect.bottom() && area.top < area.max_top {
+            speed(row - area.rect.bottom() + 1)
+        } else {
+            0
+        }
+    }
+
+    pub fn autoscroll_selection(&mut self) {
+        let step = self.autoscroll_step();
+        if step != 0 && self.scroll_center(step) {
+            self.selection_follows_bottom = false;
+            self.update_selection_end();
+            self.needs_draw = true;
+        }
+    }
+
+    /// Scroll the center pane by `rows` (negative = up) within its content.
+    fn scroll_center(&mut self, rows: i32) -> bool {
+        let Some(area) = self.hits.center_scroll else {
+            return false;
+        };
+        let top = area
+            .top
+            .saturating_add_signed(rows as isize)
+            .min(area.max_top);
+        if top == area.top {
+            return false;
+        }
+        let from_bottom = area.max_top - top;
+        if let Some(orch_id) = self.active_orchestration.clone() {
+            let comms = self.orch_tab.get(&orch_id) == Some(&OrchestrationTab::Comms);
+            self.orch_scroll
+                .insert(orch_id, if comms { from_bottom } else { top });
+        } else if let Some(pid) = self.active_project.clone() {
+            self.project_scroll.insert(pid, top);
+        } else if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(handle) = &tab.terminal.handle {
+                // Relative: output may have arrived since the last frame.
+                let offset = handle
+                    .scrollback()
+                    .saturating_add_signed(area.top as isize - top as isize);
+                handle.set_scrollback(offset);
+                tab.scrollback = handle.scrollback();
+            } else {
+                tab.scrollback = from_bottom;
+                // Rows added since the last frame must not shift the view.
+                if let Some(view) = self.acp_view.as_mut() {
+                    view.2 = top;
+                    view.3 = from_bottom;
+                }
+            }
+        }
+        if let Some(area) = self.hits.center_scroll.as_mut() {
+            area.top = top;
+        }
+        true
     }
 
     /// Copy the active drag selection if any, or the entire visible center pane.
@@ -7822,6 +7994,20 @@ impl App {
                             *active_field - 1
                         };
                     }
+                    KeyCode::Left | KeyCode::Right if ctrl => {
+                        let icons = konsol_core::TOOLBAR_ICONS;
+                        let current = konsol_core::resolve_toolbar_icon(icon_input).trim();
+                        let back = key.code == KeyCode::Left;
+                        let next = match icons.iter().position(|(_, g)| *g == current) {
+                            Some(i) if back => (i + icons.len() - 1) % icons.len(),
+                            Some(i) => (i + 1) % icons.len(),
+                            None => 0,
+                        };
+                        *icon_input = icons[next].1.to_string();
+                        *icon_input_cursor = icon_input.chars().count();
+                        *active_field = 2;
+                        *error = None;
+                    }
                     KeyCode::Char(' ') if *active_field == 0 => {
                         *scope = match *scope {
                             ToolbarScope::Project => ToolbarScope::Global,
@@ -8407,11 +8593,15 @@ impl App {
         let inner_y = rect.y.saturating_add(1);
         let inner_r = rect.right().saturating_sub(1);
         let inner_b = rect.bottom().saturating_sub(1);
-        if mouse.column < inner_x
+        let outside = mouse.column < inner_x
             || mouse.column >= inner_r
             || mouse.row < inner_y
-            || mouse.row >= inner_b
-        {
+            || mouse.row >= inner_b;
+        // Like a real terminal, keep reporting a drag that left the pane (at its
+        // edge), so agents can auto-scroll and always see the button release.
+        let captured =
+            self.pty_drag && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
+        if inner_r <= inner_x || inner_b <= inner_y || (outside && !captured) {
             return false;
         }
         let Some(handle) = self
@@ -8424,8 +8614,8 @@ impl App {
         handle.send_mouse(
             mouse.kind,
             mouse.modifiers,
-            mouse.column - inner_x,
-            mouse.row - inner_y,
+            mouse.column.clamp(inner_x, inner_r - 1) - inner_x,
+            mouse.row.clamp(inner_y, inner_b - 1) - inner_y,
         )
     }
 
@@ -8436,6 +8626,14 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => self.handle_overlay_click(pos),
                 MouseEventKind::ScrollUp => self.handle_overlay_scroll(true),
                 MouseEventKind::ScrollDown => self.handle_overlay_scroll(false),
+                // The dialog opened in the middle of a drag.
+                MouseEventKind::Up(MouseButton::Left) if self.selecting_mouse => {
+                    self.finish_selection();
+                }
+                MouseEventKind::Up(MouseButton::Left) if self.pty_drag => {
+                    let _ = self.forward_mouse_to_pty(mouse);
+                    self.pty_drag = false;
+                }
                 _ => {}
             }
             return;
@@ -8545,8 +8743,7 @@ impl App {
                 }
                 if self.hits.left_resize.is_some_and(|rect| rect.contains(pos)) {
                     self.resizing_left = Some((mouse.column, self.left_width));
-                    self.selection = None;
-                    self.selecting_mouse = false;
+                    self.clear_selection();
                     return;
                 }
                 // Close / delete buttons take priority over row selection / tab clicks.
@@ -8652,8 +8849,7 @@ impl App {
                                 moved: false,
                                 changed: false,
                             });
-                            self.selection = None;
-                            self.selecting_mouse = false;
+                            self.clear_selection();
                         } else {
                             self.invoke_toolbar_button(scope, id);
                         }
@@ -8666,8 +8862,7 @@ impl App {
                         .action_at(side, mouse.column, mouse.row)
                         .map(str::to_string)
                     {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
                         self.panel_selected[side.index()] = Some(id.clone());
                         self.focus = match side {
                             Side::Left => Focus::Left,
@@ -8681,8 +8876,7 @@ impl App {
                         Side::Right => self.hits.right_rect,
                     };
                     if rect_opt.is_some_and(|rect| rect.contains(pos)) {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
                         self.focus = match side {
                             Side::Left => Focus::Left,
                             Side::Right => Focus::Right,
@@ -8703,60 +8897,39 @@ impl App {
                             .find(|(rect, _)| rect.contains(pos))
                     {
                         let token = token.clone();
-                        self.selection = if in_inner {
-                            Some(TextSelection {
-                                start: (mouse.column, mouse.row),
-                                end: (mouse.column, mouse.row),
-                            })
+                        if in_inner {
+                            self.begin_selection(mouse.column, mouse.row);
                         } else {
-                            None
-                        };
-                        self.selecting_mouse = in_inner;
+                            self.clear_selection();
+                        }
                         if !self.handle_orchestration_click(&token) {
                             self.handle_project_click(&token);
                         }
                     } else if !force_select && self.forward_mouse_to_pty(mouse) {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
+                        self.pty_drag = true;
                     } else if in_inner {
                         // Start native drag-to-select across shell, ACP transcript, or Orchestration.
-                        self.selection = Some(TextSelection {
-                            start: (mouse.column, mouse.row),
-                            end: (mouse.column, mouse.row),
-                        });
-                        self.selecting_mouse = true;
+                        self.begin_selection(mouse.column, mouse.row);
                     } else {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
                     }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.selecting_mouse
-                    && let Some(inner) = self.hits.center_inner
-                {
-                    let cx = mouse.column.clamp(inner.x, inner.right().saturating_sub(1));
-                    let cy = mouse.row.clamp(inner.y, inner.bottom().saturating_sub(1));
-                    if let Some(sel) = self.selection.as_mut() {
-                        sel.end = (cx, cy);
-                    }
+                if self.selecting_mouse {
+                    self.drag_pos = Some((mouse.column, mouse.row));
+                    self.update_selection_end();
                 } else {
                     let _ = self.forward_mouse_to_pty(mouse);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.selecting_mouse {
-                    self.selecting_mouse = false;
-                    if let Some(sel) = self.selection.filter(|s| s.is_non_empty()) {
-                        let text = self.extract_selection_text(sel);
-                        if !text.is_empty() {
-                            self.copy_text_to_clipboard(&text);
-                        }
-                    } else {
-                        self.selection = None;
-                    }
+                    self.finish_selection();
                 } else {
                     let _ = self.forward_mouse_to_pty(mouse);
+                    self.pty_drag = false;
                 }
             }
             MouseEventKind::ScrollUp => self.mouse_scroll(mouse, true),
@@ -9631,6 +9804,20 @@ impl App {
                 }
                 *error = None;
             }
+        } else if let Some(name) = token.strip_prefix("@tbed:icon:") {
+            if let Some(Overlay::ToolbarEditor {
+                icon_input,
+                icon_input_cursor,
+                active_field,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *icon_input = konsol_core::resolve_toolbar_icon(name).to_string();
+                *icon_input_cursor = icon_input.chars().count();
+                *active_field = 2;
+                *error = None;
+            }
         } else if token == "@tbed:save"
             && let Some(Overlay::ToolbarEditor {
                 editing_id,
@@ -9678,40 +9865,20 @@ impl App {
     fn mouse_scroll(&mut self, mouse: MouseEvent, up: bool) {
         let pos = Position::new(mouse.column, mouse.row);
         if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
-            if let Some(orch_id) = self.active_orchestration.clone() {
-                let is_comms =
-                    self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms);
-                let cur = self.orch_scroll.get(&orch_id).copied().unwrap_or(0);
-                let next = if is_comms {
-                    // Comms view scrolls upward from latest bottom (0).
-                    if up {
-                        cur.saturating_add(3)
-                    } else {
-                        cur.saturating_sub(3)
-                    }
-                } else if up {
-                    cur.saturating_sub(3)
-                } else {
-                    cur.saturating_add(3)
-                };
-                self.orch_scroll.insert(orch_id, next);
-                return;
-            }
-            if let Some(pid) = self.active_project.clone() {
-                let cur = self.project_scroll.get(&pid).copied().unwrap_or(0);
-                let next = if up {
-                    cur.saturating_sub(3)
-                } else {
-                    cur.saturating_add(3)
-                };
-                self.project_scroll.insert(pid, next);
+            let rows = if up { -3 } else { 3 };
+            if self.active_orchestration.is_some() || self.active_project.is_some() {
+                self.scroll_center(rows);
                 return;
             }
             if self.forward_mouse_to_pty(mouse) {
                 return;
             }
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                if let Some(handle) = &tab.terminal.handle {
+            if let Some(handle) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.terminal.handle.as_ref())
+            {
+                {
                     let (alt_screen, app_cursor) =
                         handle.with_screen(|s| (s.alternate_screen(), s.application_cursor()));
                     if alt_screen {
@@ -9726,20 +9893,10 @@ impl App {
                         }
                         return;
                     }
-                    let next = if up {
-                        tab.scrollback + 3
-                    } else {
-                        tab.scrollback.saturating_sub(3)
-                    };
-                    handle.set_scrollback(next);
-                    tab.scrollback = handle.scrollback();
-                } else {
-                    tab.scrollback = if up {
-                        tab.scrollback + 3
-                    } else {
-                        tab.scrollback.saturating_sub(3)
-                    };
                 }
+            }
+            if self.scroll_center(rows) {
+                self.selection_follows_bottom = false;
             }
             return;
         }
@@ -10382,6 +10539,16 @@ impl App {
                     Some(AcpTranscriptView {
                         entries: &tab.terminal.transcript,
                         scroll: tab.scrollback,
+                        pinned_top: self
+                            .acp_view
+                            .as_ref()
+                            .filter(|(id, width, _, scrollback)| {
+                                *id == tab.id
+                                    && self.hits.center_inner.is_some_and(|r| r.width == *width)
+                                    && *scrollback == tab.scrollback
+                                    && (tab.scrollback > 0 || self.selecting_mouse)
+                            })
+                            .map(|(_, _, top, _)| *top),
                         input: &tab.terminal.acp_input,
                         input_cursor: tab.terminal.acp_input_cursor,
                         pending_permissions,
@@ -11265,7 +11432,7 @@ impl App {
                     "Tab/Up/Down switch field · Space toggle SSH/SFTP · Enter save · Esc cancel"
                 }
                 Some(Overlay::ToolbarEditor { .. }) => {
-                    "Tab switch field · Space toggle Scope/Tone · Enter save · Esc cancel"
+                    "Tab switch field · Ctrl+←→ icon · Space toggle Scope/Tone · Enter save · Esc cancel"
                 }
                 Some(Overlay::NewThread(state)) => match state.step {
                     NewThreadStep::Name => "Type a name · Enter next · Esc cancel",
@@ -11391,6 +11558,36 @@ impl App {
                 .map(|(rect, _)| *rect);
         }
         self.hits = hits;
+        self.sync_center_scroll();
+        if self.selecting_mouse {
+            self.capture_selected_rows();
+            if self.update_selection_end() {
+                self.needs_draw = true;
+            }
+        }
+    }
+
+    /// Bring stored scroll offsets in line with what was actually rendered, so
+    /// scrolling past an end never has to be undone row by row.
+    fn sync_center_scroll(&mut self) {
+        self.acp_view = None;
+        let Some(area) = self.hits.center_scroll else {
+            return;
+        };
+        if let Some(id) = &self.active_orchestration {
+            if let Some(scroll) = self.orch_scroll.get_mut(id) {
+                *scroll = (*scroll).min(area.max_top);
+            }
+        } else if let Some(id) = &self.active_project {
+            if let Some(scroll) = self.project_scroll.get_mut(id) {
+                *scroll = (*scroll).min(area.max_top);
+            }
+        } else if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.terminal.is_acp()
+        {
+            tab.scrollback = area.max_top - area.top;
+            self.acp_view = Some((tab.id.clone(), area.rect.width, area.top, tab.scrollback));
+        }
     }
 
     pub fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> anyhow::Result<()>
@@ -11399,6 +11596,9 @@ impl App {
     {
         if self.overlay.is_none() {
             self.overlay_scroll = 0;
+        }
+        if self.selection.is_some() && self.selection_view != self.center_view_key() {
+            self.clear_selection();
         }
         let mut captured: Option<UiHits> = None;
         terminal.draw(|frame| {
