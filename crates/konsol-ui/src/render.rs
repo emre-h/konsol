@@ -2483,6 +2483,24 @@ fn render_orchestration_screen(
     })
 }
 
+/// Buttons of the folder picker with their click tokens. "Choose" names the
+/// folder it takes: the open one, not the highlighted row.
+fn folder_picker_buttons(current_dir: &str) -> [(String, &'static str); 4] {
+    let name = match current_dir.trim_end_matches('/').rsplit('/').next() {
+        Some(name) if !name.is_empty() => name,
+        _ => "/",
+    };
+    [
+        (" Open ↵ ".into(), "@fp:go"),
+        (
+            format!(" ✓ Choose \"{}\" ", ellipsize(name, 22)),
+            "@fp:choose",
+        ),
+        (" + New Folder ".into(), "@fp:mkdir"),
+        (" Cancel ".into(), "@fp:cancel"),
+    ]
+}
+
 /// Clean Agent Communication UI rendered when the Orchestration's `Comms` tab is
 /// active: single-line team/filter strip, per-agent bordered message boxes, and
 /// a compact 3-line framed composer with target embedded in the top border.
@@ -2889,14 +2907,41 @@ fn render_orchestration_comms_tab(
         let top_y = area.y + feed_h as u16;
         let input_y = top_y + 1;
         let bot_y = top_y + 2;
+        // Writing to everyone looks different from writing to one agent.
+        let to_all = orch.comms_target == 0;
+        let target_color = if to_all { theme.purple } else { theme.accent };
         let border_color = if orch.comms_composing {
-            theme.accent
+            target_color
         } else {
             theme.border
         };
         let box_inner = content_w.saturating_sub(2);
         let title_label = format!(" To: {} (Tab to cycle) ", orch.comms_target_label);
-        let title_shown = ellipsize(&title_label, box_inner.saturating_sub(3));
+        // Lead / All switch at the right end of the top border.
+        let switch: Vec<(String, usize, bool, Color)> = match orch.comms_lead {
+            Some(lead) if box_inner >= 48 => vec![
+                (
+                    " ★ Lead ".into(),
+                    lead,
+                    orch.comms_target == lead,
+                    theme.accent,
+                ),
+                (
+                    format!(" All ({}) ", orch.comms_agents.len()),
+                    0,
+                    to_all,
+                    theme.purple,
+                ),
+            ],
+            _ => Vec::new(),
+        };
+        // One space on both sides of and between the options, one rule after.
+        let switch_w = if switch.is_empty() {
+            0
+        } else {
+            switch.iter().map(|s| str_width(&s.0) + 1).sum::<usize>() + 2
+        };
+        let title_shown = ellipsize(&title_label, box_inner.saturating_sub(3 + switch_w));
         let title_w = str_width(&title_shown);
         let rem_rule = box_inner.saturating_sub(1 + title_w);
         let top_line = Line::from(vec![
@@ -2905,7 +2950,7 @@ fn render_orchestration_comms_tab(
                 title_shown,
                 Style::new()
                     .fg(if orch.comms_composing {
-                        theme.accent
+                        target_color
                     } else {
                         theme.muted
                     })
@@ -2921,6 +2966,29 @@ fn render_orchestration_comms_tab(
             Rect::new(pad_x + 2, top_y, title_w.min(content_w) as u16, 1),
             "@orch:comms:target".into(),
         ));
+        if !switch.is_empty() {
+            let mut x = pad_x + (1 + box_inner - switch_w) as u16;
+            buf.set_string(x, top_y, " ", Style::default());
+            x += 1;
+            for (label, target, active, color) in &switch {
+                let w = str_width(label) as u16;
+                let style = if *active {
+                    Style::new()
+                        .bg(*color)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().bg(theme.surface_alt).fg(theme.muted)
+                };
+                buf.set_string(x, top_y, label, style);
+                buf.set_string(x + w, top_y, " ", Style::default());
+                center_hits.push((
+                    Rect::new(x, top_y, w, 1),
+                    format!("@orch:comms:target:{target}"),
+                ));
+                x += w + 1;
+            }
+        }
         buf.set_line(
             pad_x,
             bot_y,
@@ -2954,7 +3022,7 @@ fn render_orchestration_comms_tab(
             let max_chars = input_max_w.saturating_sub(3) as usize;
             let mut spans = vec![Span::styled(
                 " > ",
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::new().fg(target_color).add_modifier(Modifier::BOLD),
             )];
             spans.extend(input_spans(
                 orch.comms_input,
@@ -2969,7 +3037,13 @@ fn render_orchestration_comms_tab(
             Line::from(vec![
                 Span::styled(" > ", Style::new().fg(theme.muted)),
                 Span::styled(
-                    "Press 'i' or click to message the team…",
+                    if to_all {
+                        "Press 'i' or click to message everyone…".to_string()
+                    } else if orch.comms_lead == Some(orch.comms_target) {
+                        "Press 'i' or click to message the lead agent…".to_string()
+                    } else {
+                        format!("Press 'i' or click to message {}…", orch.comms_target_label)
+                    },
                     Style::new().fg(theme.dim),
                 ),
             ])
@@ -4702,39 +4776,28 @@ fn render_overlay(
                     }
                 }
                 lines.push(Line::default());
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "   Go   ",
-                        Style::new()
-                            .bg(theme.surface_alt)
-                            .fg(theme.info)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        " Choose ",
-                        Style::new()
-                            .bg(theme.accent)
-                            .fg(theme.terminal_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        " + New Folder ",
-                        Style::new()
-                            .bg(theme.surface_alt)
-                            .fg(theme.success)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        " Cancel ",
-                        Style::new().bg(theme.surface_alt).fg(theme.muted),
-                    ),
-                ]));
+                let button = Style::new().bg(theme.surface_alt);
+                let styles = [
+                    // Enter opens the highlighted folder, so this one is filled.
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD),
+                    button.fg(theme.success).add_modifier(Modifier::BOLD),
+                    button.fg(theme.info),
+                    button.fg(theme.muted),
+                ];
+                let mut spans = Vec::new();
+                for ((label, _), style) in
+                    folder_picker_buttons(current_dir).into_iter().zip(styles)
+                {
+                    spans.push(Span::styled(label, style));
+                    spans.push(Span::raw("  "));
+                }
+                lines.push(Line::from(spans));
                 lines.push(plain_line(
                     format!(
-                        "Tab or /: edit path · ↑↓/scroll select · Enter/→ Go · c/Space Choose · n New Folder · . hidden({}) · Esc",
+                        "↑↓ select · Enter/→ open · ← back · Tab edit path · . hidden({}) · Esc",
                         if *show_hidden { "on" } else { "off" }
                     ),
                     Style::new().fg(theme.dim),
@@ -6111,6 +6174,7 @@ fn render_overlay(
             }
         }
         OverlayModel::FolderPicker {
+            current_dir,
             entries,
             selected,
             creating_folder: false,
@@ -6149,20 +6213,12 @@ fn render_overlay(
             let err_rows = error.map(|e| 1 + wrap_plain(e, 72).len()).unwrap_or(0);
             let btn_row = (2 + shown_rows + err_rows + 1) as u16;
             if btn_row < padded.height {
-                let x0 = padded.x;
-                overlay_hits.push((Rect::new(x0, padded.y + btn_row, 8, 1), "@fp:go".into()));
-                overlay_hits.push((
-                    Rect::new(x0 + 10, padded.y + btn_row, 8, 1),
-                    "@fp:choose".into(),
-                ));
-                overlay_hits.push((
-                    Rect::new(x0 + 20, padded.y + btn_row, 14, 1),
-                    "@fp:mkdir".into(),
-                ));
-                overlay_hits.push((
-                    Rect::new(x0 + 36, padded.y + btn_row, 8, 1),
-                    "@fp:cancel".into(),
-                ));
+                let mut x = padded.x;
+                for (label, token) in folder_picker_buttons(current_dir) {
+                    let w = str_width(&label) as u16;
+                    overlay_hits.push((Rect::new(x, padded.y + btn_row, w, 1), token.into()));
+                    x += w + 2;
+                }
             }
         }
         OverlayModel::ProjectsList {

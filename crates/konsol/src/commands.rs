@@ -16850,6 +16850,130 @@ time.sleep(5)
     }
 
     #[tokio::test]
+    async fn comms_composer_writes_to_the_lead_unless_all_is_chosen() {
+        use konsol_core::AgentAssignment;
+        use ratatui::{Terminal, backend::TestBackend};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let room = h.app.create_orchestration("Room".into(), None);
+        let worker = h.app.add_agent_to_orchestration(&room, "shell").unwrap();
+        let lead = h.app.add_agent_to_orchestration(&room, "shell").unwrap();
+        for agent in &mut h.app.orchestrations[0].agents {
+            agent.assignment = AgentAssignment::Custom {
+                title: if agent.id == lead { "Lead" } else { "Worker" }.into(),
+                instructions: String::new(),
+            };
+        }
+        h.app.active_orchestration = Some(room.clone());
+        h.app.focus = konsol_core::Focus::Center;
+        h.app
+            .orch_tab
+            .insert(room.clone(), konsol_ui::model::OrchestrationTab::Comms);
+        let mut term = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        let send = |h: &mut Harness, text: &str| {
+            h.app.orch_comms_input.insert(room.clone(), text.into());
+            h.app.send_orch_comms_message(&room);
+            h.app.messages.last().unwrap().to.clone()
+        };
+        let mut click = |h: &mut Harness, label: &str, token: &str| {
+            h.app.draw(&mut term).unwrap();
+            let (rect, _) = h
+                .app
+                .hits
+                .center_hits
+                .iter()
+                .rfind(|(_, t)| t == token)
+                .unwrap()
+                .clone();
+            let buf = term.backend().buffer();
+            let shown: String = (rect.x..rect.right())
+                .map(|x| buf[(x, rect.y)].symbol())
+                .collect();
+            assert_eq!(shown, label);
+            left_mouse(&mut h.app, "down", rect.x + 1, rect.y);
+            left_mouse(&mut h.app, "up", rect.x + 1, rect.y);
+        };
+
+        assert_eq!(send(&mut h, "hi"), lead, "the lead is the default");
+        click(&mut h, " All (2) ", "@orch:comms:target:0");
+        assert_eq!(send(&mut h, "hi all"), room);
+        assert_eq!(send(&mut h, "again"), room, "the choice sticks");
+        click(&mut h, " ★ Lead ", "@orch:comms:target:2");
+        assert_eq!(send(&mut h, "hi lead"), lead);
+
+        // Shift+Tab does the same, also while typing.
+        for composing in [false, true] {
+            h.app.orch_comms_composing.insert(room.clone(), composing);
+            for expected in [0, 2] {
+                h.app.handle_event(Event::Key(KeyEvent::new(
+                    KeyCode::BackTab,
+                    KeyModifiers::SHIFT,
+                )));
+                assert_eq!(h.app.comms_target(&room), expected);
+            }
+        }
+
+        // Losing the chosen worker must not turn messages into broadcasts.
+        h.app.orch_comms_target.insert(room.clone(), 1);
+        h.app.remove_orch_agent_now(&room, &worker);
+        assert_eq!(h.app.comms_target(&room), 1);
+        assert_eq!(h.app.comms_lead_target(&room), Some(1));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn folder_picker_walks_with_arrows_and_enter_and_chooses_by_click() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("beta/inner/deep")).unwrap();
+        let mut h = harness_with(fast_cfg(), root.clone());
+        h.app.open_folder_picker(Some(root.clone()));
+        let press = |h: &mut Harness, code: KeyCode| {
+            h.app
+                .handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            match &h.app.overlay {
+                Some(Overlay::FolderPicker {
+                    current_dir,
+                    entries,
+                    selected,
+                    ..
+                }) => (current_dir.clone(), entries[*selected].name.clone()),
+                other => panic!("picker closed: {other:?}"),
+            }
+        };
+        let at = |dir: &str, row: &str| (root.join(dir), row.to_string());
+        assert_eq!(press(&mut h, KeyCode::Down).1, "beta");
+        // Enter keeps going deeper and never chooses.
+        assert_eq!(press(&mut h, KeyCode::Enter), at("beta", "inner"));
+        assert_eq!(press(&mut h, KeyCode::Enter), at("beta/inner", "deep"));
+        assert_eq!(press(&mut h, KeyCode::Right), at("beta/inner/deep", ".."));
+        assert_eq!(press(&mut h, KeyCode::Right), at("beta/inner/deep", ".."));
+        // Going back highlights the folder we came from.
+        assert_eq!(press(&mut h, KeyCode::Enter), at("beta/inner", "deep"));
+        assert_eq!(press(&mut h, KeyCode::Left), at("beta", "inner"));
+        assert_eq!(press(&mut h, KeyCode::Left), (root.clone(), "beta".into()));
+        press(&mut h, KeyCode::Enter);
+        assert!(h.app.projects.iter().all(|p| !p.path.contains("beta")));
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        h.app.draw(&mut term).unwrap();
+        let hits = &h.app.hits.overlay_hits;
+        let rect = hits.iter().find(|(_, t)| t == "@fp:choose").unwrap().0;
+        let buf = term.backend().buffer();
+        let shown: String = (rect.x..rect.right())
+            .map(|x| buf[(x, rect.y)].symbol())
+            .collect();
+        assert_eq!(shown, " ✓ Choose \"beta\" ");
+        left_mouse(&mut h.app, "down", rect.x + 2, rect.y);
+        assert!(h.app.overlay.is_none());
+        let chosen = root.join("beta");
+        assert!(h.app.projects.iter().any(|p| Path::new(&p.path) == chosen));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn toolbar_icons_can_be_picked_named_or_typed() {
         use ratatui::{Terminal, backend::TestBackend};
         for (i, (name, glyph)) in konsol_core::TOOLBAR_ICONS.iter().enumerate() {

@@ -298,6 +298,41 @@ impl App {
         1 + roster + self.dynamic_room_tasks(orch_id).len()
     }
 
+    /// Composer target index of the room's lead agent, if it has one.
+    pub(crate) fn comms_lead_target(&self, orch_id: &str) -> Option<usize> {
+        self.orchestrations
+            .iter()
+            .find(|o| o.id == orch_id)?
+            .agents
+            .iter()
+            .position(|a| a.assignment.is_lead_like())
+            .map(|i| i + 1)
+    }
+
+    /// Who the composer writes to: what the user picked for this room, else
+    /// the lead agent, else everyone.
+    pub(crate) fn comms_target(&self, orch_id: &str) -> usize {
+        self.orch_comms_target
+            .get(orch_id)
+            .copied()
+            .or_else(|| self.comms_lead_target(orch_id))
+            .unwrap_or(0)
+    }
+
+    /// Switch the composer between the lead agent and everyone.
+    pub fn toggle_orch_comms_lead(&mut self, orch_id: &str) {
+        let Some(lead) = self.comms_lead_target(orch_id) else {
+            self.toast("This room has no lead agent", Tone::Muted);
+            return;
+        };
+        let next = if self.comms_target(orch_id) == lead {
+            0
+        } else {
+            lead
+        };
+        self.orch_comms_target.insert(orch_id.to_string(), next);
+    }
+
     pub(crate) fn comms_target_label(&self, orch_id: &str, target_idx: usize) -> String {
         if target_idx == 0 {
             return "* All agents (broadcast)".to_string();
@@ -1343,13 +1378,14 @@ impl App {
             .min(len.saturating_sub(1));
         self.orch_selected_agent.insert(orch_id.to_string(), sel);
         // Keep the Comms composer target pointing at the same agent when an
-        // earlier member is removed; reset to broadcast only if the target
+        // earlier member is removed; go back to the default only if the target
         // itself was removed.
+        let default_target = self.comms_lead_target(orch_id).unwrap_or(0);
         let cur_target = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
         if cur_target > 0 {
             let target_pos = cur_target - 1;
             let next_target = if target_pos == aidx {
-                0
+                default_target
             } else if target_pos > aidx {
                 cur_target - 1
             } else {
@@ -2013,6 +2049,7 @@ impl App {
                 KeyCode::Tab => {
                     self.cycle_orch_comms_target(orch_id);
                 }
+                KeyCode::BackTab => self.toggle_orch_comms_lead(orch_id),
                 KeyCode::Enter => {
                     self.send_orch_comms_message(orch_id);
                 }
@@ -2072,6 +2109,7 @@ impl App {
                 self.orch_scroll.insert(orch_id.to_string(), 0);
             }
             KeyCode::Tab => self.cycle_orch_comms_target(orch_id),
+            KeyCode::BackTab => self.toggle_orch_comms_lead(orch_id),
             KeyCode::Char('i') | KeyCode::Enter => {
                 self.orch_comms_composing.insert(orch_id.to_string(), true);
                 let len = self
@@ -2112,13 +2150,13 @@ impl App {
         // 0 = Team Broadcast, 1..=roster = roster agents, then dynamic
         // delegated tasks (Lead's children) appended to the target cycle.
         let count = self.comms_target_count(orch_id);
-        let cur = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        let cur = self.comms_target(orch_id);
         let next = (cur + 1) % count.max(1);
         self.orch_comms_target.insert(orch_id.to_string(), next);
     }
 
     pub fn send_orch_comms_message(&mut self, orch_id: &str) {
-        let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        let target_idx = self.comms_target(orch_id);
         let roster_len = self
             .orchestrations
             .iter()
@@ -2135,7 +2173,8 @@ impl App {
                 .get(target_idx.saturating_sub(roster_len + 1))
                 .is_some();
         if !target_valid {
-            self.orch_comms_target.insert(orch_id.to_string(), 0);
+            let fallback = self.comms_lead_target(orch_id).unwrap_or(0);
+            self.orch_comms_target.insert(orch_id.to_string(), fallback);
             self.toast(
                 "Selected recipient left the room — pick a target again",
                 Tone::Warning,
@@ -2227,7 +2266,8 @@ impl App {
             {
                 Some((tid, _)) => tid.clone(),
                 None => {
-                    self.orch_comms_target.insert(orch_id.to_string(), 0);
+                    let fallback = self.comms_lead_target(orch_id).unwrap_or(0);
+                    self.orch_comms_target.insert(orch_id.to_string(), fallback);
                     self.toast(
                         "Selected recipient is no longer available — message not sent",
                         Tone::Warning,
@@ -2574,7 +2614,7 @@ impl App {
             .unwrap_or(0)
             .min(7);
         let scroll = self.orch_scroll.get(orch_id).copied().unwrap_or(0);
-        let target_idx = self.orch_comms_target.get(orch_id).copied().unwrap_or(0);
+        let target_idx = self.comms_target(orch_id);
         *target_label_storage = self.comms_target_label(orch_id, target_idx);
         let comms_input = self
             .orch_comms_input
@@ -2919,6 +2959,8 @@ impl App {
             comms_agents,
             comms_filter,
             comms_target_label: target_label_storage.as_str(),
+            comms_target: target_idx,
+            comms_lead: self.comms_lead_target(orch_id),
             comms_composing,
             comms_input,
             comms_cursor,

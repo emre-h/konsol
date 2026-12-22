@@ -249,6 +249,10 @@ pub struct OrchestrationView<'a> {
     pub comms_agents: Vec<CommsAgentSummary>,
     pub comms_filter: CommsFilter,
     pub comms_target_label: &'a str,
+    /// Selected recipient: 0 = everyone, else a `CommsAgentSummary::target_index`.
+    pub comms_target: usize,
+    /// Recipient index of the lead agent, if the room has one.
+    pub comms_lead: Option<usize>,
     pub comms_input: &'a str,
     pub comms_cursor: usize,
     pub comms_composing: bool,

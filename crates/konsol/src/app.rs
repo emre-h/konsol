@@ -7457,9 +7457,10 @@ impl App {
                                         *show_hidden,
                                     ) {
                                         Ok(list) => {
+                                            *selected =
+                                                crate::projects::folder_start_row(&list, None);
                                             *current_dir = resolved;
                                             *entries = list;
-                                            *selected = 0;
                                             *editing_path = false;
                                             *path_input =
                                                 current_dir.to_string_lossy().into_owned();
@@ -7561,39 +7562,32 @@ impl App {
                             }
                         }
                         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                            if let Some(entry) = entries.get(*selected).cloned() {
-                                match crate::projects::read_folder_entries_safe(
-                                    &entry.path,
+                            // "→" only ever goes deeper; Enter also follows "..".
+                            if let Some(entry) = entries.get(*selected).cloned()
+                                && (key.code == KeyCode::Enter || !entry.is_parent)
+                            {
+                                crate::projects::show_folder(
+                                    entry.path,
                                     *show_hidden,
-                                ) {
-                                    Ok(list) => {
-                                        *current_dir = entry.path;
-                                        *entries = list;
-                                        *selected = 0;
-                                        *error = None;
-                                    }
-                                    Err(err) => {
-                                        *error = Some(err);
-                                    }
-                                }
+                                    current_dir,
+                                    entries,
+                                    selected,
+                                    error,
+                                );
                             }
                         }
                         KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
                             if let Some(parent) = current_dir.parent().map(Path::to_path_buf)
                                 && parent != *current_dir
                             {
-                                match crate::projects::read_folder_entries_safe(
-                                    &parent,
+                                crate::projects::show_folder(
+                                    parent,
                                     *show_hidden,
-                                ) {
-                                    Ok(list) => {
-                                        *current_dir = parent;
-                                        *entries = list;
-                                        *selected = 0;
-                                        *error = None;
-                                    }
-                                    Err(err) => *error = Some(err),
-                                }
+                                    current_dir,
+                                    entries,
+                                    selected,
+                                    error,
+                                );
                             }
                         }
                         KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char(' ') => {
@@ -7611,8 +7605,11 @@ impl App {
                             if let Ok(list) =
                                 crate::projects::read_folder_entries_safe(current_dir, *show_hidden)
                             {
+                                // Stay on the same folder if it is still listed.
+                                let current = entries.get(*selected).map(|e| e.path.clone());
+                                *selected =
+                                    crate::projects::folder_start_row(&list, current.as_deref());
                                 *entries = list;
-                                *selected = 0;
                             }
                         }
                         KeyCode::Tab => {
@@ -9675,15 +9672,14 @@ impl App {
             {
                 if *selected == idx {
                     let target = entries[idx].path.clone();
-                    match crate::projects::read_folder_entries_safe(&target, *show_hidden) {
-                        Ok(list) => {
-                            *current_dir = target;
-                            *entries = list;
-                            *selected = 0;
-                            *error = None;
-                        }
-                        Err(err) => *error = Some(err),
-                    }
+                    crate::projects::show_folder(
+                        target,
+                        *show_hidden,
+                        current_dir,
+                        entries,
+                        selected,
+                        error,
+                    );
                 } else {
                     *selected = idx;
                 }
@@ -9699,15 +9695,14 @@ impl App {
             }) = self.overlay.as_mut()
                 && let Some(entry) = entries.get(*selected).cloned()
             {
-                match crate::projects::read_folder_entries_safe(&entry.path, *show_hidden) {
-                    Ok(list) => {
-                        *current_dir = entry.path;
-                        *entries = list;
-                        *selected = 0;
-                        *error = None;
-                    }
-                    Err(err) => *error = Some(err),
-                }
+                crate::projects::show_folder(
+                    entry.path,
+                    *show_hidden,
+                    current_dir,
+                    entries,
+                    selected,
+                    error,
+                );
             }
         } else if token == "@fp:choose" {
             if let Some(Overlay::FolderPicker { current_dir, .. }) = self.overlay.take() {
@@ -11471,7 +11466,7 @@ impl App {
                     "↑↓ choose · Enter/Space toggle or apply · Esc close"
                 }
                 Some(Overlay::FolderPicker { .. }) => {
-                    "↑↓ select · Enter/→ Go · c/Space Choose · n New Folder · . hidden · Esc"
+                    "↑↓ select · Enter/→ open · ← back · click Choose (or c) · n New Folder · Esc"
                 }
                 Some(Overlay::ProjectsList { .. }) => {
                     "Type to filter · ↑↓ select · Enter open project · Esc close"
@@ -11519,7 +11514,7 @@ impl App {
                             .and_then(|id| self.orch_tab.get(id).copied())
                             == Some(OrchestrationTab::Comms);
                         if in_comms {
-                            "i compose · Tab target · Enter send live · ↑↓ scroll · 1/Esc Overview · Ctrl+Esc quit"
+                            "i compose · Shift+Tab Lead/All · Tab agent · Enter send live · ↑↓ scroll · 1/Esc Overview · Ctrl+Esc quit"
                         } else {
                             "↑↓ agent · ←→/Tab field · Enter edit/open · n rename · a add · s/S start/stop · C Comms · Ctrl+Esc quit"
                         }

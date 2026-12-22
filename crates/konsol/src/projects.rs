@@ -75,6 +75,37 @@ pub fn read_folder_entries_safe(dir: &Path, show_hidden: bool) -> Result<Vec<Fol
     Ok(entries)
 }
 
+/// Row to highlight in the listing of a folder: the folder the user just came
+/// out of, else the first subfolder, so that Enter keeps going deeper instead
+/// of bouncing back through "..".
+pub fn folder_start_row(entries: &[FolderEntry], came_from: Option<&Path>) -> usize {
+    entries
+        .iter()
+        .position(|e| !e.is_parent && Some(e.path.as_path()) == came_from)
+        .or_else(|| entries.iter().position(|e| !e.is_parent))
+        .unwrap_or(0)
+}
+
+/// Show `target` in the folder picker, or report why that is not possible.
+pub fn show_folder(
+    target: PathBuf,
+    show_hidden: bool,
+    current_dir: &mut PathBuf,
+    entries: &mut Vec<FolderEntry>,
+    selected: &mut usize,
+    error: &mut Option<String>,
+) {
+    match read_folder_entries_safe(&target, show_hidden) {
+        Ok(list) => {
+            *selected = folder_start_row(&list, Some(current_dir));
+            *current_dir = target;
+            *entries = list;
+            *error = None;
+        }
+        Err(err) => *error = Some(err),
+    }
+}
+
 fn canonical_path_string(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canon.to_string_lossy().into_owned()
@@ -650,8 +681,8 @@ impl App {
         let path_cursor = path_input.chars().count();
         self.overlay = Some(Overlay::FolderPicker {
             current_dir: initial,
+            selected: folder_start_row(&entries, None),
             entries,
-            selected: 0,
             show_hidden: false,
             creating_folder: false,
             new_folder_name: String::new(),
