@@ -398,6 +398,22 @@ fn setup_logging(state: &Path) -> Option<PathBuf> {
     if result.is_ok() { Some(log_path) } else { None }
 }
 
+/// At most about 60 frames per second.
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Make the next draw write every cell, without clearing the screen (which
+/// would flicker). Only the colors are poisoned: ratatui also compares symbols
+/// to decide about the second half of wide emoji.
+fn invalidate_frame<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) {
+    let buffer = terminal.current_buffer_mut();
+    buffer.reset();
+    for cell in &mut buffer.content {
+        cell.fg = ratatui::style::Color::Rgb(1, 2, 3);
+        cell.modifier = ratatui::style::Modifier::HIDDEN | ratatui::style::Modifier::RAPID_BLINK;
+    }
+    terminal.swap_buffers();
+}
+
 async fn run_tui(cli: Cli) -> Result<()> {
     let cwd = match &cli.cwd {
         Some(dir) => {
@@ -536,12 +552,15 @@ async fn run_tui(cli: Cli) -> Result<()> {
     // Only polled while a selection is dragged past the edge of the pane.
     let mut autoscroll = tokio::time::interval(Duration::from_millis(40));
     autoscroll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_frame = std::time::Instant::now() - MIN_FRAME_INTERVAL;
+    let mut draw_now = false;
+    let mut repaint = false;
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
     let (mcp_restart_tx, mut mcp_restart_rx) = unbounded_channel::<McpRestartOutcome>();
     let mut mcp_restart_gen: u64 = 0;
     let mut force_full_redraw = true;
-    // A full redraw is reserved for explicit/rare events (FocusGained, Resize,
-    // mouse Down and the manual Ctrl+B L refresh shortcut) so normal typing,
+    // A full redraw is reserved for explicit/rare events (FocusGained, Resize
+    // and the manual Ctrl+B L refresh shortcut) so normal typing, clicking,
     // dragging and wheel scrolling never incur a full-screen clear/flicker.
 
     loop {
@@ -607,8 +626,16 @@ async fn run_tui(cli: Cli) -> Result<()> {
         if app.needs_full_redraw {
             app.needs_full_redraw = false;
         }
-        if app.needs_draw || full_redraw {
+        // Bursts of output or input share a frame; the timer below makes sure
+        // that the last change is always drawn.
+        let frame_due = draw_now || last_frame.elapsed() >= MIN_FRAME_INTERVAL;
+        if full_redraw || (app.needs_draw && frame_due) {
             app.needs_draw = false;
+            draw_now = false;
+            if repaint {
+                repaint = false;
+                invalidate_frame(&mut terminal);
+            }
             if full_redraw {
                 force_full_redraw = false;
                 // Keep clear + full frame atomic on terminals that support
@@ -627,6 +654,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 tracing::error!("draw failed: {err:#}");
                 return Err(err).context("failed to draw the TUI");
             }
+            last_frame = std::time::Instant::now();
         }
         if app.should_quit {
             break;
@@ -682,25 +710,33 @@ async fn run_tui(cli: Cli) -> Result<()> {
                         app.needs_draw = true;
                     }
                     Ok(event) => {
-                        // Only click-down heals a possibly stale screen; drag,
-                        // scroll and release must stay incremental (no flicker).
-                        let mouse_trigger = matches!(
-                            &event,
-                            crossterm::event::Event::Mouse(m)
-                                if matches!(m.kind, crossterm::event::MouseEventKind::Down(_))
-                        );
+                        let mouse = match &event {
+                            crossterm::event::Event::Mouse(m) => Some(m.kind),
+                            _ => None,
+                        };
                         app.handle_event(event);
                         app.drain_pending().await;
-                        if mouse_trigger {
-                            force_full_redraw = true;
+                        // A click also heals a possibly stale screen, by writing
+                        // every cell again without clearing first.
+                        repaint |= matches!(mouse, Some(crossterm::event::MouseEventKind::Down(_)));
+                        if matches!(mouse, Some(crossterm::event::MouseEventKind::Moved)) {
+                            // Konsol has no hover effects; a program that reacts
+                            // to the mouse causes a frame with its output.
+                            app.background_dirty = true;
+                        } else {
+                            app.needs_draw = true;
                         }
-                        app.needs_draw = true;
+                        // Rows must be seen to be copied, so never skip one.
+                        draw_now |= app.selecting_mouse;
                     }
                     Err(err) => tracing::warn!("terminal event error: {err}"),
                 }
             }
+            _ = tokio::time::sleep_until((last_frame + MIN_FRAME_INTERVAL).into()),
+                if app.needs_draw => {}
             _ = autoscroll.tick(), if app.autoscroll_step() != 0 => {
                 app.autoscroll_selection();
+                draw_now = true;
             }
             Some(signal) = signal_rx.recv() => {
                 app.handle_signal(signal);
@@ -713,7 +749,6 @@ async fn run_tui(cli: Cli) -> Result<()> {
                     app.handle_acp_event(more);
                 }
                 app.drain_pending().await;
-                app.needs_draw = true;
             }
             Some(envelope) = cmd_rx.recv() => {
                 app.handle_envelope(envelope).await;
@@ -726,7 +761,6 @@ async fn run_tui(cli: Cli) -> Result<()> {
                     app.handle_terminal_event(more);
                 }
                 app.drain_pending().await;
-                app.needs_draw = true;
             }
             _ = tick.tick() => {
                 if app.on_tick() {
@@ -798,5 +832,36 @@ mod tests {
                 cmd: Some(ConfigCmd::Show)
             })
         ));
+    }
+
+    #[test]
+    fn invalidated_frame_rewrites_every_cell_and_heals_the_screen() {
+        use ratatui::{backend::TestBackend, buffer::Buffer, layout::Rect, widgets::Paragraph};
+        let text = "plain 世界 🚀 ⚙️ x\n\n  indented";
+        let mut terminal = Terminal::new(TestBackend::new(24, 4)).unwrap();
+        let draw = |t: &mut Terminal<TestBackend>| {
+            t.draw(|f| f.render_widget(Paragraph::new(text), f.area()))
+                .unwrap();
+        };
+        draw(&mut terminal);
+        let expected = terminal.backend().buffer().clone();
+        // Another program scribbled over the screen.
+        let area = Rect::new(0, 0, 24, 4);
+        let junk = Buffer::filled(area, ratatui::buffer::Cell::new("#"));
+        let cells = area.positions().map(|p| (p.x, p.y, &junk[p]));
+        ratatui::backend::Backend::draw(terminal.backend_mut(), cells).unwrap();
+        draw(&mut terminal);
+        assert_ne!(terminal.backend().buffer(), &expected);
+        invalidate_frame(&mut terminal);
+        draw(&mut terminal);
+        let healed = terminal.backend().buffer();
+        for p in area.positions() {
+            // The second half of a wide glyph belongs to the glyph.
+            let wide_tail =
+                p.x > 0 && konsol_ui::text::str_width(expected[(p.x - 1, p.y)].symbol()) > 1;
+            if !wide_tail {
+                assert_eq!(healed[p], expected[p], "{p}");
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use konsol_core::{
     ActivityEvent, AgentColor, Focus, OrchestrationMode, RemoteKind, Side, Task, TaskStatus, Tone,
-    ToolbarScope, TranscriptEntry, Widget,
+    ToolbarScope, Widget,
 };
 use konsol_term::TerminalHandle;
 use ratatui::layout::Rect;
@@ -109,7 +109,7 @@ pub struct PanelModel<'a> {
 
 /// Structured transcript view for ACP-driven agent tabs.
 pub struct AcpTranscriptView<'a> {
-    pub entries: &'a [TranscriptEntry],
+    pub entries: &'a crate::transcript::Transcript,
     /// Rows scrolled up from the bottom.
     pub scroll: usize,
     /// Keep this content row on top instead of following the bottom, so new

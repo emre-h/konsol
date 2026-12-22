@@ -17,6 +17,7 @@ use crate::panel_lines::render_panel;
 use crate::terminal as term_view;
 use crate::text::{ellipsize, plain_line, str_width, wrap_plain};
 use crate::theme::Theme;
+use crate::transcript::Row;
 
 fn agent_color_rgb(color: AgentColor) -> Option<Color> {
     color.rgb().map(|(r, g, b)| Color::Rgb(r, g, b))
@@ -1301,20 +1302,29 @@ fn render_acp_transcript(
             "  Waiting for ACP agent output… (type below and press Enter to send a prompt)",
             Style::new().fg(theme.muted),
         ));
-    } else {
-        for entry in view.entries {
-            push_transcript_entry(&mut lines, entry, width, theme);
-        }
     }
 
-    let total = lines.len();
+    let body_w = width.saturating_sub(4).max(8);
+    let intro = lines.len();
+    let total = intro + view.entries.height(body_w);
     let visible_h = body_h as usize;
     let max_offset = total.saturating_sub(visible_h);
     let skip = match view.pinned_top {
         Some(top) => top.min(max_offset),
         None => max_offset.saturating_sub(view.scroll),
     };
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(skip).take(visible_h).collect();
+    let mut visible: Vec<Line<'static>> = lines.into_iter().skip(skip).take(visible_h).collect();
+    let rest = visible_h - visible.len();
+    for row in view.entries.rows(body_w, skip.saturating_sub(intro), rest) {
+        visible.push(match row {
+            Row::Header(entry) => transcript_header(entry, width, theme),
+            Row::Body(entry, body, i) => plain_line(
+                format!("    {}", body[i]),
+                transcript_body_style(entry, theme),
+            ),
+            Row::Blank => Line::default(),
+        });
+    }
     frame.render_widget(
         Paragraph::new(Text::from(visible))
             .style(Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg)),
@@ -1396,12 +1406,7 @@ fn render_acp_transcript(
     }
 }
 
-fn push_transcript_entry(
-    out: &mut Vec<Line<'static>>,
-    entry: &TranscriptEntry,
-    width: usize,
-    theme: &Theme,
-) {
+fn transcript_header(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Line<'static> {
     let (badge, color) = match entry.kind {
         TranscriptKind::Prompt => ("▸ Prompt", theme.accent),
         TranscriptKind::Thought => ("· Thought", theme.dim),
@@ -1428,23 +1433,18 @@ fn push_transcript_entry(
             Style::new().fg(theme.tone(entry.tone)),
         ));
     }
-    out.push(Line::from(header));
+    Line::from(header)
+}
 
-    let body_w = width.saturating_sub(4).max(8);
-    if !entry.text.trim().is_empty() {
-        let style = match entry.kind {
-            TranscriptKind::Message => Style::new().fg(theme.terminal_fg),
-            TranscriptKind::Thought => Style::new().fg(theme.dim).add_modifier(Modifier::ITALIC),
-            TranscriptKind::Error => Style::new().fg(theme.danger),
-            TranscriptKind::Permission => Style::new().fg(theme.warning),
-            TranscriptKind::Prompt => Style::new().fg(theme.bright),
-            _ => Style::new().fg(theme.text),
-        };
-        for line in wrap_plain(&entry.text, body_w) {
-            out.push(plain_line(format!("    {line}"), style));
-        }
+fn transcript_body_style(entry: &TranscriptEntry, theme: &Theme) -> Style {
+    match entry.kind {
+        TranscriptKind::Message => Style::new().fg(theme.terminal_fg),
+        TranscriptKind::Thought => Style::new().fg(theme.dim).add_modifier(Modifier::ITALIC),
+        TranscriptKind::Error => Style::new().fg(theme.danger),
+        TranscriptKind::Permission => Style::new().fg(theme.warning),
+        TranscriptKind::Prompt => Style::new().fg(theme.bright),
+        _ => Style::new().fg(theme.text),
     }
-    out.push(Line::default());
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -6716,7 +6716,7 @@ mod tests {
     #[test]
     fn renders_acp_transcript_and_prompt_input() {
         let theme = Theme::dark();
-        let entries = vec![
+        let entries = crate::Transcript::from(vec![
             TranscriptEntry {
                 at: "10:00:00".into(),
                 kind: TranscriptKind::Prompt,
@@ -6744,7 +6744,7 @@ mod tests {
                 status: None,
                 call_id: None,
             },
-        ];
+        ]);
         let model = ScreenModel {
             theme: &theme,
             brand: "konsol",
@@ -6824,5 +6824,159 @@ mod tests {
             "missing tool:\n{screen}"
         );
         assert!(screen.contains("add tests"), "missing input box:\n{screen}");
+    }
+
+    /// The straightforward layout of the whole transcript that the cached one
+    /// must match exactly.
+    fn reference_lines(
+        entries: &[TranscriptEntry],
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        for entry in entries {
+            out.push(transcript_header(entry, width, theme));
+            if !entry.text.trim().is_empty() {
+                for line in wrap_plain(&entry.text, width.saturating_sub(4).max(8)) {
+                    out.push(plain_line(
+                        format!("    {line}"),
+                        transcript_body_style(entry, theme),
+                    ));
+                }
+            }
+            out.push(Line::default());
+        }
+        out
+    }
+
+    #[test]
+    fn cached_transcript_matches_full_layout() {
+        let theme = Theme::dark();
+        // Small deterministic generator (xorshift).
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let words = [
+            "lorem",
+            "a",
+            "世界",
+            "🚀",
+            "⚙️",
+            "x\ty",
+            "\n",
+            "\n\n",
+            "verylongwordwithoutanybreaks",
+            " ",
+        ];
+        let kinds = [
+            TranscriptKind::Prompt,
+            TranscriptKind::Thought,
+            TranscriptKind::Message,
+            TranscriptKind::ToolCall,
+            TranscriptKind::Error,
+        ];
+        let mut transcript = crate::Transcript::default();
+        let (mut width, mut height) = (80u16, 24u16);
+        for step in 0..3000 {
+            // Start over regularly: laying out everything for the comparison is slow.
+            if step % 150 == 0 {
+                transcript = crate::Transcript::default();
+            }
+            let text: String = (0..rnd(40))
+                .map(|_| format!("{} ", words[rnd(words.len())]))
+                .collect();
+            match rnd(12) {
+                0..=3 => transcript.push(TranscriptEntry {
+                    at: "10:00".into(),
+                    kind: kinds[rnd(kinds.len())],
+                    title: (rnd(2) == 0).then(|| "Some title".repeat(rnd(12))),
+                    text,
+                    tone: Tone::Info,
+                    status: None,
+                    call_id: Some(rnd(50).to_string()),
+                }),
+                4..=6 => {
+                    if let Some(last) = transcript.last_mut() {
+                        last.text.push_str(&text);
+                    }
+                }
+                7 => {
+                    let id = rnd(50).to_string();
+                    if let Some(e) = transcript.find_last_mut(|e| e.call_id.as_deref() == Some(&id))
+                    {
+                        e.text = text;
+                        e.status = Some("completed".into());
+                    }
+                }
+                8 if rnd(20) == 0 => transcript.drop_oldest(rnd(30)),
+                9 if rnd(6) == 0 => {
+                    width = 12 + rnd(110) as u16;
+                    height = 1 + rnd(40) as u16;
+                }
+                _ => {}
+            }
+            let area = Rect::new(0, 0, width, height);
+            let wrap_w = width.saturating_sub(2).max(8) as usize;
+            let mut all = Vec::new();
+            let session = (step % 3 == 0).then_some("s-1");
+            if let Some(sid) = session {
+                all.push(Line::from(vec![
+                    Span::styled(
+                        "  ACP ",
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("session {sid}"), Style::new().fg(theme.dim)),
+                ]));
+                all.push(Line::default());
+            }
+            if transcript.is_empty() {
+                continue;
+            }
+            all.extend(reference_lines(&transcript, wrap_w, &theme));
+            let body_h = height.saturating_sub(if height >= 4 { 2 } else { 0 });
+            let max = all.len().saturating_sub(body_h as usize);
+            let scroll = [0, rnd(10), rnd(all.len() + 5)][rnd(3)];
+            let pinned_top = (rnd(4) == 0).then(|| rnd(max + 3));
+            let top = pinned_top.map_or(max.saturating_sub(scroll), |t| t.min(max));
+
+            let mut expected = Buffer::empty(Rect::new(0, 0, width, body_h));
+            let visible: Vec<_> = all.into_iter().skip(top).take(body_h as usize).collect();
+            ratatui::widgets::Widget::render(
+                Paragraph::new(Text::from(visible))
+                    .style(Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg)),
+                expected.area,
+                &mut expected,
+            );
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let view = AcpTranscriptView {
+                        entries: &transcript,
+                        scroll,
+                        pinned_top,
+                        input: "",
+                        input_cursor: 0,
+                        pending_permissions: 0,
+                        session_id: session,
+                    };
+                    let got = render_acp_transcript(frame, area, &view, false, &theme);
+                    assert_eq!((got.top, got.max_top), (top, max), "step {step}");
+                    for y in 0..body_h {
+                        for x in 0..width {
+                            assert_eq!(
+                                frame.buffer_mut()[(x, y)],
+                                expected[(x, y)],
+                                "step {step} at {x},{y}"
+                            );
+                        }
+                    }
+                })
+                .unwrap();
+        }
+        assert!(transcript.len() > 20);
     }
 }

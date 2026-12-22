@@ -9,7 +9,9 @@ pub mod render;
 pub mod terminal;
 pub mod text;
 pub mod theme;
+pub mod transcript;
 
 pub use model::*;
 pub use render::draw;
 pub use theme::Theme;
+pub use transcript::Transcript;

@@ -23,7 +23,8 @@ use vt100::{Callbacks, MouseProtocolMode, Parser, Screen};
 /// Notifications emitted by terminal background threads to the app loop.
 #[derive(Debug, Clone)]
 pub enum TerminalEvent {
-    /// New bytes were parsed into the screen.
+    /// New bytes were parsed into the screen. Not repeated until
+    /// [`TerminalHandle::expect_output`] is called.
     Output { terminal_id: String },
     /// The child process updated the terminal window title via OSC 0 or OSC 2.
     TitleChanged { terminal_id: String, title: String },
@@ -464,6 +465,8 @@ struct TerminalInner {
     interactive_shell: bool,
     /// Nothing was typed since the last Enter (or Ctrl+C/Ctrl+U).
     line_empty: AtomicBool,
+    /// An `Output` event was sent and its receiver has not looked yet.
+    output_announced: AtomicBool,
     size: Mutex<(u16, u16)>,
     runtime: Mutex<RuntimeState>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -578,6 +581,7 @@ impl TerminalHandle {
             writer: Mutex::new(writer),
             interactive_shell: is_interactive_shell(&req.program, &req.args),
             line_empty: AtomicBool::new(true),
+            output_announced: AtomicBool::new(false),
             size: Mutex::new((rows.get(), cols.get())),
             runtime: Mutex::new(RuntimeState {
                 alive: true,
@@ -654,6 +658,11 @@ impl TerminalHandle {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             rt.last_output = Some(Instant::now());
                             rt.bytes_read += data.len() as u64;
+                        }
+                        // The screen was updated above, so whoever still has to
+                        // look at it because of the last event sees this too.
+                        if inner.output_announced.swap(true, Ordering::SeqCst) {
+                            return !events.is_closed();
                         }
                         events
                             .send(TerminalEvent::Output {
@@ -1064,6 +1073,12 @@ impl TerminalHandle {
         lines.join("\n")
     }
 
+    /// Ask for an [`TerminalEvent::Output`] event for output from now on. Call
+    /// this before reading the screen, never after, or output can be missed.
+    pub fn expect_output(&self) {
+        self.inner.output_announced.store(false, Ordering::SeqCst);
+    }
+
     /// Runtime status of the child process.
     pub fn runtime(&self) -> TerminalRuntime {
         let rt = self
@@ -1134,6 +1149,36 @@ mod tests {
             handle.screen_text(false, 50).contains("hello from pty")
         }));
         assert!(wait_until(Duration::from_secs(5), || !handle.is_alive()));
+    }
+
+    #[test]
+    fn announcing_output_once_never_hides_the_last_change() {
+        for round in 0..8 {
+            let (tx, mut rx) = unbounded_channel();
+            let script = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo row-$i; done; \
+                          sleep 0.05; printf last-one; sleep 1";
+            let req = SpawnRequest::new("term-once", "/bin/sh", std::env::temp_dir())
+                .args(["-c", script]);
+            let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+            // A viewer that only looks at the screen when told to.
+            let (mut seen, mut events) = (String::new(), 0);
+            let shown = wait_until(Duration::from_secs(5), || {
+                while let Ok(event) = rx.try_recv() {
+                    if matches!(event, TerminalEvent::Output { .. }) {
+                        events += 1;
+                        handle.expect_output();
+                        seen = handle.screen_text(false, 50);
+                    }
+                }
+                seen.contains("last-one")
+            });
+            assert!(shown, "round {round}: stale screen:\n{seen}");
+            assert!(
+                events < 1500,
+                "round {round}: {events} events for 3000 writes"
+            );
+            handle.kill();
+        }
     }
 
     #[test]

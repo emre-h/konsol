@@ -111,7 +111,7 @@ pub struct TerminalSlot {
     pub agent: Option<String>,
     pub handle: Option<TerminalHandle>,
     pub acp: Option<AcpHandle>,
-    pub transcript: Vec<TranscriptEntry>,
+    pub transcript: konsol_ui::Transcript,
     pub acp_input: String,
     pub acp_input_cursor: usize,
     pub acp_session_id: Option<String>,
@@ -157,7 +157,7 @@ impl TerminalSlot {
 
     pub fn transcript_text(&self, max_lines: usize) -> String {
         let mut lines = Vec::new();
-        for e in &self.transcript {
+        for e in self.transcript.iter() {
             let tag = match e.kind {
                 TranscriptKind::Prompt => "Prompt",
                 TranscriptKind::Thought => "Thought",
@@ -720,6 +720,12 @@ pub(crate) async fn run_bounded_shell(
     })
 }
 
+/// A terminal is shown as "working" until it was silent for this long.
+const SHOWN_BUSY_MS: u64 = 1200;
+
+/// Oldest transcript entries are dropped beyond this number.
+const MAX_TRANSCRIPT_ENTRIES: usize = 10_000;
+
 /// Minimum delay before repeating an automatic folder-trust confirmation. A
 /// slow CLI buffers early repeats and would feed them to its *next* prompt.
 pub(crate) const TRUST_RESEND_INTERVAL: Duration = Duration::from_secs(2);
@@ -839,6 +845,11 @@ pub struct App {
     selection_follows_bottom: bool,
     /// The button was pressed inside a terminal app that handles the mouse.
     pty_drag: bool,
+    /// Something changed that is not (directly) visible, such as output of a
+    /// background tab. Shown with the next tick instead of a frame of its own.
+    pub background_dirty: bool,
+    /// Whether the last frame showed the active terminal as busy.
+    shown_busy: bool,
     /// Transcript position of the last frame: (tab id, width, top, scrollback).
     acp_view: Option<(String, u16, usize, usize)>,
     #[cfg_attr(test, allow(dead_code))]
@@ -960,6 +971,8 @@ impl App {
             selection_view: String::new(),
             selection_follows_bottom: false,
             pty_drag: false,
+            background_dirty: false,
+            shown_busy: false,
             acp_view: None,
             last_cwd_poll: Instant::now(),
             needs_draw: true,
@@ -2048,7 +2061,7 @@ impl App {
                 agent: launch.agent.clone(),
                 handle: pty_handle,
                 acp: acp_handle,
-                transcript: Vec::new(),
+                transcript: Default::default(),
                 acp_input: String::new(),
                 acp_input_cursor: 0,
                 acp_session_id: launch.resume_session_id.clone(),
@@ -3494,7 +3507,40 @@ impl App {
         }
     }
 
+    /// Whether the center pane currently shows this terminal.
+    fn shows_terminal(&self, terminal_id: &str) -> bool {
+        self.active_orchestration.is_none()
+            && self.active_project.is_none()
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.terminal.id == terminal_id)
+    }
+
+    /// Request a frame for new output: at once if it is visible, else with the
+    /// next tick.
+    fn output_arrived(&mut self, terminal_id: &str) {
+        if self.shows_terminal(terminal_id) {
+            self.needs_draw = true;
+        } else {
+            self.background_dirty = true;
+        }
+    }
+
+    fn active_terminal_busy(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.terminal.handle.as_ref())
+            .is_some_and(|h| h.runtime().idle_ms() < SHOWN_BUSY_MS)
+    }
+
     pub fn handle_acp_event(&mut self, event: AcpEvent) {
+        match &event {
+            AcpEvent::MessageChunk { tag, .. } | AcpEvent::ThoughtChunk { tag, .. } => {
+                self.output_arrived(tag);
+            }
+            _ => self.needs_draw = true,
+        }
         match event {
             AcpEvent::SessionReady {
                 tag,
@@ -3635,9 +3681,7 @@ impl App {
                     if let Some(existing) = tab
                         .terminal
                         .transcript
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.call_id.as_deref() == Some(call_id.as_str()))
+                        .find_last_mut(|e| e.call_id.as_deref() == Some(call_id.as_str()))
                     {
                         existing.status = Some(status);
                         existing.tone = tone;
@@ -4214,9 +4258,7 @@ impl App {
             if let Some(entry) = self.tabs[tab_idx]
                 .terminal
                 .transcript
-                .iter_mut()
-                .rev()
-                .find(|e| e.call_id.as_deref() == Some(request_id))
+                .find_last_mut(|e| e.call_id.as_deref() == Some(request_id))
             {
                 entry.status = Some(decision.as_str().to_string());
                 entry.tone = if decision == PermissionDecision::Reject {
@@ -4374,6 +4416,10 @@ impl App {
     }
 
     pub fn handle_terminal_event(&mut self, event: TerminalEvent) {
+        match &event {
+            TerminalEvent::Output { terminal_id } => self.output_arrived(terminal_id),
+            _ => self.needs_draw = true,
+        }
         match event {
             TerminalEvent::Output { .. } => {}
             TerminalEvent::CwdChanged { terminal_id, cwd } => {
@@ -4538,6 +4584,22 @@ impl App {
         let before = self.toasts.len();
         self.toasts.retain(|t| t.expires > now);
         let mut changed = self.toasts.len() != before;
+        changed |= std::mem::take(&mut self.background_dirty);
+        changed |= self.active_terminal_busy() != self.shown_busy;
+        let selected_tab = self.selection.is_some().then_some(self.active);
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            // Only while following the bottom, where nothing visible moves.
+            if tab.terminal.transcript.len() > MAX_TRANSCRIPT_ENTRIES
+                && tab.scrollback == 0
+                && selected_tab != Some(i)
+            {
+                let excess = tab.terminal.transcript.len() - MAX_TRANSCRIPT_ENTRIES;
+                tab.terminal
+                    .transcript
+                    .drop_oldest(excess + MAX_TRANSCRIPT_ENTRIES / 10);
+                changed = true;
+            }
+        }
 
         let idle_after = self.cfg.idle_after_ms;
         let mut updates: Vec<(usize, TaskStatus, Option<Option<i32>>)> = Vec::new();
@@ -10499,7 +10561,7 @@ impl App {
                 } else if let Some(handle) = &tab.terminal.handle {
                     let rt = handle.runtime();
                     if rt.alive {
-                        if rt.idle_ms() < 1200 {
+                        if rt.idle_ms() < SHOWN_BUSY_MS {
                             ("working".to_string(), Tone::Accent)
                         } else {
                             ("ready".to_string(), Tone::Success)
@@ -11533,6 +11595,7 @@ impl App {
                 .get(self.active)
                 .map(|tab| format!("@tab:{}", tab.id))
         };
+        let selected_before = self.panel_selected.clone();
         for side in 0..2 {
             let order = &hits.action_order[side];
             let still_valid = self.panel_selected[side]
@@ -11549,6 +11612,10 @@ impl App {
                 };
                 self.panel_selected[side] = preferred.or_else(|| order.first().cloned());
             }
+        }
+        if self.panel_selected != selected_before {
+            // The frame just drawn does not highlight the new selection yet.
+            self.needs_draw = true;
         }
         let mut hits = hits;
         if hits.left_toggle.is_none() {
@@ -11599,6 +11666,12 @@ impl App {
         }
         if self.selection.is_some() && self.selection_view != self.center_view_key() {
             self.clear_selection();
+        }
+        self.background_dirty = false;
+        self.shown_busy = self.active_terminal_busy();
+        // Before the screens are read, so output during the frame is announced.
+        for handle in self.tabs.iter().filter_map(|t| t.terminal.handle.as_ref()) {
+            handle.expect_output();
         }
         let mut captured: Option<UiHits> = None;
         terminal.draw(|frame| {

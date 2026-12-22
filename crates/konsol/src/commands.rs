@@ -16680,7 +16680,7 @@ time.sleep(5)
             let lines: Vec<String> = (from..to).map(|i| format!("chat-{i:03} 世界 x")).collect();
             lines.join("\n")
         };
-        h.app.tabs[ti].terminal.transcript = vec![entry(text(0, 200))];
+        h.app.tabs[ti].terminal.transcript = vec![entry(text(0, 200))].into();
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         h.app.draw(&mut term).unwrap();
 
@@ -16788,6 +16788,65 @@ time.sleep(5)
         run_until(&mut h, 200, |_| false).await;
         assert_eq!(screen(&h), before);
         h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn hidden_output_waits_for_the_tick_and_visible_output_does_not() {
+        use konsol_term::TerminalEvent;
+        use ratatui::{Terminal, backend::TestBackend};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
+        let first = create(&mut h, shell_task_spec("one", None)).await;
+        let second = create(&mut h, shell_task_spec("two", None)).await;
+        let index = |h: &Harness, id: &str| {
+            let tab = task_of(h, id).tab_id.unwrap();
+            h.app.resolve_tab(Some(&tab)).unwrap()
+        };
+        let (a, b) = (index(&h, &first), index(&h, &second));
+        let id_a = h.app.tabs[a].terminal.id.clone();
+        let id_b = h.app.tabs[b].terminal.id.clone();
+        let output = |id: &str| TerminalEvent::Output {
+            terminal_id: id.to_string(),
+        };
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        h.app.select_tab(a);
+        h.app.draw(&mut term).unwrap();
+        h.app.needs_draw = false;
+
+        h.app.handle_terminal_event(output(&id_b));
+        assert!(!h.app.needs_draw, "hidden output must not cause a frame");
+        assert!(h.app.background_dirty);
+        assert!(h.app.on_tick(), "but it must show up with the next tick");
+        assert!(!h.app.background_dirty);
+
+        h.app.handle_terminal_event(output(&id_a));
+        assert!(h.app.needs_draw, "visible output is drawn at once");
+        h.app.needs_draw = false;
+
+        // The same terminal becomes visible after switching to it. The panel
+        // highlight follows with one more frame, and then it settles.
+        h.app.select_tab(b);
+        h.app.needs_draw = false;
+        h.app.draw(&mut term).unwrap();
+        assert!(h.app.needs_draw, "the highlight moved after drawing");
+        h.app.needs_draw = false;
+        h.app.draw(&mut term).unwrap();
+        assert!(!h.app.needs_draw, "drawing must not cause endless frames");
+        h.app.handle_terminal_event(output(&id_b));
+        assert!(h.app.needs_draw);
+
+        // Anything but plain output always gets a frame, also when hidden.
+        h.app.needs_draw = false;
+        h.app.handle_acp_event(konsol_acp::AcpEvent::MessageChunk {
+            tag: id_a.clone(),
+            text: "x".into(),
+        });
+        assert!(!h.app.needs_draw);
+        h.app.handle_acp_event(konsol_acp::AcpEvent::Plan {
+            tag: id_a,
+            entries: Vec::new(),
+        });
+        assert!(h.app.needs_draw);
     }
 
     #[tokio::test]
