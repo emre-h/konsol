@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use konsol_core::{PermissionPolicy, RuntimeKind, expand_tilde};
 use serde::{Deserialize, Serialize};
 
+use crate::features::FeaturesConfig;
+
 /// How Konsol automatically registers its per-task MCP server on PTY agent CLIs.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -67,8 +69,15 @@ pub struct Config {
     pub auto_verify: bool,
     /// Default max automatic retry prompts when `verify_cmd` fails.
     pub max_verify_retries: u32,
+    /// Hard timeout for `verify_cmd` runs (task gates and merge verification).
+    pub verify_timeout_secs: u64,
+    /// Maximum concurrently working tasks. Idle/waiting tasks and parents that
+    /// wait for unfinished children do not occupy a slot. Additional tasks stay
+    /// queued until a slot frees; 0 means unlimited.
+    pub max_concurrent_tasks: usize,
     /// Persist tasks, worktrees, messages and ACP session ids under the state dir.
     pub persist_state: bool,
+    pub features: FeaturesConfig,
     pub agents: BTreeMap<String, AgentConfig>,
 }
 
@@ -91,7 +100,10 @@ impl Default for Config {
             auto_wake_parent: true,
             auto_verify: true,
             max_verify_retries: 2,
+            verify_timeout_secs: 120,
+            max_concurrent_tasks: 8,
             persist_state: true,
+            features: FeaturesConfig::default(),
             agents: default_agents(),
         }
     }
@@ -136,6 +148,11 @@ pub struct UiConfig {
     pub nav_color: String,
     /// General app + terminal background color (`#RRGGBB`, defaults to `#0D1017`).
     pub bg_color: String,
+    /// What the terminal around Konsol can show: "auto", "truecolor", "256"
+    /// or "16".
+    pub colors: String,
+    /// Colors saved in the color picker (`#RRGGBB`).
+    pub custom_colors: Vec<String>,
     /// Show total CPU / RAM / GPU usage and per-task process stats.
     #[serde(default = "default_show_system_stats")]
     pub show_system_stats: bool,
@@ -163,6 +180,8 @@ impl Default for UiConfig {
             accent: "blue".to_string(),
             nav_color: "#131822".to_string(),
             bg_color: "#0D1017".to_string(),
+            colors: "auto".to_string(),
+            custom_colors: Vec::new(),
             show_system_stats: true,
             show_usage_button: true,
         }
@@ -195,6 +214,15 @@ pub struct AgentConfig {
     /// Curated models offered in the Orchestration model picker for this agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// The agent this one is a profile of, such as `claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Agent that starts new tasks while this one's plan is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// Environment variables for the agent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl AgentConfig {
@@ -209,12 +237,13 @@ impl AgentConfig {
 pub fn default_models_for_agent(agent: &str) -> Vec<String> {
     match agent.trim().to_ascii_lowercase().as_str() {
         "opencode" => vec![
-            "anthropic/claude-sonnet-4-6".to_string(),
-            "anthropic/claude-opus-4-6".to_string(),
-            "openai/gpt-5.3-codex".to_string(),
+            "anthropic/claude-sonnet-5-6".to_string(),
+            "anthropic/claude-opus-5-6".to_string(),
+            "openai/gpt-6.3-astra".to_string(),
             "google/gemini-2.5-pro".to_string(),
         ],
         "claude" => vec![
+            "fable".to_string(),
             "opus".to_string(),
             "sonnet".to_string(),
             "haiku".to_string(),
@@ -224,17 +253,18 @@ pub fn default_models_for_agent(agent: &str) -> Vec<String> {
             "best".to_string(),
         ],
         "codex" => vec![
-            "gpt-5.4".to_string(),
-            "gpt-5.3-codex".to_string(),
-            "gpt-5.2-codex".to_string(),
-            "o3".to_string(),
-            "o4-mini".to_string(),
+            "gpt-6.3-astra".to_string(),
+            "gpt-6.2-sol".to_string(),
+            "gpt-6.1-terra".to_string(),
+            "gpt-6-luna".to_string(),
         ],
         "antigravity" | "agy" => vec![
-            "gemini-2.5-pro".to_string(),
-            "gemini-2.5-flash".to_string(),
-            "gemini-3-pro".to_string(),
-            "gemini-4-neon".to_string(),
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-carbon-high".to_string(),
+            "gemini-helium-high".to_string(),
+            "gemini-4-hydrogen-high".to_string(),
+            "claude-opus-5-5-high".to_string(),
+            "claude-sonnet-5-5-high".to_string(),
         ],
         _ => Vec::new(),
     }
@@ -255,6 +285,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::None,
             ready_pattern: None,
             models: Vec::new(),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -270,6 +301,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::OpenCodeEnv,
             ready_pattern: None,
             models: default_models_for_agent("opencode"),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -285,6 +317,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::ClaudeConfig,
             ready_pattern: None,
             models: default_models_for_agent("claude"),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -300,6 +333,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::CodexFlag,
             ready_pattern: None,
             models: default_models_for_agent("codex"),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -315,6 +349,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::AntigravityConfig,
             ready_pattern: None,
             models: default_models_for_agent("antigravity"),
+            ..Default::default()
         },
     );
     agents
@@ -385,7 +420,8 @@ impl Config {
     pub fn shell(&self) -> String {
         self.default_shell
             .clone()
-            .or_else(|| std::env::var("SHELL").ok())
+            // Tests type into shells; never use (and pollute) the user's own.
+            .or_else(|| (!cfg!(test)).then(|| std::env::var("SHELL").ok()).flatten())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string())
     }

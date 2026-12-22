@@ -11,14 +11,14 @@
 //! - `session/request_permission` routes approval requests back to Konsol's policy
 //!   engine and sidebar UI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
-use konsol_core::{PermissionOption, PermissionPolicy, TaskScope};
+use konsol_core::{EffortLevel, PermissionOption, PermissionPolicy, TaskScope};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -93,6 +93,56 @@ pub struct AcpSpawnRequest {
     pub permission_policy: PermissionPolicy,
     /// Optional task file scope (readonly/writable patterns).
     pub scope: Option<TaskScope>,
+    /// Model and reasoning effort to select once the session is open.
+    pub model: Option<String>,
+    pub effort: EffortLevel,
+}
+
+const CONFIG_OPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct ConfigChoice {
+    config_id: String,
+    value: String,
+    current: bool,
+}
+
+/// First of `choices` that a config option of `category` offers. Values may be
+/// listed directly or inside groups.
+fn find_config_choice(options: &Value, category: &str, choices: &[&str]) -> Option<ConfigChoice> {
+    let option = options.as_array()?.iter().find(|o| {
+        let is = |key: &str| o.get(key).and_then(Value::as_str) == Some(category);
+        is("category") || is("id")
+    })?;
+    let config_id = option.get("id")?.as_str()?;
+    let values: Vec<&Value> = option
+        .get("options")?
+        .as_array()?
+        .iter()
+        .flat_map(
+            |entry| match entry.get("options").and_then(Value::as_array) {
+                Some(group) => group.iter().collect(),
+                None => vec![entry],
+            },
+        )
+        .collect();
+    let value = choices.iter().find_map(|choice| {
+        let matches = |key: &str| {
+            values.iter().find(|v| {
+                v.get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(choice))
+            })
+        };
+        matches("value")
+            .or_else(|| matches("name"))?
+            .get("value")?
+            .as_str()
+    })?;
+    Some(ConfigChoice {
+        config_id: config_id.to_string(),
+        value: value.to_string(),
+        current: option.get("currentValue").and_then(Value::as_str) == Some(value),
+    })
 }
 
 /// Reply sent back to an ACP agent's `session/request_permission` call.
@@ -173,6 +223,11 @@ pub enum AcpEvent {
         options: Vec<PermissionOption>,
         reply: oneshot::Sender<AcpPermissionOutcome>,
     },
+    /// Something the user should know about the session's setup.
+    Notice {
+        tag: String,
+        text: String,
+    },
     Stderr {
         tag: String,
         line: String,
@@ -205,6 +260,8 @@ struct AcpInner {
     /// instead of racing on the same ACP session.
     prompt_lock: tokio::sync::Mutex<()>,
     prompts_pending: AtomicUsize,
+    /// Prompts whose turn has not started, in the order they will be sent.
+    waiting: Mutex<VecDeque<(u64, String)>>,
     events: UnboundedSender<AcpEvent>,
 }
 
@@ -289,6 +346,7 @@ impl AcpHandle {
             scope: Mutex::new(req.scope.clone()),
             prompt_lock: tokio::sync::Mutex::new(()),
             prompts_pending: AtomicUsize::new(0),
+            waiting: Mutex::default(),
             events,
         });
 
@@ -327,9 +385,17 @@ impl AcpHandle {
             let mcp_servers = req.mcp_servers.clone();
             let resume = req.resume_session_id.clone();
             let client_version = req.client_version.clone();
+            let model = req.model.clone();
+            let effort = req.effort;
             tokio::spawn(async move {
                 if let Err(err) = h
-                    .run_handshake(&client_version, &mcp_servers, resume.as_deref())
+                    .run_handshake(
+                        &client_version,
+                        &mcp_servers,
+                        resume.as_deref(),
+                        model.as_deref(),
+                        effort,
+                    )
                     .await
                 {
                     let msg = format!("{err:#}");
@@ -401,12 +467,20 @@ impl AcpHandle {
     pub fn send_prompt(&self, text: String) {
         let h = self.clone();
         h.inner.prompts_pending.fetch_add(1, Ordering::SeqCst);
+        let id = h.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        h.waiting().push_back((id, text));
         tokio::spawn(async move {
             // Only one `session/prompt` may be in flight per ACP session; extra
             // prompts queue behind the current turn. This also prevents two
             // prompts racing during initial handshake.
             let _prompt_guard = h.inner.prompt_lock.lock().await;
-            let sid = match h.wait_ready().await {
+            let ready = h.wait_ready().await;
+            // The first in line, which need not be the one sent with this
+            // call. Nothing is left when a prompt was withdrawn.
+            let Some((_, text)) = h.waiting().pop_front() else {
+                return;
+            };
+            let sid = match ready {
                 Ok(sid) => sid,
                 Err(err) => {
                     h.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
@@ -449,6 +523,38 @@ impl AcpHandle {
         });
     }
 
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, String)>> {
+        self.inner.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Prompts that wait for the current turn to end.
+    pub fn queued(&self) -> Vec<(u64, String)> {
+        self.waiting().iter().cloned().collect()
+    }
+
+    /// Do not send a waiting prompt. False when its turn has started.
+    pub fn withdraw(&self, id: u64) -> bool {
+        let mut waiting = self.waiting();
+        let Some(at) = waiting.iter().position(|(i, _)| *i == id) else {
+            return false;
+        };
+        waiting.remove(at);
+        self.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Send a waiting prompt before the others. False when its turn has started.
+    pub fn prefer(&self, id: u64) -> bool {
+        let mut waiting = self.waiting();
+        let Some(at) = waiting.iter().position(|(i, _)| *i == id) else {
+            return false;
+        };
+        if let Some(prompt) = waiting.remove(at) {
+            waiting.push_front(prompt);
+        }
+        true
+    }
+
     /// Send `session/cancel` notification for the active turn.
     pub fn cancel(&self) {
         let h = self.clone();
@@ -480,14 +586,14 @@ impl AcpHandle {
         if let Some(pid) = self.inner.child_pid {
             let pgid = format!("-{pid}");
             let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pgid])
+                .args(["-s", "TERM", "--", &pgid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pgid])
+                .args(["-s", "KILL", "--", &pgid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -505,6 +611,8 @@ impl AcpHandle {
         client_version: &str,
         mcp_servers: &[AcpMcpServer],
         resume_session_id: Option<&str>,
+        model: Option<&str>,
+        effort: EffortLevel,
     ) -> Result<()> {
         let init_res = self
             .request(
@@ -544,8 +652,8 @@ impl AcpHandle {
         let mcp_json: Vec<Value> = mcp_servers.iter().map(AcpMcpServer::to_acp_json).collect();
         let cwd_str = self.inner.cwd.to_string_lossy().into_owned();
 
-        let session_id = if let (Some(prev), true) = (resume_session_id, supports_load) {
-            match self
+        let loaded = match resume_session_id.filter(|_| supports_load) {
+            Some(prev) => self
                 .request(
                     "session/load",
                     json!({
@@ -555,39 +663,32 @@ impl AcpHandle {
                     }),
                 )
                 .await
-            {
-                Ok(res) => res
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(prev)
-                    .to_string(),
-                Err(_) => {
-                    let res = self
-                        .request(
-                            "session/new",
-                            json!({
-                                "cwd": cwd_str,
-                                "mcpServers": mcp_json,
-                            }),
-                        )
-                        .await
-                        .context("ACP session/new failed")?;
-                    extract_session_id(&res)?
-                }
-            }
-        } else {
-            let res = self
-                .request(
-                    "session/new",
-                    json!({
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_json,
-                    }),
-                )
-                .await
-                .context("ACP session/new failed")?;
-            extract_session_id(&res)?
+                .ok()
+                .map(|res| {
+                    let id = res.get("sessionId").and_then(Value::as_str);
+                    (id.unwrap_or(prev).to_string(), res)
+                }),
+            None => None,
         };
+        let (session_id, session) = match loaded {
+            Some(loaded) => loaded,
+            None => {
+                let res = self
+                    .request(
+                        "session/new",
+                        json!({
+                            "cwd": cwd_str,
+                            "mcpServers": mcp_json,
+                        }),
+                    )
+                    .await
+                    .context("ACP session/new failed")?;
+                (extract_session_id(&res)?, res)
+            }
+        };
+        // Before `ready`, so the first prompt already runs with the choice.
+        self.select_model_and_effort(&session_id, &session, model, effort)
+            .await;
 
         if let Ok(mut guard) = self.inner.session_id.lock() {
             *guard = Some(session_id.clone());
@@ -602,6 +703,64 @@ impl AcpHandle {
             agent_version,
         });
         Ok(())
+    }
+
+    /// Apply the chosen model and effort through the session's config options.
+    /// A choice the agent does not offer is reported, never fatal.
+    async fn select_model_and_effort(
+        &self,
+        session_id: &str,
+        session: &Value,
+        model: Option<&str>,
+        effort: EffortLevel,
+    ) {
+        let mut options = session.get("configOptions").cloned().unwrap_or_default();
+        let effort_choices: Vec<&str> = match effort {
+            EffortLevel::Default => Vec::new(),
+            EffortLevel::Max => vec!["max", "xhigh", "high"],
+            EffortLevel::XHigh => vec!["xhigh", "high"],
+            other => vec![other.as_str()],
+        };
+        let wanted = [
+            ("model", model.map(|m| vec![m]).unwrap_or_default()),
+            ("thought_level", effort_choices),
+        ];
+        for (category, choices) in wanted {
+            let Some(first) = choices.first() else {
+                continue;
+            };
+            let problem = match find_config_choice(&options, category, &choices) {
+                None => Some("not offered by this agent".to_string()),
+                Some(choice) if choice.current => None,
+                Some(choice) => {
+                    let set = self.request(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": choice.config_id,
+                            "value": choice.value,
+                        }),
+                    );
+                    match tokio::time::timeout(CONFIG_OPTION_TIMEOUT, set).await {
+                        Ok(Ok(res)) => {
+                            // The offered efforts depend on the model.
+                            if let Some(updated) = res.get("configOptions") {
+                                options = updated.clone();
+                            }
+                            None
+                        }
+                        Ok(Err(err)) => Some(format!("{err:#}")),
+                        Err(_) => Some("no answer from the agent".to_string()),
+                    }
+                }
+            };
+            if let Some(problem) = problem {
+                let _ = self.inner.events.send(AcpEvent::Notice {
+                    tag: self.inner.tag.clone(),
+                    text: format!("{category} '{first}' was not applied: {problem}"),
+                });
+            }
+        }
     }
 
     async fn write_json(&self, value: &Value) -> Result<()> {
@@ -1319,6 +1478,19 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+chosen = {"m": "small", "effort": "low"}
+
+def config():
+    # Efforts depend on the model; the model list is grouped.
+    efforts = ["low", "high"] if chosen["m"] == "big" else ["low"]
+    return [
+        {"id": "m", "category": "model", "currentValue": chosen["m"], "options": [
+            {"group": "g", "name": "G", "options": [
+                {"value": "small", "name": "Small"}, {"value": "big", "name": "Big"}]}]},
+        {"id": "effort", "category": "thought_level", "currentValue": chosen["effort"],
+         "options": [{"value": e, "name": e} for e in efforts]},
+    ]
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1343,8 +1515,11 @@ for line in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {"sessionId": "sess-" + ("+".join(names) or "none")}
+            "result": {"sessionId": "sess-" + ("+".join(names) or "none"), "configOptions": config()}
         })
+    elif method == "session/set_config_option":
+        chosen[params["configId"]] = params["value"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config()}})
     elif method == "session/load":
         send({
             "jsonrpc": "2.0",
@@ -1394,7 +1569,7 @@ for line in sys.stdin:
                     "sessionId": sid,
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "perm=" + outcome}
+                        "content": {"type": "text", "text": "perm=" + outcome + " " + chosen["m"] + "/" + chosen["effort"]}
                     }
                 }
             })
@@ -1450,6 +1625,8 @@ for line in sys.stdin:
                 client_version: "0.2.0-test".into(),
                 permission_policy: PermissionPolicy::AutoInWorktree,
                 scope: None,
+                model: Some("big".into()),
+                effort: EffortLevel::Max,
             },
             tx,
         )
@@ -1514,7 +1691,7 @@ for line in sys.stdin:
 
         assert!(got_ready);
         assert!(got_thought);
-        assert_eq!(got_message, "perm=selected");
+        assert_eq!(got_message, "perm=selected big/high");
         assert!(got_done);
         handle.kill();
     }
@@ -1596,5 +1773,73 @@ for line in sys.stdin:
             pathological,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
+    }
+
+    #[tokio::test]
+    async fn waiting_prompts_can_be_reordered_and_withdrawn() {
+        const AGENT: &str = r#"
+import json, sys
+def send(o): sys.stdout.write(json.dumps(dict(o, jsonrpc="2.0")) + "\n"); sys.stdout.flush()
+turn = None
+for line in sys.stdin:
+    m = json.loads(line); method = m.get("method")
+    if method == "initialize": send({"id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new": send({"id": m["id"], "result": {"sessionId": "s"}})
+    elif method == "session/prompt":
+        turn = m["id"]; text = m["params"]["prompt"][0]["text"]
+        send({"method": "session/update", "params": {"sessionId": "s", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+    elif method == "session/cancel": send({"id": turn, "result": {"stopReason": "cancelled"}})
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let request = AcpSpawnRequest {
+            tag: "t".into(),
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), AGENT.into()],
+            cwd: tmp.path().to_path_buf(),
+            env: vec![],
+            mcp_servers: vec![],
+            resume_session_id: None,
+            client_version: "test".into(),
+            permission_policy: PermissionPolicy::AutoInWorktree,
+            scope: None,
+            model: None,
+            effort: EffortLevel::Default,
+        };
+        let handle = AcpHandle::spawn(request, tx).unwrap();
+        async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AcpEvent>) -> String {
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv());
+                if let AcpEvent::MessageChunk { text, .. } = event.await.unwrap().unwrap() {
+                    return text;
+                }
+            }
+        }
+        handle.send_prompt("a".into());
+        assert_eq!(next(&mut rx).await, "a");
+        for text in ["b", "c", "d"] {
+            handle.send_prompt(text.into());
+        }
+        let ids: Vec<u64> = handle.queued().into_iter().map(|q| q.0).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(handle.prefer(ids[2]) && handle.withdraw(ids[1]));
+        assert!(!handle.withdraw(ids[1]));
+        handle.cancel();
+        assert_eq!(next(&mut rx).await, "d");
+        assert!(!handle.prefer(ids[2]), "already sent");
+        handle.cancel();
+        assert_eq!(next(&mut rx).await, "b");
+        assert!(handle.is_busy() && handle.queued().is_empty());
+        handle.cancel();
+        let start = std::time::Instant::now();
+        while handle.is_busy() {
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "a withdrawn prompt still counts"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        handle.shutdown().await;
     }
 }

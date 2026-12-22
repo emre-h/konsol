@@ -768,7 +768,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "task_verify",
             title: "Run task verification gate",
-            description: "Run a task's configured `verify_cmd` (or an explicit `command`) in the task's workspace/worktree and return `{ passed, exit_code, output }`.",
+            description: "Start a task's configured `verify_cmd` (or an operator-supplied `command`) asynchronously in the task's workspace/worktree. Returns `{ verifying: true, task_id, command, epoch }`; poll `task_get`/`task_wait` for `task.verification`.",
             input_schema: obj(
                 json!({
                     "task": task_ref(),
@@ -868,7 +868,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "worktree_remove",
             title: "Remove git worktree",
-            description: "Remove a Konsol-managed git worktree and optionally delete its branch. Fails on dirty worktrees unless force=true.",
+            description: "Remove a Konsol-managed git worktree and optionally delete its branch. A branch with commits that are on no other branch is kept. Fails on dirty worktrees unless force=true.",
             input_schema: obj(
                 json!({
                     "path": {"type": "string", "description": "Worktree path as returned by worktree_create/worktree_list."},
@@ -883,7 +883,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "worktree_merge",
             title: "Merge git worktree branch",
-            description: "Merge a Konsol-managed worktree branch back into the repository's current branch (or `target_branch`). Supports regular merge or `squash: true`, and optional cleanup (`remove_after: true`). Aborts cleanly if merge conflicts occur.",
+            description: "Merge a Konsol-managed worktree branch back into the repository's current branch (or `target_branch`). Supports regular merge or `squash: true`, and optional cleanup (`remove_after: true`). The merge is built in a temporary worktree and, when the task has a `verify_cmd`, verified before the target branch advances; on conflict or failed verification the target branch and the user's checkout stay unchanged.",
             input_schema: obj(
                 json!({
                     "task": {"type": "string", "description": "Task id/title whose worktree branch should be merged."},
@@ -942,7 +942,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                             "id": {"type": "string", "description": "Stable button id (auto-generated if omitted; reuse to update in place)."},
                             "label": {"type": "string", "description": "Short button label (max 32 chars)."},
                             "icon": {
-                                "description": "Optional single-line glyph string (e.g. \"▶\") or array of 1-2 ASCII/Unicode TUI art lines (max 20 chars each) shown above the label.",
+                                "description": "Optional icon: a predefined name (see `get_help`: run, test, build, branch, deploy, docker, ...), a single-line glyph or emoji (e.g. \"▶\", \"🚀\"), or array of 1-2 ASCII/Unicode TUI art lines (max 20 chars each) shown above the label.",
                                 "oneOf": [
                                     {"type": "string"},
                                     {"type": "array", "items": {"type": "string"}, "maxItems": 2}

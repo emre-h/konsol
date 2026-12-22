@@ -24,7 +24,9 @@ Always call `konsol_get_state` first to learn tab ids, widget ids and action ids
 
 The left panel always starts with a fixed navigation section rendered by Konsol:
 
-- **Shells**: the terminals the user opened themselves (plus `+ New shell`).
+- **General**: the terminals the user opened themselves (plus `+ New shell`).
+  Those opened for a project, for example by an Action Ribbon button, are in the
+  **Shells** list under that project.
 - **Orchestration**: the task tree (delegated children are indented under their
   parent) plus **`+ New`**, a dialog that asks for a name, an agent preset and an
   optional prompt + git-worktree toggle.
@@ -68,7 +70,10 @@ Action kinds (`action.kind`):
 2. `open_tab` — `{ title?, agent?, command?, cwd? }`: open a tab with an agent
    preset (`claude`, `opencode`, `codex`, `antigravity`, ...) or shell command.
 3. `run_command` — `{ title, command, cwd?, worktree? = false, activate? = false }`:
-   start a tracked shell-command task in a new tab.
+   start a tracked shell-command task in a new tab. As an Action Ribbon button
+   without a worktree it opens a shell of the project that runs the command and
+   stays usable afterwards. The button uses the same shell again and restarts a
+   command that is still running.
 4. `agent_task` — `{ title, prompt, agent?, cwd?, worktree? = false, base?, activate? = true }`:
    start a tracked coding-agent task; the prompt is typed after the agent's
    startup delay.
@@ -181,7 +186,7 @@ Typical automation loop:
   wakes the parent.
 - `task_complete { task?, summary, files_changed?, verification?, risks?, followups? }`:
   preferred structured handoff for workers. Triggers `verify_cmd` if configured.
-- `task_verify { task?, command? }`: run or re-run the verification gate.
+- `task_verify { task?, command? }`: start the verification gate asynchronously (stale results are ignored); poll `task_get`/`task_wait` for the result.
 - `permission_list { pending_only? }` & `permission_respond { request_id, decision }`:
   inspect and approve/reject pending ACP permission requests (also rendered as
   clickable sidebar buttons). Agent tasks cannot call `permission_respond`
@@ -231,7 +236,8 @@ Worktrees and diffs: `worktree_create { name, repo?, base? }`,
 
 Provider webhooks: `POST /hooks/event?task=<id>` accepts JSON events (such as
 Claude Code `Stop` / `Notification` / `PermissionRequest` hooks) to update task
-status immediately without idle-timeout guessing.
+status immediately without idle-timeout guessing. Konsol connects the hooks of
+Claude Code, OpenCode v2, Codex and Antigravity itself for the tabs it starts.
 
 ## How agents talk to each other
 
@@ -308,6 +314,14 @@ toolbar_upsert_button {
   }
 }
 ```
+
+### Predefined icons
+
+`icon` also accepts any emoji or one of these names:
+run, stop, restart, build, test, debug, settings, search, edit, format,
+clean, delete, add, file, folder, terminal, database, package, deploy,
+branch, commit, push, pull, sync, home, chat, star, warning, rocket, bug,
+lab, docker, wrench, key, web, chart, robot, docs.
 
 ### Icon-only buttons
 

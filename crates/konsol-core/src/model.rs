@@ -756,15 +756,18 @@ pub enum EffortLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
     Max,
 }
 
 impl EffortLevel {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Default,
         Self::Low,
         Self::Medium,
         Self::High,
+        Self::XHigh,
         Self::Max,
     ];
 
@@ -774,7 +777,8 @@ impl EffortLevel {
             "low" | "l" => Some(Self::Low),
             "medium" | "med" | "m" => Some(Self::Medium),
             "high" | "h" => Some(Self::High),
-            "max" | "xhigh" | "extra_high" => Some(Self::Max),
+            "xhigh" | "x_high" | "extra_high" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -785,6 +789,7 @@ impl EffortLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -795,6 +800,7 @@ impl EffortLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -804,7 +810,8 @@ impl EffortLevel {
             Self::Default => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
-            Self::High => Self::Max,
+            Self::High => Self::XHigh,
+            Self::XHigh => Self::Max,
             Self::Max => Self::Default,
         }
     }
@@ -959,6 +966,58 @@ impl ToolbarScope {
     }
 }
 
+/// Named icons for Action Ribbon buttons. Plain Unicode and emoji only, so they
+/// need no special font.
+pub const TOOLBAR_ICONS: &[(&str, &str)] = &[
+    ("run", "▶"),
+    ("stop", "■"),
+    ("restart", "↻"),
+    ("build", "⚒"),
+    ("test", "✓"),
+    ("debug", "◉"),
+    ("settings", "⚙"),
+    ("search", "⌕"),
+    ("edit", "✎"),
+    ("format", "≡"),
+    ("clean", "✂"),
+    ("delete", "✗"),
+    ("add", "✚"),
+    ("file", "▤"),
+    ("folder", "▣"),
+    ("terminal", "❯"),
+    ("database", "⛁"),
+    ("package", "⬢"),
+    ("deploy", "☁"),
+    ("branch", "⎇"),
+    ("commit", "◆"),
+    ("push", "⇡"),
+    ("pull", "⇣"),
+    ("sync", "⇄"),
+    ("home", "⌂"),
+    ("chat", "✉"),
+    ("star", "★"),
+    ("warning", "⚠"),
+    ("rocket", "🚀"),
+    ("bug", "🐛"),
+    ("lab", "🧪"),
+    ("docker", "🐳"),
+    ("wrench", "🔧"),
+    ("key", "🔑"),
+    ("web", "🌐"),
+    ("chart", "📊"),
+    ("robot", "🤖"),
+    ("docs", "📖"),
+];
+
+/// Replace an icon name such as `branch` by its glyph; other text is kept.
+pub fn resolve_toolbar_icon(icon: &str) -> &str {
+    let name = icon.trim();
+    TOOLBAR_ICONS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map_or(icon, |(_, glyph)| glyph)
+}
+
 /// One customizable button displayed in the Action Ribbon between the top tab bar
 /// and the main workspace area. Supports single-line glyphs (`icon.len() <= 1`)
 /// and multi-line TUI ASCII/Unicode art icons (`icon.len() >= 2`, rendered as
@@ -1025,6 +1084,9 @@ pub struct Project {
     /// Per-project customizable Action Ribbon buttons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolbar: Vec<ToolbarButton>,
+    /// Runs in each new worktree before its agent starts. Only the user sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_command: Option<String>,
 }
 
 /// Transport type for a saved Remote connection in the left sidebar.
@@ -1236,6 +1298,8 @@ pub enum AgentColor {
     Purple,
     Teal,
     White,
+    /// Any other color, chosen in the color picker.
+    Custom(u8, u8, u8),
 }
 
 impl AgentColor {
@@ -1266,6 +1330,7 @@ impl AgentColor {
             Self::Purple => "purple",
             Self::Teal => "teal",
             Self::White => "white",
+            Self::Custom(..) => "custom",
         }
     }
 
@@ -1282,6 +1347,7 @@ impl AgentColor {
             Self::Purple => "Purple",
             Self::Teal => "Teal",
             Self::White => "White",
+            Self::Custom(..) => "Custom",
         }
     }
 
@@ -1319,6 +1385,7 @@ impl AgentColor {
             Self::Purple => Some((186, 148, 255)),
             Self::Teal => Some((78, 205, 180)),
             Self::White => Some((236, 240, 248)),
+            Self::Custom(r, g, b) => Some((r, g, b)),
         }
     }
 }
@@ -1906,6 +1973,13 @@ pub struct WorktreeRef {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Commit SHA the worktree branch was created from, captured at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    /// Commit on the target branch that contains this work once merged. Lets
+    /// dependents start correctly after the task branch itself was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1917,6 +1991,9 @@ pub struct WorktreeRecord {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Commit SHA the worktree branch was created from, captured at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub created_at: String,
@@ -1955,6 +2032,13 @@ pub struct Task {
     /// Whether the automatic result message was already sent to the parent.
     #[serde(default, skip_serializing_if = "is_false")]
     pub parent_notified: bool,
+    /// Whether the parent was already warned that this task is waiting for input.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub parent_needs_input_notified: bool,
+    /// Informational wake-ups (inbox / child status). Unlike `queue` these are
+    /// not new work: they never reopen a finished task or discard its report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_notices: Vec<String>,
     /// Optional orchestration role (explorer, implementer, reviewer, integrator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRole>,
@@ -1988,6 +2072,10 @@ pub struct Task {
     /// True while an asynchronous `verify_cmd` gate is currently running.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verifying: bool,
+    /// Monotonic epoch identifying the active verification run; stale results
+    /// from older runs/turns are ignored.
+    #[serde(default)]
+    pub verify_epoch: u64,
     /// Deferred launch specification while the task is `queued` on `depends_on`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_spec: Option<TaskSpec>,

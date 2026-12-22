@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use konsol_core::{
-    ActionSpec, AppCommand, Focus, Project, TabSpec, ThemeAccentPreset, Tone, ToolbarButton,
-    ToolbarScope, display_path, parse_hex_rgb,
+    ActionSpec, Focus, Project, ThemeAccentPreset, Tone, ToolbarButton, ToolbarScope, display_path,
+    parse_hex_rgb,
 };
 use konsol_ui::model::{
     NavOrch, NavProject, ProjectOrchSummary, ProjectView, ToolbarButtonView, ToolbarView,
@@ -75,6 +75,37 @@ pub fn read_folder_entries_safe(dir: &Path, show_hidden: bool) -> Result<Vec<Fol
     Ok(entries)
 }
 
+/// Row to highlight in the listing of a folder: the folder the user just came
+/// out of, else the first subfolder, so that Enter keeps going deeper instead
+/// of bouncing back through "..".
+pub fn folder_start_row(entries: &[FolderEntry], came_from: Option<&Path>) -> usize {
+    entries
+        .iter()
+        .position(|e| !e.is_parent && Some(e.path.as_path()) == came_from)
+        .or_else(|| entries.iter().position(|e| !e.is_parent))
+        .unwrap_or(0)
+}
+
+/// Show `target` in the folder picker, or report why that is not possible.
+pub fn show_folder(
+    target: PathBuf,
+    show_hidden: bool,
+    current_dir: &mut PathBuf,
+    entries: &mut Vec<FolderEntry>,
+    selected: &mut usize,
+    error: &mut Option<String>,
+) {
+    match read_folder_entries_safe(&target, show_hidden) {
+        Ok(list) => {
+            *selected = folder_start_row(&list, Some(current_dir));
+            *current_dir = target;
+            *entries = list;
+            *error = None;
+        }
+        Err(err) => *error = Some(err),
+    }
+}
+
 fn canonical_path_string(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canon.to_string_lossy().into_owned()
@@ -130,29 +161,10 @@ impl App {
         let selected = ThemeAccentPreset::parse(&self.cfg.ui.accent)
             .and_then(|p| ThemeAccentPreset::ALL.iter().position(|x| *x == p))
             .unwrap_or(ThemeAccentPreset::ALL.len()); // custom hex row
-        let custom_hex = if ThemeAccentPreset::parse(&self.cfg.ui.accent).is_some() {
-            String::new()
-        } else {
-            self.cfg.ui.accent.clone()
-        };
-        let custom_hex_cursor = custom_hex.chars().count();
-        let nav_hex_input = self.cfg.ui.nav_color.clone();
-        let nav_hex_cursor = nav_hex_input.chars().count();
-        let bg_hex_input = self.cfg.ui.bg_color.clone();
-        let bg_hex_cursor = bg_hex_input.chars().count();
         let mcp_port_input = self.cfg.mcp.port.to_string();
         let mcp_port_cursor = mcp_port_input.chars().count();
         self.overlay = Some(Overlay::Settings {
             selected,
-            custom_hex,
-            custom_hex_cursor,
-            editing_hex: false,
-            nav_hex_input,
-            nav_hex_cursor,
-            editing_nav_hex: false,
-            bg_hex_input,
-            bg_hex_cursor,
-            editing_bg_hex: false,
             mcp_port_input,
             mcp_port_cursor,
             editing_port: false,
@@ -176,7 +188,7 @@ impl App {
         Ok(())
     }
 
-    fn rebuild_theme(&mut self) {
+    pub(crate) fn rebuild_theme(&mut self) {
         self.theme = konsol_ui::Theme::with_colors(
             &self.cfg.ui.accent,
             &self.cfg.ui.nav_color,
@@ -253,6 +265,21 @@ impl App {
     }
 
     /// Persist config.toml changes (skipped under unit tests).
+    /// The saved setup command of the project that contains `dir`.
+    pub(crate) fn setup_command_for(&self, dir: &Path) -> Option<String> {
+        if !self.cfg.features.worktree_setup {
+            return None;
+        }
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        self.projects
+            .iter()
+            .filter(|p| dir.starts_with(&p.path))
+            .max_by_key(|p| p.path.len())?
+            .setup_command
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+    }
+
     pub fn persist_config(&self) {
         #[cfg(not(test))]
         if let Ok(path) = crate::config::Config::path()
@@ -355,29 +382,13 @@ impl App {
         // Already-running PTY/ACP processes keep their old env/config URL, so
         // warn the user when the endpoint changed while agents are alive.
         if let Some(url) = new_url.as_deref() {
-            let cfg_dir = crate::config::state_dir().join("mcp-configs");
-            if std::fs::create_dir_all(&cfg_dir).is_ok() {
-                let entries: Vec<(String, Option<String>)> = self
-                    .tabs
-                    .iter()
-                    .map(|t| (t.id.clone(), t.terminal.task_id.clone()))
-                    .collect();
-                for (tab_id, task_id) in entries {
-                    if let Some(tab_url) = self.mcp_url_for(task_id.as_deref(), Some(&tab_id)) {
-                        let payload = serde_json::json!({
-                            "mcpServers": {
-                                "konsol": {
-                                    "type": "http",
-                                    "url": tab_url,
-                                }
-                            }
-                        });
-                        let path = cfg_dir.join(format!("{tab_id}.json"));
-                        let _ = std::fs::write(
-                            path,
-                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                        );
-                    }
+            for tab in &self.tabs {
+                let dir = crate::agent_link::link_dir(&tab.id);
+                let task_id = tab.terminal.task_id.as_deref();
+                if dir.join("mcp.json").exists()
+                    && let Some(url) = self.mcp_url_for(task_id, Some(&tab.id))
+                {
+                    let _ = crate::agent_link::write_claude_mcp(&dir, &url);
                 }
             }
             let _ = url;
@@ -450,6 +461,7 @@ impl App {
                     last_opened_epoch_secs: epoch.max(1),
                     hidden: false,
                     toolbar: Vec::new(),
+                    setup_command: None,
                 };
                 if let Some(store) = &self.store {
                     let _ = store.save_project(&proj);
@@ -494,6 +506,7 @@ impl App {
             last_opened_epoch_secs: now,
             hidden: false,
             toolbar: Vec::new(),
+            setup_command: None,
         };
         if let Some(store) = &self.store {
             let _ = store.save_project(&proj);
@@ -650,8 +663,8 @@ impl App {
         let path_cursor = path_input.chars().count();
         self.overlay = Some(Overlay::FolderPicker {
             current_dir: initial,
+            selected: folder_start_row(&entries, None),
             entries,
-            selected: 0,
             show_hidden: false,
             creating_folder: false,
             new_folder_name: String::new(),
@@ -686,6 +699,25 @@ impl App {
             .collect()
     }
 
+    /// The user's terminals whose project is `wanted`.
+    pub(crate) fn nav_shells(
+        &self,
+        wanted: impl Fn(Option<&str>) -> bool,
+    ) -> Vec<konsol_ui::NavShell<'_>> {
+        let in_front = self.active_orchestration.is_none() && self.active_project.is_none();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.terminal.task_id.is_none() && wanted(tab.project.as_deref()))
+            .map(|(i, tab)| konsol_ui::NavShell {
+                tab_id: tab.id.as_str(),
+                title: tab.title.as_str(),
+                alive: tab.terminal.is_alive(),
+                active: in_front && i == self.active,
+            })
+            .collect()
+    }
+
     /// Build the top-4 recent projects for the left sidebar, nesting each
     /// project's orchestrations underneath it.
     pub fn build_nav_projects_and_orphans(&self) -> (Vec<NavProject<'_>>, Vec<NavOrch<'_>>) {
@@ -693,7 +725,12 @@ impl App {
         let mut used_orch_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut nav_projects = Vec::new();
 
-        for proj in self.projects.iter().filter(|p| !p.hidden).take(4) {
+        let has_shell = |id: &str| {
+            let mut own = self.tabs.iter().filter(|t| t.terminal.task_id.is_none());
+            own.any(|t| t.project.as_deref() == Some(id))
+        };
+        let shown = self.projects.iter().filter(|p| !p.hidden).enumerate();
+        for (_, proj) in shown.filter(|(i, p)| *i < 4 || has_shell(&p.id)) {
             let proj_orchs: Vec<NavOrch<'_>> = self
                 .orchestrations
                 .iter()
@@ -728,6 +765,7 @@ impl App {
                 active: self.active_orchestration.is_none()
                     && self.active_project.as_deref() == Some(proj.id.as_str()),
                 orchestrations: proj_orchs,
+                shells: self.nav_shells(|project| project == Some(proj.id.as_str())),
             });
         }
 
@@ -870,31 +908,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    pub fn open_project_shell(&mut self, project_id: &str) {
-        let Some(proj) = self.projects.iter().find(|p| p.id == project_id) else {
-            return;
-        };
-        let cwd = proj.path.clone();
-        if !Path::new(&cwd).is_dir() {
-            self.toast(
-                format!("Project directory no longer exists: {cwd}"),
-                Tone::Danger,
-            );
-            return;
-        }
-        self.active_project = None;
-        self.active_orchestration = None;
-        self.pending_commands.push(AppCommand::TabCreate {
-            spec: TabSpec {
-                title: None,
-                command: None,
-                agent: Some("shell".to_string()),
-                cwd: Some(cwd),
-            },
-            activate: true,
-        });
     }
 
     pub fn handle_project_click(&mut self, token: &str) -> bool {
@@ -1468,6 +1481,9 @@ impl App {
             }
             _ => {}
         }
+        if self.run_in_shell(scope, id, &action) {
+            return;
+        }
         let owning_tab = self.active;
         match self.prepare_action(owning_tab, action) {
             Ok(crate::app::PreparedAction::Done(_)) => {}
@@ -1528,6 +1544,9 @@ impl App {
         cwd: Option<&str>,
         mut button: ToolbarButton,
     ) -> Result<Value, konsol_core::CommandError> {
+        for line in &mut button.icon {
+            *line = konsol_core::resolve_toolbar_icon(line).to_string();
+        }
         button.validate().map_err(konsol_core::CommandError::new)?;
         button
             .action

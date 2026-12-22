@@ -2,8 +2,8 @@
 //! returns the [`UiHits`] needed for interaction.
 
 use konsol_core::{
-    AgentColor, Side, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry, TranscriptKind,
-    parse_hex_rgb,
+    AgentColor, Side, TOOLBAR_ICONS, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry,
+    TranscriptKind, parse_hex_rgb, resolve_toolbar_icon,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -17,6 +17,7 @@ use crate::panel_lines::render_panel;
 use crate::terminal as term_view;
 use crate::text::{ellipsize, plain_line, str_width, wrap_plain};
 use crate::theme::Theme;
+use crate::transcript::Row;
 
 fn agent_color_rgb(color: AgentColor) -> Option<Color> {
     color.rgb().map(|(r, g, b)| Color::Rgb(r, g, b))
@@ -318,7 +319,19 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
         };
         let head = Line::from(vec![
             Span::styled(format!(" {} ", i + 1), num_style),
-            Span::styled("● ", Style::new().fg(dot_color)),
+            match tab.attention {
+                Some(tone) => Span::styled(
+                    "! ",
+                    Style::new()
+                        .fg(if tab.active {
+                            theme.terminal_bg
+                        } else {
+                            theme.tone(tone)
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                None => Span::styled("● ", Style::new().fg(dot_color)),
+            },
             Span::styled(title, title_style),
             Span::styled(" ", Style::default()),
         ]);
@@ -454,12 +467,20 @@ fn render_center(
 
     hits.center_inner = Some(inner);
     if let Some(proj) = &center.project {
-        render_project_screen(frame, inner, proj, &mut hits.center_hits, theme);
+        hits.center_scroll =
+            render_project_screen(frame, inner, proj, &mut hits.center_hits, theme);
     } else if let Some(orch) = &center.orchestration {
-        render_orchestration_screen(frame, inner, orch, &mut hits.center_hits, theme);
+        hits.center_scroll =
+            render_orchestration_screen(frame, inner, orch, &mut hits.center_hits, theme);
     } else if let Some(handle) = center.handle {
         handle.resize(inner.height, inner.width);
         term_view::render_terminal(frame.buffer_mut(), inner, handle, theme);
+        let (len, offset) = handle.with_screen(|s| (s.scrollback_len(), s.scrollback()));
+        hits.center_scroll = Some(ScrollArea {
+            rect: inner,
+            top: len.saturating_sub(offset),
+            max_top: len,
+        });
         if center.focused {
             let (pos, hidden) = handle.with_screen(|s| (s.cursor_position(), s.hide_cursor()));
             if !hidden {
@@ -469,7 +490,13 @@ fn render_center(
             }
         }
     } else if let Some(view) = &center.transcript {
-        render_acp_transcript(frame, inner, view, center.focused, theme);
+        hits.center_scroll = Some(render_acp_transcript(
+            frame,
+            inner,
+            view,
+            center.focused,
+            theme,
+        ));
     } else if let Some(err) = center.error {
         let lines: Vec<Line<'static>> = wrap_plain(err, inner.width as usize)
             .into_iter()
@@ -499,10 +526,20 @@ fn render_center(
     for row in 0..inner.height {
         let y = inner.y + row;
         let mut s = String::with_capacity(inner.width as usize);
+        let mut skip = 0;
         for col in 0..inner.width {
             let x = inner.x + col;
+            if skip > 0 {
+                // Trailing cell of a wide glyph.
+                skip -= 1;
+                continue;
+            }
             if let Some(cell) = buf.cell((x, y)) {
-                s.push_str(cell.symbol());
+                let symbol = cell.symbol();
+                s.push_str(symbol);
+                if symbol.len() > 1 {
+                    skip = str_width(symbol).saturating_sub(1);
+                }
             } else {
                 s.push(' ');
             }
@@ -517,12 +554,24 @@ fn render_center(
             .bg(theme.selection_bg)
             .fg(theme.selection_fg)
             .add_modifier(Modifier::BOLD);
-        for y in sr.max(inner.y)..=er.min(inner.bottom().saturating_sub(1)) {
-            let x_start = if y == sr { sc.max(inner.x) } else { inner.x };
-            let x_end = if y == er {
-                ec.min(inner.right().saturating_sub(1))
+        let (top, visible_h) = match hits.center_scroll {
+            Some(area) if !sel.fixed => (area.top, area.rect.height),
+            _ => (0, inner.height),
+        };
+        let last_x = inner.right().saturating_sub(1);
+        for row in sr.max(top)..=er {
+            let Some(y) = u16::try_from(row - top)
+                .ok()
+                .filter(|dy| *dy < visible_h)
+                .map(|dy| inner.y + dy)
+            else {
+                break;
+            };
+            let x_start = if row == sr { inner.x + sc } else { inner.x };
+            let x_end = if row == er {
+                (inner.x + ec).min(last_x)
             } else {
-                inner.right().saturating_sub(1)
+                last_x
             };
             for x in x_start..=x_end {
                 if let Some(cell) = buf.cell_mut((x, y)) {
@@ -890,11 +939,11 @@ fn render_project_screen(
     proj: &ProjectView<'_>,
     center_hits: &mut Vec<(Rect, String)>,
     theme: &Theme,
-) {
+) -> Option<ScrollArea> {
     let buf = frame.buffer_mut();
     buf.set_style(area, Style::new().bg(theme.terminal_bg).fg(theme.text));
     if area.width < 24 || area.height < 6 {
-        return;
+        return None;
     }
     let pad_x = area.x + 2;
     let content_w = (area.width as usize).saturating_sub(4).max(20);
@@ -1218,6 +1267,33 @@ fn render_project_screen(
             content_w as u16,
         );
     }
+    Some(ScrollArea {
+        rect: Rect::new(area.x, area.y, area.width, view_h as u16),
+        top: scroll,
+        max_top: max_scroll,
+    })
+}
+
+impl crate::Transcript {
+    /// The text as drawn in a pane of `area_width`, one string per row.
+    pub fn text_rows(&self, area_width: u16) -> Vec<String> {
+        let (width, body_w) = transcript_widths(area_width);
+        let theme = Theme::default();
+        self.rows(body_w, 0, self.height(body_w))
+            .into_iter()
+            .map(|row| match row {
+                Row::Header(entry) => transcript_header(entry, width, &theme).to_string(),
+                Row::Body(_, body, i) => format!("    {}", body[i]),
+                Row::Blank => String::new(),
+            })
+            .collect()
+    }
+}
+
+/// Width of the transcript and of the text in it.
+fn transcript_widths(area_width: u16) -> (usize, usize) {
+    let width = area_width.saturating_sub(2).max(8) as usize;
+    (width, width.saturating_sub(4).max(8))
 }
 
 fn render_acp_transcript(
@@ -1226,11 +1302,11 @@ fn render_acp_transcript(
     view: &AcpTranscriptView<'_>,
     focused: bool,
     theme: &Theme,
-) {
+) -> ScrollArea {
     let input_h: u16 = if area.height >= 4 { 2 } else { 0 };
     let body_h = area.height.saturating_sub(input_h);
     let body_rect = Rect::new(area.x, area.y, area.width, body_h);
-    let width = area.width.saturating_sub(2).max(8) as usize;
+    let (width, body_w) = transcript_widths(area.width);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(sid) = view.session_id {
@@ -1260,18 +1336,28 @@ fn render_acp_transcript(
             "  Waiting for ACP agent output… (type below and press Enter to send a prompt)",
             Style::new().fg(theme.muted),
         ));
-    } else {
-        for entry in view.entries {
-            push_transcript_entry(&mut lines, entry, width, theme);
-        }
     }
 
-    let total = lines.len();
+    let intro = lines.len();
+    let total = intro + view.entries.height(body_w);
     let visible_h = body_h as usize;
     let max_offset = total.saturating_sub(visible_h);
-    let scroll_from_bottom = view.scroll.min(max_offset);
-    let skip = max_offset.saturating_sub(scroll_from_bottom);
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(skip).take(visible_h).collect();
+    let skip = match view.pinned_top {
+        Some(top) => top.min(max_offset),
+        None => max_offset.saturating_sub(view.scroll),
+    };
+    let mut visible: Vec<Line<'static>> = lines.into_iter().skip(skip).take(visible_h).collect();
+    let rest = visible_h - visible.len();
+    for row in view.entries.rows(body_w, skip.saturating_sub(intro), rest) {
+        visible.push(match row {
+            Row::Header(entry) => transcript_header(entry, width, theme),
+            Row::Body(entry, body, i) => plain_line(
+                format!("    {}", body[i]),
+                transcript_body_style(entry, theme),
+            ),
+            Row::Blank => Line::default(),
+        });
+    }
     frame.render_widget(
         Paragraph::new(Text::from(visible))
             .style(Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg)),
@@ -1346,14 +1432,14 @@ fn render_acp_transcript(
             frame.set_cursor_position(Position::new(cx, prompt_y));
         }
     }
+    ScrollArea {
+        rect: body_rect,
+        top: skip,
+        max_top: max_offset,
+    }
 }
 
-fn push_transcript_entry(
-    out: &mut Vec<Line<'static>>,
-    entry: &TranscriptEntry,
-    width: usize,
-    theme: &Theme,
-) {
+fn transcript_header(entry: &TranscriptEntry, width: usize, theme: &Theme) -> Line<'static> {
     let (badge, color) = match entry.kind {
         TranscriptKind::Prompt => ("▸ Prompt", theme.accent),
         TranscriptKind::Thought => ("· Thought", theme.dim),
@@ -1380,23 +1466,18 @@ fn push_transcript_entry(
             Style::new().fg(theme.tone(entry.tone)),
         ));
     }
-    out.push(Line::from(header));
+    Line::from(header)
+}
 
-    let body_w = width.saturating_sub(4).max(8);
-    if !entry.text.trim().is_empty() {
-        let style = match entry.kind {
-            TranscriptKind::Message => Style::new().fg(theme.terminal_fg),
-            TranscriptKind::Thought => Style::new().fg(theme.dim).add_modifier(Modifier::ITALIC),
-            TranscriptKind::Error => Style::new().fg(theme.danger),
-            TranscriptKind::Permission => Style::new().fg(theme.warning),
-            TranscriptKind::Prompt => Style::new().fg(theme.bright),
-            _ => Style::new().fg(theme.text),
-        };
-        for line in wrap_plain(&entry.text, body_w) {
-            out.push(plain_line(format!("    {line}"), style));
-        }
+fn transcript_body_style(entry: &TranscriptEntry, theme: &Theme) -> Style {
+    match entry.kind {
+        TranscriptKind::Message => Style::new().fg(theme.terminal_fg),
+        TranscriptKind::Thought => Style::new().fg(theme.dim).add_modifier(Modifier::ITALIC),
+        TranscriptKind::Error => Style::new().fg(theme.danger),
+        TranscriptKind::Permission => Style::new().fg(theme.warning),
+        TranscriptKind::Prompt => Style::new().fg(theme.bright),
+        _ => Style::new().fg(theme.text),
     }
-    out.push(Line::default());
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1473,9 +1554,9 @@ fn render_orchestration_screen(
     orch: &OrchestrationView<'_>,
     center_hits: &mut Vec<(Rect, String)>,
     theme: &Theme,
-) {
+) -> Option<ScrollArea> {
     if area.width < 12 || area.height < 6 {
-        return;
+        return None;
     }
     let buf = frame.buffer_mut();
     let pad_x = area.x + 1;
@@ -1765,8 +1846,14 @@ fn render_orchestration_screen(
     rows.push((rule_spans, None));
 
     if cm_active {
-        render_orchestration_comms_tab(buf, area, orch, rows, center_hits, theme);
-        return;
+        return Some(render_orchestration_comms_tab(
+            buf,
+            area,
+            orch,
+            rows,
+            center_hits,
+            theme,
+        ));
     }
 
     // Compact status strip with quick actions for a finished/stopped/failed run.
@@ -2422,6 +2509,29 @@ fn render_orchestration_screen(
             content_w as u16,
         );
     }
+    Some(ScrollArea {
+        rect: Rect::new(area.x, area.y, area.width, view_h as u16),
+        top: scroll,
+        max_top: max_scroll,
+    })
+}
+
+/// Buttons of the folder picker with their click tokens. "Choose" names the
+/// folder it takes: the open one, not the highlighted row.
+fn folder_picker_buttons(current_dir: &str) -> [(String, &'static str); 4] {
+    let name = match current_dir.trim_end_matches('/').rsplit('/').next() {
+        Some(name) if !name.is_empty() => name,
+        _ => "/",
+    };
+    [
+        (" Open ↵ ".into(), "@fp:go"),
+        (
+            format!(" ✓ Choose \"{}\" ", ellipsize(name, 22)),
+            "@fp:choose",
+        ),
+        (" + New Folder ".into(), "@fp:mkdir"),
+        (" Cancel ".into(), "@fp:cancel"),
+    ]
 }
 
 /// Clean Agent Communication UI rendered when the Orchestration's `Comms` tab is
@@ -2434,7 +2544,7 @@ fn render_orchestration_comms_tab(
     mut rows: Vec<(Vec<HitSpan>, Option<String>)>,
     center_hits: &mut Vec<(Rect, String)>,
     theme: &Theme,
-) {
+) -> ScrollArea {
     let pad_x = area.x + 1;
     let content_w = area.width.saturating_sub(2) as usize;
     let composer_h: u16 = if area.height >= 10 { 3 } else { 0 };
@@ -2793,6 +2903,11 @@ fn render_orchestration_comms_tab(
 
     let max_scroll = rows.len().saturating_sub(feed_h);
     let start_row = max_scroll.saturating_sub(orch.scroll.min(max_scroll));
+    let scroll_area = ScrollArea {
+        rect: Rect::new(area.x, area.y, area.width, feed_h as u16),
+        top: start_row,
+        max_top: max_scroll,
+    };
     let right = area.right().saturating_sub(1);
     for (vi, (spans, fallback_hit)) in rows.into_iter().skip(start_row).take(feed_h).enumerate() {
         let y = area.y + vi as u16;
@@ -2825,14 +2940,41 @@ fn render_orchestration_comms_tab(
         let top_y = area.y + feed_h as u16;
         let input_y = top_y + 1;
         let bot_y = top_y + 2;
+        // Writing to everyone looks different from writing to one agent.
+        let to_all = orch.comms_target == 0;
+        let target_color = if to_all { theme.purple } else { theme.accent };
         let border_color = if orch.comms_composing {
-            theme.accent
+            target_color
         } else {
             theme.border
         };
         let box_inner = content_w.saturating_sub(2);
         let title_label = format!(" To: {} (Tab to cycle) ", orch.comms_target_label);
-        let title_shown = ellipsize(&title_label, box_inner.saturating_sub(3));
+        // Lead / All switch at the right end of the top border.
+        let switch: Vec<(String, usize, bool, Color)> = match orch.comms_lead {
+            Some(lead) if box_inner >= 48 => vec![
+                (
+                    " ★ Lead ".into(),
+                    lead,
+                    orch.comms_target == lead,
+                    theme.accent,
+                ),
+                (
+                    format!(" All ({}) ", orch.comms_agents.len()),
+                    0,
+                    to_all,
+                    theme.purple,
+                ),
+            ],
+            _ => Vec::new(),
+        };
+        // One space on both sides of and between the options, one rule after.
+        let switch_w = if switch.is_empty() {
+            0
+        } else {
+            switch.iter().map(|s| str_width(&s.0) + 1).sum::<usize>() + 2
+        };
+        let title_shown = ellipsize(&title_label, box_inner.saturating_sub(3 + switch_w));
         let title_w = str_width(&title_shown);
         let rem_rule = box_inner.saturating_sub(1 + title_w);
         let top_line = Line::from(vec![
@@ -2841,7 +2983,7 @@ fn render_orchestration_comms_tab(
                 title_shown,
                 Style::new()
                     .fg(if orch.comms_composing {
-                        theme.accent
+                        target_color
                     } else {
                         theme.muted
                     })
@@ -2857,6 +2999,29 @@ fn render_orchestration_comms_tab(
             Rect::new(pad_x + 2, top_y, title_w.min(content_w) as u16, 1),
             "@orch:comms:target".into(),
         ));
+        if !switch.is_empty() {
+            let mut x = pad_x + (1 + box_inner - switch_w) as u16;
+            buf.set_string(x, top_y, " ", Style::default());
+            x += 1;
+            for (label, target, active, color) in &switch {
+                let w = str_width(label) as u16;
+                let style = if *active {
+                    Style::new()
+                        .bg(*color)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().bg(theme.surface_alt).fg(theme.muted)
+                };
+                buf.set_string(x, top_y, label, style);
+                buf.set_string(x + w, top_y, " ", Style::default());
+                center_hits.push((
+                    Rect::new(x, top_y, w, 1),
+                    format!("@orch:comms:target:{target}"),
+                ));
+                x += w + 1;
+            }
+        }
         buf.set_line(
             pad_x,
             bot_y,
@@ -2890,7 +3055,7 @@ fn render_orchestration_comms_tab(
             let max_chars = input_max_w.saturating_sub(3) as usize;
             let mut spans = vec![Span::styled(
                 " > ",
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::new().fg(target_color).add_modifier(Modifier::BOLD),
             )];
             spans.extend(input_spans(
                 orch.comms_input,
@@ -2905,7 +3070,13 @@ fn render_orchestration_comms_tab(
             Line::from(vec![
                 Span::styled(" > ", Style::new().fg(theme.muted)),
                 Span::styled(
-                    "Press 'i' or click to message the team…",
+                    if to_all {
+                        "Press 'i' or click to message everyone…".to_string()
+                    } else if orch.comms_lead == Some(orch.comms_target) {
+                        "Press 'i' or click to message the lead agent…".to_string()
+                    } else {
+                        format!("Press 'i' or click to message {}…", orch.comms_target_label)
+                    },
                     Style::new().fg(theme.dim),
                 ),
             ])
@@ -2945,6 +3116,7 @@ fn render_orchestration_comms_tab(
             1,
         );
     }
+    scroll_area
 }
 
 /// Up to 5 wrapped summary lines shown in the Next Goal mode chooser.
@@ -2997,21 +3169,17 @@ fn focus_follow_scroll(
 }
 
 fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
-    if selected < preset_count {
-        (3 + selected) as u16
-    } else {
-        match selected - preset_count {
-            0 => (3 + preset_count) as u16,      // custom hex
-            1 => (3 + preset_count + 1) as u16,  // navigation color
-            2 => (3 + preset_count + 2) as u16,  // general background
-            3 => (3 + preset_count + 3) as u16,  // auto mode
-            4 => (3 + preset_count + 4) as u16,  // system stats
-            5 => (3 + preset_count + 5) as u16,  // usage button
-            6 => (3 + preset_count + 8) as u16,  // MCP toggle
-            7 => (3 + preset_count + 9) as u16,  // MCP port
-            _ => (3 + preset_count + 11) as u16, // plugins
-        }
-    }
+    let row = match selected.saturating_sub(preset_count) {
+        // Colors, auto mode, system stats and usage button.
+        0..=6 => 3 + selected,
+        // Blank line and heading, then MCP toggle and port.
+        7 | 8 => 5 + selected,
+        // Blank line, then plugins.
+        9 => 6 + selected,
+        // Blank line and heading, then one row per switch.
+        _ => 8 + selected,
+    };
+    row as u16
 }
 
 fn task_manager_title_width(avail_width: u16) -> usize {
@@ -3097,6 +3265,66 @@ fn task_manager_layout(view: &TaskManagerView) -> (Vec<TaskManagerEntry>, usize,
     (entries, win_start, win_end)
 }
 
+/// Red, green and blue of any terminal color; the first 16 as in xterm.
+pub(crate) fn color_rgb(color: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
+    let index = match color {
+        Color::Rgb(r, g, b) => return (r, g, b),
+        Color::Reset => return default,
+        Color::Indexed(i) => i,
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::DarkGray => 8,
+        Color::LightRed => 9,
+        Color::LightGreen => 10,
+        Color::LightYellow => 11,
+        Color::LightBlue => 12,
+        Color::LightMagenta => 13,
+        Color::LightCyan => 14,
+        Color::White => 15,
+    };
+    match index {
+        7 => (229, 229, 229),
+        8 => (127, 127, 127),
+        0..=15 => {
+            let on = if index < 8 { 205 } else { 255 };
+            let part = |bit: u8| if index & bit != 0 { on } else { 0 };
+            (part(1), part(2), part(4))
+        }
+        16..=231 => {
+            let part = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+            let i = index - 16;
+            (part(i / 36), part(i / 6 % 6), part(i % 6))
+        }
+        _ => {
+            let gray = 8 + 10 * (index - 232);
+            (gray, gray, gray)
+        }
+    }
+}
+
+/// Lay a dark filter over what is already drawn in `area`.
+fn darken(buf: &mut Buffer, area: Rect, theme: &Theme) {
+    let shade = |color: Color, default: Color| {
+        let (r, g, b) = color_rgb(color, color_rgb(default, (0, 0, 0)));
+        let part = |v: u8| (u16::from(v) * 45 / 100) as u8;
+        Color::Rgb(part(r), part(g), part(b))
+    };
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.fg = shade(cell.fg, theme.text);
+            cell.bg = shade(cell.bg, theme.bg);
+        }
+    }
+}
+
 fn render_overlay(
     frame: &mut Frame,
     overlay: &OverlayModel<'_>,
@@ -3106,6 +3334,18 @@ fn render_overlay(
     area: Rect,
 ) -> Vec<(Rect, String)> {
     let (title, width_pref, body): (&str, u16, Vec<Line<'static>>) = match overlay {
+        OverlayModel::Palette(view) => {
+            let (width, lines) = view.lines(theme);
+            (view.title, width, lines)
+        }
+        OverlayModel::Color(view) => {
+            let (width, lines) = view.lines(theme);
+            ("Choose a color", width, lines)
+        }
+        OverlayModel::Form(view) => {
+            let (width, lines) = view.lines(theme);
+            (view.title, width, lines)
+        }
         OverlayModel::Help => ("Help & keybindings", 72, help_lines(theme, 68)),
         OverlayModel::AgentPicker { selected, items } => {
             let mut lines = Vec::new();
@@ -3594,6 +3834,7 @@ fn render_overlay(
                     "high",
                     "Deep reasoning for complex implementation & debugging",
                 ),
+                ("xhigh", "Extra-deep reasoning, below the maximum"),
                 (
                     "max",
                     "Maximum reasoning budget for hardest architecture tasks",
@@ -3668,6 +3909,14 @@ fn render_overlay(
                     Span::styled(format!("  {preview}"), Style::new().fg(fg)),
                 ]));
             }
+            let is_sel = *selected == AgentColor::ALL.len();
+            let style = if is_sel {
+                Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+            } else {
+                Style::new().fg(theme.info)
+            };
+            let marker = if is_sel { "▸ " } else { "  " };
+            lines.push(plain_line(format!("{marker}+  Pick another color…"), style));
             lines.push(Line::default());
             lines.push(plain_line(
                 format!("Color for {agent_label} · ↑↓/scroll choose · Enter select · Esc cancel"),
@@ -4107,17 +4356,8 @@ fn render_overlay(
             version,
             config_path,
             accent,
-            custom_hex,
-            custom_hex_cursor,
-            editing_hex,
             nav_color,
-            nav_hex,
-            nav_hex_cursor,
-            editing_nav_hex,
             bg_color,
-            bg_hex,
-            bg_hex_cursor,
-            editing_bg_hex,
             mcp_enabled,
             mcp_host,
             mcp_port_input,
@@ -4127,6 +4367,7 @@ fn render_overlay(
             auto_mode,
             show_system_stats,
             show_usage_button,
+            switches,
             selected,
             plugins_installed,
             plugins_total,
@@ -4151,7 +4392,7 @@ fn render_overlay(
                     Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                 ),
             ];
-            let editing_any = *editing_hex || *editing_nav_hex || *editing_bg_hex || *editing_port;
+            let editing_any = *editing_port;
             for (i, &preset) in ThemeAccentPreset::ALL.iter().enumerate() {
                 let is_sel = *selected == i && !editing_any;
                 let is_active = ThemeAccentPreset::parse(accent) == Some(preset);
@@ -4187,128 +4428,43 @@ fn render_overlay(
                 ]));
             }
             let hex_idx = ThemeAccentPreset::ALL.len();
-            let hex_sel = (*selected == hex_idx && !editing_any) || *editing_hex;
-            let hex_marker = if hex_sel { "▸ " } else { "  " };
-            let mut hex_spans = vec![
-                Span::styled(hex_marker, Style::new().fg(theme.accent)),
-                Span::styled(
-                    "Custom Hex: ",
-                    if hex_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_hex {
-                hex_spans.extend(input_spans(
-                    custom_hex,
-                    *custom_hex_cursor,
-                    16,
+            let row = |idx: usize, label: &'static str| {
+                let chosen = *selected == idx && !editing_any;
+                let style = if chosen {
                     Style::new()
                         .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let hex_display = if custom_hex.is_empty() {
-                    "#RRGGBB (press Enter to enter custom hex)".to_string()
+                        .fg(theme.selection_fg)
+                        .add_modifier(Modifier::BOLD)
                 } else {
-                    custom_hex.to_string()
+                    Style::new().fg(theme.muted)
                 };
-                hex_spans.push(Span::styled(hex_display, Style::new().fg(theme.info)));
+                let marker = if chosen { "▸ " } else { "  " };
+                vec![
+                    Span::styled(marker, Style::new().fg(theme.accent)),
+                    Span::styled(label, style),
+                ]
+            };
+            let info = Style::new().fg(theme.info);
+            let custom = parse_hex_rgb(accent).map(|_| *accent);
+            for (offset, label, color) in [
+                (0, "Custom accent: ", custom),
+                (1, "Navigation color: ", Some(*nav_color)),
+                (2, "General background: ", Some(*bg_color)),
+            ] {
+                let mut spans = row(hex_idx + offset, label);
+                if let Some((r, g, b)) = color.and_then(parse_hex_rgb) {
+                    spans.push(Span::styled("██ ", Style::new().fg(Color::Rgb(r, g, b))));
+                }
+                let text = color.map_or("Enter to pick a color".to_string(), |c| {
+                    format!("{c}  (Enter to pick)")
+                });
+                spans.push(Span::styled(text, info));
+                lines.push(Line::from(spans));
             }
-            lines.push(Line::from(hex_spans));
-            let nav_idx = hex_idx + 1;
-            let nav_sel = (*selected == nav_idx && !editing_any) || *editing_nav_hex;
-            let mut nav_spans = vec![
-                Span::styled(
-                    if nav_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "Navigation color: ",
-                    if nav_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_nav_hex {
-                nav_spans.extend(input_spans(
-                    nav_hex,
-                    *nav_hex_cursor,
-                    16,
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let swatch = parse_hex_rgb(nav_color)
-                    .map(|(r, g, b)| Color::Rgb(r, g, b))
-                    .unwrap_or(theme.surface);
-                nav_spans.push(Span::styled("██ ", Style::new().fg(swatch)));
-                nav_spans.push(Span::styled(
-                    format!("{nav_color}  (Enter to edit)"),
-                    Style::new().fg(theme.info),
-                ));
-            }
-            lines.push(Line::from(nav_spans));
-            let bg_idx = hex_idx + 2;
-            let bg_sel = (*selected == bg_idx && !editing_any) || *editing_bg_hex;
-            let mut bg_spans = vec![
-                Span::styled(
-                    if bg_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "General background: ",
-                    if bg_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_bg_hex {
-                bg_spans.extend(input_spans(
-                    bg_hex,
-                    *bg_hex_cursor,
-                    16,
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let swatch = parse_hex_rgb(bg_color)
-                    .map(|(r, g, b)| Color::Rgb(r, g, b))
-                    .unwrap_or(theme.bg);
-                bg_spans.push(Span::styled("██ ", Style::new().fg(swatch)));
-                bg_spans.push(Span::styled(
-                    format!("{bg_color}  (Enter to edit)"),
-                    Style::new().fg(theme.info),
-                ));
-            }
-            lines.push(Line::from(bg_spans));
-            let auto_idx = hex_idx + 3;
+            let mut spans = row(hex_idx + 3, "Reset theme: ");
+            spans.push(Span::styled("back to the original colors", info));
+            lines.push(Line::from(spans));
+            let auto_idx = hex_idx + 4;
             let auto_sel = *selected == auto_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4416,7 +4572,7 @@ fn render_overlay(
                 Span::styled(srv_dot, Style::new().fg(srv_color)),
                 Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
             ]));
-            let mcp_toggle_idx = hex_idx + 6;
+            let mcp_toggle_idx = hex_idx + 7;
             let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4447,7 +4603,7 @@ fn render_overlay(
                     }),
                 ),
             ]));
-            let mcp_port_idx = hex_idx + 7;
+            let mcp_port_idx = hex_idx + 8;
             let mcp_port_sel = (*selected == mcp_port_idx && !editing_any) || *editing_port;
             let mut port_spans = vec![
                 Span::styled(
@@ -4486,7 +4642,7 @@ fn render_overlay(
             }
             lines.push(Line::from(port_spans));
             lines.push(Line::default());
-            let plug_idx = hex_idx + 8;
+            let plug_idx = hex_idx + 9;
             let plug_sel = *selected == plug_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4508,6 +4664,36 @@ fn render_overlay(
                     },
                 ),
             ]));
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "Agents & worktrees",
+                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+            ));
+            for (i, (label, on, text)) in switches.iter().enumerate() {
+                let sel = *selected == plug_idx + 1 + i && !editing_any;
+                let label_style = if sel {
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.selection_fg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.muted)
+                };
+                let (mark, color) = if *on {
+                    ("[x] ON  — ", theme.success)
+                } else {
+                    ("[ ] OFF — ", theme.warning)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(if sel { "▸ " } else { "  " }, Style::new().fg(theme.accent)),
+                    Span::styled(format!("{label}:"), label_style),
+                    Span::raw(" ".repeat(17usize.saturating_sub(str_width(label)))),
+                    Span::styled(
+                        format!("{mark}{text}"),
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
             if let Some(err) = error {
                 lines.push(plain_line(
                     format!("✗ {err}"),
@@ -4637,39 +4823,28 @@ fn render_overlay(
                     }
                 }
                 lines.push(Line::default());
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "   Go   ",
-                        Style::new()
-                            .bg(theme.surface_alt)
-                            .fg(theme.info)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        " Choose ",
-                        Style::new()
-                            .bg(theme.accent)
-                            .fg(theme.terminal_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        " + New Folder ",
-                        Style::new()
-                            .bg(theme.surface_alt)
-                            .fg(theme.success)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        " Cancel ",
-                        Style::new().bg(theme.surface_alt).fg(theme.muted),
-                    ),
-                ]));
+                let button = Style::new().bg(theme.surface_alt);
+                let styles = [
+                    // Enter opens the highlighted folder, so this one is filled.
+                    Style::new()
+                        .bg(theme.accent)
+                        .fg(theme.terminal_bg)
+                        .add_modifier(Modifier::BOLD),
+                    button.fg(theme.success).add_modifier(Modifier::BOLD),
+                    button.fg(theme.info),
+                    button.fg(theme.muted),
+                ];
+                let mut spans = Vec::new();
+                for ((label, _), style) in
+                    folder_picker_buttons(current_dir).into_iter().zip(styles)
+                {
+                    spans.push(Span::styled(label, style));
+                    spans.push(Span::raw("  "));
+                }
+                lines.push(Line::from(spans));
                 lines.push(plain_line(
                     format!(
-                        "Tab or /: edit path · ↑↓/scroll select · Enter/→ Go · c/Space Choose · n New Folder · . hidden({}) · Esc",
+                        "↑↓ select · Enter/→ open · ← back · Tab edit path · . hidden({}) · Esc",
                         if *show_hidden { "on" } else { "off" }
                     ),
                     Style::new().fg(theme.dim),
@@ -5478,7 +5653,7 @@ fn render_overlay(
                 },
                 Line::default(),
                 plain_line(
-                    "Icon (optional: single glyph e.g. ▶, or 2 TUI lines separated by | e.g. ╭▶╮|╰─╯):",
+                    "Icon (optional: pick below, or type a name, glyph, emoji or 2 art lines like ╭▶╮|╰─╯):",
                     field_lbl(2),
                 ),
                 if *active_field == 2 {
@@ -5486,6 +5661,8 @@ fn render_overlay(
                 } else {
                     plain_line(format!("  {icon_input}"), Style::new().fg(theme.text))
                 },
+                icon_palette_row(0, icon_input, theme),
+                icon_palette_row(1, icon_input, theme),
                 Line::default(),
                 plain_line(
                     "Command to run (executes in project workspace):",
@@ -5547,7 +5724,7 @@ fn render_overlay(
                 ),
             ]));
             lines.push(plain_line(
-                "Tab / ↑↓ switch field · Space cycle Scope/Tone/Icon-only · Enter save · Esc cancel",
+                "Tab / ↑↓ field · Ctrl+←→ or click: icon · Space cycle/toggle · Enter save · Esc cancel",
                 Style::new().fg(theme.dim),
             ));
             let title = if *is_edit {
@@ -5633,6 +5810,12 @@ fn render_overlay(
         w,
         h,
     );
+    // The color picker shows its color on the screen behind it.
+    if !matches!(overlay, OverlayModel::Color(_)) {
+        // The last row tells the keys of the dialog.
+        let behind = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        darken(frame.buffer_mut(), behind, theme);
+    }
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -5742,6 +5925,9 @@ fn render_overlay(
     );
     // Rows of the agent pickers and ConfirmQuit buttons are clickable.
     match overlay {
+        OverlayModel::Palette(view) => overlay_hits = view.hits(padded),
+        OverlayModel::Color(view) => overlay_hits = view.hits(padded),
+        OverlayModel::Form(view) => overlay_hits = view.hits(padded),
         OverlayModel::AgentPicker { items, .. } => {
             for i in 0..items.len() {
                 let row = i as u16;
@@ -5827,7 +6013,7 @@ fn render_overlay(
             }
         }
         OverlayModel::OrchColorPicker { .. } => {
-            for i in 0..AgentColor::ALL.len() {
+            for i in 0..=AgentColor::ALL.len() {
                 let row = i as u16;
                 if row < padded.height {
                     overlay_hits.push((
@@ -5962,7 +6148,7 @@ fn render_overlay(
                 }
             }
         }
-        OverlayModel::Settings { .. } => {
+        OverlayModel::Settings { switches, .. } => {
             let visible_y = |row: u16| -> Option<u16> {
                 row.checked_sub(scroll_y)
                     .filter(|r| *r < padded.height)
@@ -5998,52 +6184,65 @@ fn render_overlay(
                     "@settings:bg-color".into(),
                 ));
             }
-            // hex_row +3 Auto, +4 System stats, +5 Usage button, +6 blank,
-            // +7 MCP header, +8 toggle, +9 port, +10 blank, +11 plugins.
-            let auto_row = hex_row + 3;
+            if let Some(y) = visible_y(hex_row + 3) {
+                let row = Rect::new(padded.x, y, padded.width, 1);
+                overlay_hits.push((row, "@settings:reset-theme".into()));
+            }
+            // hex_row +4 Auto, +5 System stats, +6 Usage button, +7 blank,
+            // +8 MCP header, +9 toggle, +10 port, +11 blank, +12 plugins.
+            let auto_row = hex_row + 4;
             if let Some(y) = visible_y(auto_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:auto-mode".into(),
                 ));
             }
-            let system_row = hex_row + 4;
+            let system_row = hex_row + 5;
             if let Some(y) = visible_y(system_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:system-stats".into(),
                 ));
             }
-            let usage_row = hex_row + 5;
+            let usage_row = hex_row + 6;
             if let Some(y) = visible_y(usage_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:usage-button".into(),
                 ));
             }
-            let mcp_toggle_row = hex_row + 8;
+            let mcp_toggle_row = hex_row + 9;
             if let Some(y) = visible_y(mcp_toggle_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
-            let mcp_port_row = hex_row + 9;
+            let mcp_port_row = hex_row + 10;
             if let Some(y) = visible_y(mcp_port_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
-            let plug_row = hex_row + 11;
+            let plug_row = hex_row + 12;
             if let Some(y) = visible_y(plug_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:plugins".into(),
                 ));
             }
+            for i in 0..switches.len() {
+                if let Some(y) = visible_y(plug_row + 3 + i as u16) {
+                    overlay_hits.push((
+                        Rect::new(padded.x, y, padded.width, 1),
+                        format!("@settings:feature:{i}"),
+                    ));
+                }
+            }
         }
         OverlayModel::FolderPicker {
+            current_dir,
             entries,
             selected,
             creating_folder: false,
@@ -6082,20 +6281,12 @@ fn render_overlay(
             let err_rows = error.map(|e| 1 + wrap_plain(e, 72).len()).unwrap_or(0);
             let btn_row = (2 + shown_rows + err_rows + 1) as u16;
             if btn_row < padded.height {
-                let x0 = padded.x;
-                overlay_hits.push((Rect::new(x0, padded.y + btn_row, 8, 1), "@fp:go".into()));
-                overlay_hits.push((
-                    Rect::new(x0 + 10, padded.y + btn_row, 8, 1),
-                    "@fp:choose".into(),
-                ));
-                overlay_hits.push((
-                    Rect::new(x0 + 20, padded.y + btn_row, 14, 1),
-                    "@fp:mkdir".into(),
-                ));
-                overlay_hits.push((
-                    Rect::new(x0 + 36, padded.y + btn_row, 8, 1),
-                    "@fp:cancel".into(),
-                ));
+                let mut x = padded.x;
+                for (label, token) in folder_picker_buttons(current_dir) {
+                    let w = str_width(&label) as u16;
+                    overlay_hits.push((Rect::new(x, padded.y + btn_row, w, 1), token.into()));
+                    x += w + 2;
+                }
             }
         }
         OverlayModel::ProjectsList {
@@ -6268,7 +6459,17 @@ fn render_overlay(
         }
         OverlayModel::ToolbarEditor { error, .. } => {
             let err_rows = usize::from(error.is_some());
-            let btn_row = (14 + err_rows) as u16;
+            for (i, (name, _)) in TOOLBAR_ICONS.iter().enumerate() {
+                let x = (i % ICONS_PER_ROW * ICON_CELL_W) as u16;
+                let y = 7 + (i / ICONS_PER_ROW) as u16;
+                if y < padded.height && x + ICON_CELL_W as u16 <= padded.width {
+                    overlay_hits.push((
+                        Rect::new(padded.x + x, padded.y + y, ICON_CELL_W as u16, 1),
+                        format!("@tbed:icon:{name}"),
+                    ));
+                }
+            }
+            let btn_row = (16 + err_rows) as u16;
             if btn_row < padded.height {
                 overlay_hits.push((
                     Rect::new(padded.x, padded.y + btn_row, 8, 1),
@@ -6285,10 +6486,34 @@ fn render_overlay(
     overlay_hits
 }
 
+const ICONS_PER_ROW: usize = 19;
+const ICON_CELL_W: usize = 4;
+
+/// One row of the predefined icons in the Action Ribbon button editor.
+fn icon_palette_row(row: usize, current: &str, theme: &Theme) -> Line<'static> {
+    let current = resolve_toolbar_icon(current).trim();
+    let cells = TOOLBAR_ICONS
+        .iter()
+        .skip(row * ICONS_PER_ROW)
+        .take(ICONS_PER_ROW)
+        .map(|(_, glyph)| {
+            let style = if *glyph == current {
+                Style::new()
+                    .bg(theme.accent)
+                    .fg(theme.terminal_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(theme.text)
+            };
+            Span::styled(crate::text::fit(&format!(" {glyph}"), ICON_CELL_W), style)
+        });
+    Line::from(cells.collect::<Vec<_>>())
+}
+
 /// Spans rendering a single-line text value with an inline block cursor at
 /// `cursor` (character index). The visible window scrolls horizontally to keep
 /// the cursor in view; `max_chars` bounds the display width.
-fn input_spans(
+pub(crate) fn input_spans(
     value: &str,
     cursor: usize,
     max_chars: usize,
@@ -6349,7 +6574,7 @@ fn input_spans(
     spans
 }
 
-fn input_cursor_style(theme: &Theme) -> Style {
+pub(crate) fn input_cursor_style(theme: &Theme) -> Style {
     Style::new()
         .bg(theme.accent)
         .fg(theme.terminal_bg)
@@ -6549,6 +6774,24 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "Orchestration",
             "N queue next goal · G start next (Fresh+Summary / Keep Lead) · buttons also clickable",
         ),
+        ("AGENTS", ""),
+        (
+            "Ctrl+B  f",
+            "Search tabs, tasks, past conversations and commands",
+        ),
+        ("Ctrl+B  /  /  k", "Search this tab / list its links"),
+        ("Ctrl+click", "Open the link under the mouse"),
+        (
+            "Ctrl+B  i  /  W",
+            "Prompts that wait for a busy agent / clean up worktrees",
+        ),
+        ("Ctrl+B  w", "Go to the next agent that waits for you"),
+        ("Ctrl+B  u", "Undo a turn: put the files back as they were"),
+        (
+            "Ctrl+B  g / s",
+            "GitHub pull requests and issues / scheduled tasks",
+        ),
+        ("Ctrl+B  e", "Agent profiles (second account) and fallback"),
         ("SIDEBARS", ""),
         ("↑↓ or j k · Enter", "Select and open a tab, task or action"),
         (
@@ -6615,7 +6858,7 @@ mod tests {
     #[test]
     fn renders_acp_transcript_and_prompt_input() {
         let theme = Theme::dark();
-        let entries = vec![
+        let entries = crate::Transcript::from(vec![
             TranscriptEntry {
                 at: "10:00:00".into(),
                 kind: TranscriptKind::Prompt,
@@ -6643,7 +6886,7 @@ mod tests {
                 status: None,
                 call_id: None,
             },
-        ];
+        ]);
         let model = ScreenModel {
             theme: &theme,
             brand: "konsol",
@@ -6652,6 +6895,7 @@ mod tests {
                 title: "API",
                 alive: true,
                 active: true,
+                attention: None,
             }],
             active_tab: 0,
             toolbar: ToolbarView::default(),
@@ -6662,6 +6906,7 @@ mod tests {
                 program: "opencode [acp]",
                 handle: None,
                 transcript: Some(AcpTranscriptView {
+                    pinned_top: None,
                     entries: &entries,
                     scroll: 0,
                     input: "add tests",
@@ -6722,5 +6967,159 @@ mod tests {
             "missing tool:\n{screen}"
         );
         assert!(screen.contains("add tests"), "missing input box:\n{screen}");
+    }
+
+    /// The straightforward layout of the whole transcript that the cached one
+    /// must match exactly.
+    fn reference_lines(
+        entries: &[TranscriptEntry],
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        for entry in entries {
+            out.push(transcript_header(entry, width, theme));
+            if !entry.text.trim().is_empty() {
+                for line in wrap_plain(&entry.text, width.saturating_sub(4).max(8)) {
+                    out.push(plain_line(
+                        format!("    {line}"),
+                        transcript_body_style(entry, theme),
+                    ));
+                }
+            }
+            out.push(Line::default());
+        }
+        out
+    }
+
+    #[test]
+    fn cached_transcript_matches_full_layout() {
+        let theme = Theme::dark();
+        // Small deterministic generator (xorshift).
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let words = [
+            "lorem",
+            "a",
+            "世界",
+            "🚀",
+            "⚙️",
+            "x\ty",
+            "\n",
+            "\n\n",
+            "verylongwordwithoutanybreaks",
+            " ",
+        ];
+        let kinds = [
+            TranscriptKind::Prompt,
+            TranscriptKind::Thought,
+            TranscriptKind::Message,
+            TranscriptKind::ToolCall,
+            TranscriptKind::Error,
+        ];
+        let mut transcript = crate::Transcript::default();
+        let (mut width, mut height) = (80u16, 24u16);
+        for step in 0..3000 {
+            // Start over regularly: laying out everything for the comparison is slow.
+            if step % 150 == 0 {
+                transcript = crate::Transcript::default();
+            }
+            let text: String = (0..rnd(40))
+                .map(|_| format!("{} ", words[rnd(words.len())]))
+                .collect();
+            match rnd(12) {
+                0..=3 => transcript.push(TranscriptEntry {
+                    at: "10:00".into(),
+                    kind: kinds[rnd(kinds.len())],
+                    title: (rnd(2) == 0).then(|| "Some title".repeat(rnd(12))),
+                    text,
+                    tone: Tone::Info,
+                    status: None,
+                    call_id: Some(rnd(50).to_string()),
+                }),
+                4..=6 => {
+                    if let Some(last) = transcript.last_mut() {
+                        last.text.push_str(&text);
+                    }
+                }
+                7 => {
+                    let id = rnd(50).to_string();
+                    if let Some(e) = transcript.find_last_mut(|e| e.call_id.as_deref() == Some(&id))
+                    {
+                        e.text = text;
+                        e.status = Some("completed".into());
+                    }
+                }
+                8 if rnd(20) == 0 => transcript.drop_oldest(rnd(30)),
+                9 if rnd(6) == 0 => {
+                    width = 12 + rnd(110) as u16;
+                    height = 1 + rnd(40) as u16;
+                }
+                _ => {}
+            }
+            let area = Rect::new(0, 0, width, height);
+            let wrap_w = width.saturating_sub(2).max(8) as usize;
+            let mut all = Vec::new();
+            let session = (step % 3 == 0).then_some("s-1");
+            if let Some(sid) = session {
+                all.push(Line::from(vec![
+                    Span::styled(
+                        "  ACP ",
+                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("session {sid}"), Style::new().fg(theme.dim)),
+                ]));
+                all.push(Line::default());
+            }
+            if transcript.is_empty() {
+                continue;
+            }
+            all.extend(reference_lines(&transcript, wrap_w, &theme));
+            let body_h = height.saturating_sub(if height >= 4 { 2 } else { 0 });
+            let max = all.len().saturating_sub(body_h as usize);
+            let scroll = [0, rnd(10), rnd(all.len() + 5)][rnd(3)];
+            let pinned_top = (rnd(4) == 0).then(|| rnd(max + 3));
+            let top = pinned_top.map_or(max.saturating_sub(scroll), |t| t.min(max));
+
+            let mut expected = Buffer::empty(Rect::new(0, 0, width, body_h));
+            let visible: Vec<_> = all.into_iter().skip(top).take(body_h as usize).collect();
+            ratatui::widgets::Widget::render(
+                Paragraph::new(Text::from(visible))
+                    .style(Style::new().bg(theme.terminal_bg).fg(theme.terminal_fg)),
+                expected.area,
+                &mut expected,
+            );
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let view = AcpTranscriptView {
+                        entries: &transcript,
+                        scroll,
+                        pinned_top,
+                        input: "",
+                        input_cursor: 0,
+                        pending_permissions: 0,
+                        session_id: session,
+                    };
+                    let got = render_acp_transcript(frame, area, &view, false, &theme);
+                    assert_eq!((got.top, got.max_top), (top, max), "step {step}");
+                    for y in 0..body_h {
+                        for x in 0..width {
+                            assert_eq!(
+                                frame.buffer_mut()[(x, y)],
+                                expected[(x, y)],
+                                "step {step} at {x},{y}"
+                            );
+                        }
+                    }
+                })
+                .unwrap();
+        }
+        assert!(transcript.len() > 20);
     }
 }

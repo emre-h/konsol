@@ -232,7 +232,18 @@ pub fn short_service_label(command: &str, fallback_name: &str) -> String {
     // For script runtimes, lift the actual script / module name (e.g. vite, next, uvicorn).
     let is_runtime = matches!(
         bin_lower.as_str(),
-        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "ruby" | "php" | "npx" | "pnpm" | "yarn" | "uv"
+        "node"
+            | "nodejs"
+            | "bun"
+            | "deno"
+            | "python"
+            | "python3"
+            | "ruby"
+            | "php"
+            | "npx"
+            | "pnpm"
+            | "yarn"
+            | "uv"
     );
     if is_runtime {
         // `python3 -m http.server 8000` -> `python3 -m http.server`
@@ -419,7 +430,14 @@ pub fn normalize_listen_endpoint(raw: &str) -> Option<(String, u16)> {
     let host = host_raw.split('%').next().unwrap_or(host_raw).trim();
     let is_local = matches!(
         host,
-        "" | "*" | "0.0.0.0" | "127.0.0.1" | "::" | "::1" | "localhost" | "0:0:0:0:0:0:0:0" | "0:0:0:0:0:0:0:1"
+        "" | "*"
+            | "0.0.0.0"
+            | "127.0.0.1"
+            | "::"
+            | "::1"
+            | "localhost"
+            | "0:0:0:0:0:0:0:0"
+            | "0:0:0:0:0:0:0:1"
     ) || host.starts_with("127.");
     let display = if is_local {
         format!("localhost:{port}")
@@ -1212,7 +1230,10 @@ LISTEN 0 128 0.0.0.0:8000 0.0.0.0:*
         assert_eq!(ns[0].address, "localhost:3000");
 
         assert_eq!(
-            short_service_label("/usr/bin/node /app/node_modules/.bin/next dev -p 3000", "node"),
+            short_service_label(
+                "/usr/bin/node /app/node_modules/.bin/next dev -p 3000",
+                "node"
+            ),
             "next dev"
         );
         assert_eq!(

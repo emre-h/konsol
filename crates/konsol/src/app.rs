@@ -22,10 +22,12 @@ use konsol_core::{
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
+
+use crate::color_picker::ColorTarget;
 use konsol_ui::model::{
     AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, FolderEntryView, NavModel,
-    NavRemote, NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData,
-    PanelModel, PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
+    NavRemote, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData, PanelModel,
+    PickerItem, PluginItem, ProjectListItem, ScreenModel, TabChip, TextSelection,
     ToolbarScopeOption, UiHits,
 };
 use ratatui::Frame;
@@ -36,7 +38,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
-use crate::config::{Config, McpInjectMode, state_dir};
+use crate::agent_link::{self, AgentKind};
+use crate::config::{Config, McpInjectMode};
+use crate::features::Feature;
 use crate::plugins::{PluginEntry, default_plugins, spawn_plugin_install};
 use crate::store::{PersistedState, StateStore};
 use crate::text_input;
@@ -95,6 +99,15 @@ pub enum AppSignal {
         exit_code: Option<i32>,
         output: String,
         attempts: u32,
+        epoch: u64,
+        completion_gate: bool,
+    },
+    /// A background job of [`crate::extras`] ended.
+    Then(crate::extras::Callback),
+    /// Background part of a `worktree_merge` ended; `id` keys `pending_merges`.
+    MergeFinished {
+        id: u64,
+        result: Result<crate::commands::MergeResult, String>,
     },
 }
 
@@ -104,7 +117,7 @@ pub struct TerminalSlot {
     pub agent: Option<String>,
     pub handle: Option<TerminalHandle>,
     pub acp: Option<AcpHandle>,
-    pub transcript: Vec<TranscriptEntry>,
+    pub transcript: konsol_ui::Transcript,
     pub acp_input: String,
     pub acp_input_cursor: usize,
     pub acp_session_id: Option<String>,
@@ -122,6 +135,12 @@ impl TerminalSlot {
         } else {
             self.handle.as_ref().is_some_and(|h| h.is_alive())
         }
+    }
+
+    /// A bare shell would execute any text sent to it, so prose (messages,
+    /// notices, orchestration prompts) must not be typed there.
+    pub fn is_bare_shell(&self) -> bool {
+        self.acp.is_none() && self.handle.as_ref().is_some_and(|h| h.at_shell_prompt())
     }
 
     pub fn is_busy(&self) -> bool {
@@ -144,7 +163,7 @@ impl TerminalSlot {
 
     pub fn transcript_text(&self, max_lines: usize) -> String {
         let mut lines = Vec::new();
-        for e in &self.transcript {
+        for e in self.transcript.iter() {
             let tag = match e.kind {
                 TranscriptKind::Prompt => "Prompt",
                 TranscriptKind::Thought => "Thought",
@@ -188,6 +207,9 @@ pub struct Tab {
     /// True once the child shell reported its cwd via OSC 7; suppresses the
     /// parent-PID lsof fallback (which conflicts inside subshells/ssh).
     pub cwd_from_osc7: bool,
+    /// Project whose "Shells" list has this tab; `None` is General.
+    pub project: Option<String>,
+    pub run: Option<crate::run_shells::RunShell>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +250,9 @@ pub enum DeleteTarget {
 
 #[derive(Debug, Clone)]
 pub enum Overlay {
+    Palette(Box<crate::palette::Palette>),
+    Color(Box<crate::color_picker::ColorPicker>),
+    Form(Box<crate::palette::Form>),
     Help,
     AgentPicker {
         selected: usize,
@@ -328,15 +353,6 @@ pub enum Overlay {
     },
     Settings {
         selected: usize,
-        custom_hex: String,
-        custom_hex_cursor: usize,
-        editing_hex: bool,
-        nav_hex_input: String,
-        nav_hex_cursor: usize,
-        editing_nav_hex: bool,
-        bg_hex_input: String,
-        bg_hex_cursor: usize,
-        editing_bg_hex: bool,
         mcp_port_input: String,
         mcp_port_cursor: usize,
         editing_port: bool,
@@ -473,6 +489,13 @@ pub struct Launch {
     /// True for saved Remote SSH/SFTP terminal tabs (keep custom title and
     /// stay open on non-zero exit so connection errors remain readable).
     pub remote: bool,
+    /// The task's policy; `None` uses the configured default.
+    pub permission_policy: Option<PermissionPolicy>,
+    /// Built-in agent whose options and hooks apply.
+    pub family: Option<String>,
+    pub env: Vec<(String, String)>,
+    /// Command to run in the same terminal before the program starts.
+    pub setup: Option<String>,
 }
 
 /// Actions either finish immediately or are deferred as an [`AppCommand`] so
@@ -562,13 +585,14 @@ enum OverlayAction {
     RefreshPlugins,
     OpenPluginsFromSettings,
     ApplyAccent(String),
-    ApplyNavColor(String),
-    ApplyBgColor(String),
+    Color(ColorTarget),
+    AskThemeReset,
     ToggleMcpServer,
     ApplyMcpPort(u16),
     ToggleAutoMode,
     ToggleSystemStats,
     ToggleUsageButton,
+    ToggleFeature(Feature),
     RefreshUsage,
     ChooseProjectFolder(PathBuf),
     SelectProjectById(String),
@@ -594,6 +618,139 @@ enum OverlayAction {
         identity_file: String,
     },
     ConfirmQuit,
+}
+
+pub(crate) struct BoundedShellOutput {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+/// Kills a process group when dropped, so neither a timeout nor an aborted
+/// verification leaves background children behind.
+struct ProcessGroupGuard(Option<u32>);
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{pid}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+type SharedOutput = Arc<Mutex<Vec<u8>>>;
+
+fn collect_output(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+) -> (SharedOutput, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncReadExt;
+    let shared: SharedOutput = Arc::default();
+    let sink = shared.clone();
+    let reader = tokio::spawn(async move {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&chunk[..n]);
+        }
+    });
+    (shared, reader)
+}
+
+/// Run a shell command in its own process group with a hard timeout. The whole
+/// group is killed when the command ends, times out or is aborted. A background
+/// child that keeps the output pipes open cannot delay the result.
+pub(crate) async fn run_bounded_shell(
+    shell: &str,
+    command: &str,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+    timeout: Duration,
+) -> Result<BoundedShellOutput, String> {
+    let mut cmd = tokio::process::Command::new(shell);
+    cmd.args(["-c", command])
+        .current_dir(cwd)
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn verification command: {e}"))?;
+    let _group = ProcessGroupGuard(child.id());
+    let (stdout, mut out_reader) = collect_output(child.stdout.take());
+    let (stderr, mut err_reader) = collect_output(child.stderr.take());
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return Err(format!("failed to wait for verification command: {err}")),
+        Err(_) => {
+            return Ok(BoundedShellOutput {
+                passed: false,
+                exit_code: None,
+                output: format!(
+                    "verification command timed out after {}s (process group killed)",
+                    timeout.as_secs()
+                ),
+            });
+        }
+    };
+    // Normally EOF is immediate; only leftover background children delay it.
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = (&mut out_reader).await;
+        let _ = (&mut err_reader).await;
+    })
+    .await;
+    out_reader.abort();
+    err_reader.abort();
+    let text = |buf: &SharedOutput| {
+        String::from_utf8_lossy(&buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    };
+    let mut combined = text(&stdout);
+    let stderr_text = text(&stderr);
+    if !stderr_text.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr_text);
+    }
+    Ok(BoundedShellOutput {
+        passed: status.success(),
+        exit_code: status.code(),
+        output: combined,
+    })
+}
+
+/// A terminal is shown as "working" until it was silent for this long.
+const SHOWN_BUSY_MS: u64 = 1200;
+
+/// Oldest transcript entries are dropped beyond this number.
+const MAX_TRANSCRIPT_ENTRIES: usize = 10_000;
+
+/// Minimum delay before repeating an automatic folder-trust confirmation. A
+/// slow CLI buffers early repeats and would feed them to its *next* prompt.
+pub(crate) const TRUST_RESEND_INTERVAL: Duration = Duration::from_secs(2);
+/// Silence after which a task whose agent reports its turns counts as waiting.
+const HOOKED_IDLE_MS: u64 = 120_000;
+/// A resumed agent that fails this quickly could not open its old session.
+const RESUME_FAILURE_WINDOW: Duration = Duration::from_secs(20);
+
+/// Handle of a running background verification.
+pub(crate) struct VerifyJob {
+    abort: tokio::task::AbortHandle,
+    completion_gate: bool,
 }
 
 pub struct App {
@@ -683,6 +840,10 @@ pub struct App {
     pub task_tokens: HashMap<String, String>,
     /// Live PTY tabs that use Antigravity's shared `mcp_config.json` injection.
     pub antigravity_tabs: HashSet<String>,
+    /// Tabs whose agent reports the start of its turns through hooks.
+    pub(crate) hook_tabs: HashSet<String>,
+    /// Tabs that continue an earlier agent session, with their start time.
+    resumed_tabs: HashMap<String, Instant>,
     /// Test hook overriding `~/.gemini/config/mcp_config.json`.
     pub antigravity_mcp_path: Option<PathBuf>,
     pub sys_stats: crate::sysmon::SystemStats,
@@ -697,6 +858,21 @@ pub struct App {
     pub plugins: Vec<PluginEntry>,
     pub selection: Option<TextSelection>,
     pub selecting_mouse: bool,
+    /// Last mouse position while selecting; may be outside the pane.
+    drag_pos: Option<(u16, u16)>,
+    /// Text of the rows seen while selecting, by content row.
+    selected_rows: std::collections::BTreeMap<usize, String>,
+    selection_view: String,
+    selection_follows_bottom: bool,
+    /// The button was pressed inside a terminal app that handles the mouse.
+    pty_drag: bool,
+    /// Something changed that is not (directly) visible, such as output of a
+    /// background tab. Shown with the next tick instead of a frame of its own.
+    pub background_dirty: bool,
+    /// Whether the last frame showed the active terminal as busy.
+    shown_busy: bool,
+    /// Transcript position of the last frame: (tab id, width, top, scrollback).
+    acp_view: Option<(String, u16, usize, usize)>,
     #[cfg_attr(test, allow(dead_code))]
     pub last_cwd_poll: Instant,
     pub needs_draw: bool,
@@ -705,6 +881,47 @@ pub struct App {
     pub should_quit: bool,
     pub pending_commands: Vec<AppCommand>,
     pub ready_queued_tasks: Vec<String>,
+    /// Running verification per task id.
+    pub(crate) verify_jobs: HashMap<String, VerifyJob>,
+    /// Reply channel of the MCP command being executed, taken by commands that
+    /// finish in the background instead of blocking the event loop.
+    pub(crate) deferred_reply: Option<oneshot::Sender<konsol_core::CommandResult>>,
+    pub(crate) pending_merges: HashMap<u64, crate::commands::PendingMerge>,
+    /// Tasks blocked in `task_wait` / `delegate_task { wait: true }`, with the
+    /// time of their last poll.
+    pub(crate) blocked_waiters: HashMap<String, Instant>,
+    pub(crate) finished_merges: Vec<(u64, Result<crate::commands::MergeResult, String>)>,
+    pub(crate) merge_seq: u64,
+    /// False while another window has the keyboard.
+    pub window_focused: bool,
+    /// Tabs whose agent waits for the user.
+    pub(crate) attention: HashMap<String, crate::attention::Attention>,
+    /// Tabs without a task whose agent reported that it works.
+    pub(crate) busy_tabs: HashSet<String>,
+    /// Task status at the last tick, to notice changes.
+    pub(crate) seen_status: HashMap<String, TaskStatus>,
+    /// Notifications collected since the last tick.
+    pub(crate) alerts: Vec<crate::attention::Alert>,
+    pub(crate) sent_alerts: Vec<crate::attention::Alert>,
+    pub(crate) awake: crate::awake::Awake,
+    #[cfg(unix)]
+    pub(crate) keeper: Option<konsol_term::keeper::Keeper>,
+    /// Colors of the terminal around Konsol.
+    pub(crate) depth: konsol_ui::depth::ColorDepth,
+    /// The theme shows a color that is not saved.
+    pub(crate) color_preview: bool,
+    pub(crate) find: Option<crate::find::Find>,
+    pub(crate) project_env: crate::manage::ProjectEnv,
+    pub(crate) project_env_path: Option<PathBuf>,
+    /// Number of the last list filled in the background.
+    pub(crate) list_request: u64,
+    /// Folders without checkpoints for a while, after one failed.
+    pub(crate) checkpoint_pause: HashMap<PathBuf, Instant>,
+    pub(crate) schedules: Vec<crate::schedules::Schedule>,
+    pub(crate) schedules_path: Option<PathBuf>,
+    pub(crate) schedules_checked: Instant,
+    /// Tabs whose setup command still runs, with the file that marks its end.
+    pub(crate) setup_tabs: HashMap<String, PathBuf>,
 }
 
 impl App {
@@ -786,6 +1003,8 @@ impl App {
             state_dirty: false,
             task_tokens: HashMap::new(),
             antigravity_tabs: HashSet::new(),
+            hook_tabs: HashSet::new(),
+            resumed_tabs: HashMap::new(),
             antigravity_mcp_path: None,
             sys_stats: crate::sysmon::SystemStats::default(),
             sys_stats_at: Instant::now()
@@ -800,12 +1019,46 @@ impl App {
             plugins: default_plugins(),
             selection: None,
             selecting_mouse: false,
+            drag_pos: None,
+            selected_rows: Default::default(),
+            selection_view: String::new(),
+            selection_follows_bottom: false,
+            pty_drag: false,
+            background_dirty: false,
+            shown_busy: false,
+            acp_view: None,
             last_cwd_poll: Instant::now(),
             needs_draw: true,
             needs_full_redraw: false,
             should_quit: false,
             pending_commands: Vec::new(),
             ready_queued_tasks: Vec::new(),
+            verify_jobs: HashMap::new(),
+            deferred_reply: None,
+            pending_merges: HashMap::new(),
+            blocked_waiters: HashMap::new(),
+            finished_merges: Vec::new(),
+            merge_seq: 0,
+            window_focused: true,
+            attention: HashMap::new(),
+            busy_tabs: HashSet::new(),
+            seen_status: HashMap::new(),
+            alerts: Vec::new(),
+            sent_alerts: Vec::new(),
+            awake: Default::default(),
+            setup_tabs: HashMap::new(),
+            #[cfg(unix)]
+            keeper: None,
+            depth: konsol_ui::depth::ColorDepth::True,
+            color_preview: false,
+            find: None,
+            project_env: Default::default(),
+            project_env_path: None,
+            list_request: 0,
+            checkpoint_pause: HashMap::new(),
+            schedules: Vec::new(),
+            schedules_path: None,
+            schedules_checked: Instant::now(),
         }
     }
 
@@ -813,9 +1066,11 @@ impl App {
         self.store = Some(store);
     }
 
-    pub fn restore_persisted_state(&mut self) {
+    /// Returns the tabs that were open, for [`App::restore_tabs`].
+    pub fn restore_persisted_state(&mut self) -> Vec<crate::extras::SavedTab> {
+        let mut open_tabs = Vec::new();
         let Some(store) = self.store.clone() else {
-            return;
+            return open_tabs;
         };
         match store.load_snapshot() {
             Ok(Some(state)) => {
@@ -831,6 +1086,7 @@ impl App {
                     self.messages = state.messages;
                     self.activity = state.activity;
                     self.permissions = state.permissions;
+                    open_tabs = state.open_tabs;
                 }
                 self.orchestrations = state.orchestrations;
                 self.projects = state.projects;
@@ -872,8 +1128,10 @@ impl App {
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!("could not restore state snapshot: {err:#}");
+                store.set_aside_snapshot();
             }
         }
+        open_tabs
     }
 
     /// Mark state dirty for debounced persistence (flushed on the next 250ms
@@ -918,6 +1176,7 @@ impl App {
             remotes: self.remotes.clone(),
             custom_dialogs: self.custom_dialogs.values().cloned().collect(),
             global_toolbar: self.global_toolbar.clone(),
+            open_tabs: self.saved_tabs(),
         };
         if let Err(err) = store.save_snapshot_only(&snap) {
             tracing::warn!("failed to save state snapshot: {err:#}");
@@ -932,24 +1191,7 @@ impl App {
         if let Some(existing) = self.task_tokens.get(task_id) {
             return existing.clone();
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = self.next_id("tok");
-        let pid = std::process::id();
-        // Mix wall clock, process id and monotonic sequence into an unguessable hex token.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in format!("{task_id}:{seq}:{pid}:{nanos}").bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        let mut h2: u64 = 0x84222325cbf29ce4 ^ (nanos as u64);
-        for b in format!("{nanos}:{pid}:{task_id}:{seq}").bytes() {
-            h2 ^= b as u64;
-            h2 = h2.wrapping_mul(0x100000001b3);
-        }
-        let token = format!("{h:016x}{h2:016x}");
+        let token = crate::store::random_token();
         self.task_tokens.insert(task_id.to_string(), token.clone());
         token
     }
@@ -1125,7 +1367,7 @@ impl App {
             .collect()
     }
 
-    fn default_panels(&mut self) -> (Panel, Panel) {
+    pub(crate) fn default_panels(&mut self) -> (Panel, Panel) {
         // The left panel hosts global navigation (Shells + Orchestration) plus
         // custom MCP widgets. The right panel starts empty (Activity removed) so
         // terminals get full width; it only renders when MCP widgets or pending
@@ -1476,6 +1718,10 @@ impl App {
                 effort: EffortLevel::Default,
                 role_label: None,
                 remote: false,
+                permission_policy: None,
+                family: None,
+                env: Vec::new(),
+                setup: None,
             });
         }
         let agent_name = spec.agent.as_deref().unwrap_or("shell");
@@ -1510,6 +1756,10 @@ impl App {
                     effort: EffortLevel::Default,
                     role_label: None,
                     remote: false,
+                    permission_policy: None,
+                    family: None,
+                    env: Vec::new(),
+                    setup: None,
                 });
             }
             None => {
@@ -1545,6 +1795,10 @@ impl App {
                 effort: EffortLevel::Default,
                 role_label: None,
                 remote: false,
+                permission_policy: None,
+                family: None,
+                env: Vec::new(),
+                setup: None,
             });
         }
         let requested_runtime = runtime_override.unwrap_or(match preset.runtime {
@@ -1578,7 +1832,8 @@ impl App {
                 }
             }
         };
-        let resolved_program = self.resolve_agent_command(agent_name, &preset.command);
+        let resolved_program =
+            self.resolve_agent_command(self.agent_family(agent_name), &preset.command);
         Ok(Launch {
             program: resolved_program,
             args: preset.args.clone(),
@@ -1601,6 +1856,14 @@ impl App {
             effort: EffortLevel::Default,
             role_label: None,
             remote: false,
+            permission_policy: None,
+            family: Some(self.agent_family(agent_name).to_string()),
+            env: preset
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            setup: None,
         })
     }
 
@@ -1630,6 +1893,10 @@ impl App {
                     effort: EffortLevel::Default,
                     role_label: None,
                     remote: false,
+                    permission_policy: None,
+                    family: None,
+                    env: Vec::new(),
+                    setup: None,
                 }
             }
             None => {
@@ -1653,9 +1920,28 @@ impl App {
         }
     }
 
+    /// Run `setup` in the tab before its program.
+    fn wrap_setup(
+        &mut self,
+        tab_id: &str,
+        setup: &str,
+        program: &str,
+        args: &[String],
+    ) -> crate::worktree_setup::WrappedLaunch {
+        let dir = agent_link::link_dir(tab_id);
+        let done = dir.join("setup-done");
+        // Creates the private folder in which the end is marked.
+        if let Err(err) = agent_link::write_private(&dir.join("setup"), setup) {
+            tracing::warn!("cannot follow the setup command: {err}");
+        } else {
+            self.setup_tabs.insert(tab_id.to_string(), done.clone());
+        }
+        crate::worktree_setup::wrap_launch(setup, &self.cfg.shell(), &done, program, args)
+    }
+
     pub fn create_tab(
         &mut self,
-        launch: Launch,
+        mut launch: Launch,
         activate: bool,
         task_id: Option<String>,
     ) -> Result<(usize, Value), CommandError> {
@@ -1664,15 +1950,27 @@ impl App {
         let task_token = task_id.as_deref().map(|tid| self.ensure_task_token(tid));
         let per_task_mcp = self.mcp_url_for(task_id.as_deref(), Some(&tab_id));
         let hook_url = self.hook_url_for(task_id.as_deref(), Some(&tab_id));
+        let policy = launch
+            .permission_policy
+            .unwrap_or(self.cfg.default_permission_policy);
+        let mut resumed = false;
+        let mut agy_linked = false;
+        if !launch.remote {
+            // First, so that the settings of the agent win.
+            let own = std::mem::take(&mut launch.env);
+            launch.env = self.project_env_for(&launch.cwd);
+            launch.env.extend(own);
+        }
 
         let (pty_handle, acp_handle) = if launch.runtime == RuntimeKind::Acp {
             let acp_prog = launch.acp_command.clone().ok_or_else(|| {
                 CommandError::new(format!("no acp_command configured for '{}'", launch.label))
             })?;
-            let mut env = vec![
+            let mut env = launch.env.clone();
+            env.extend([
                 ("KONSOL".to_string(), "1".to_string()),
                 ("KONSOL_TAB_ID".to_string(), tab_id.clone()),
-            ];
+            ]);
             if let Some(url) = &per_task_mcp {
                 env.push(("KONSOL_MCP_URL".to_string(), url.clone()));
             }
@@ -1697,11 +1995,22 @@ impl App {
             if let Some(role) = &launch.role_label {
                 env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
-            if launch.agent.as_deref() == Some("opencode")
-                && let Some(oc_json) =
-                    build_opencode_config_content(None, launch.model.as_deref(), launch.effort)
+            if launch.family.as_deref() == Some("opencode")
+                && let Some(oc_json) = build_opencode_config_content(
+                    None,
+                    launch.model.as_deref(),
+                    launch.effort,
+                    None,
+                )
             {
                 env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
+            }
+            let mut program = acp_prog.clone();
+            let mut args = launch.acp_args.clone();
+            if let Some(setup) = launch.setup.as_deref() {
+                let run = self.wrap_setup(&tab_id, setup, &program, &args);
+                (program, args) = (run.program, run.args);
+                env.extend(run.env);
             }
             let mut mcp_servers = Vec::new();
             if let Some(url) = &per_task_mcp {
@@ -1721,16 +2030,20 @@ impl App {
             let acp = AcpHandle::spawn(
                 AcpSpawnRequest {
                     tag: term_id.clone(),
-                    program: acp_prog.clone(),
-                    args: launch.acp_args.clone(),
+                    program,
+                    args,
                     cwd: launch.cwd.clone(),
                     env,
                     mcp_servers,
                     resume_session_id: launch.resume_session_id.clone(),
                     client_version: env!("CARGO_PKG_VERSION").to_string(),
-                    permission_policy: self
-                        .effective_permission_policy(self.cfg.default_permission_policy),
+                    permission_policy: self.effective_permission_policy(policy),
                     scope: None,
+                    model: launch
+                        .model
+                        .clone()
+                        .filter(|m| !m.trim().is_empty() && m != "default"),
+                    effort: launch.effort,
                 },
                 self.acp_tx.clone(),
             )
@@ -1740,13 +2053,25 @@ impl App {
             (None, Some(acp))
         } else {
             let mut args = launch.args.clone();
+            let kind = AgentKind::from_name(launch.family.as_deref());
+            let auto = self.cfg.auto_mode && policy != PermissionPolicy::ReadOnly;
+            let link_dir = agent_link::link_dir(&tab_id);
+            // Agents want an empty answer; `reply=none` asks for one.
+            let link_url = hook_url.as_ref().map(|url| format!("{url}&reply=none"));
+            if let Some(kind) = kind
+                && auto
+            {
+                let help = agent_link::cli_help(&launch.program);
+                let extra = agent_link::auto_mode_args(kind, &args, &help);
+                args.extend(extra.iter().map(|a| a.to_string()));
+            }
             append_model_effort_args(
                 &mut args,
-                launch.agent.as_deref(),
+                launch.family.as_deref(),
                 launch.model.as_deref(),
                 launch.effort,
             );
-            let mut extra_env: Vec<(String, String)> = Vec::new();
+            let mut extra_env: Vec<(String, String)> = launch.env.clone();
             if let Some(model) = &launch.model {
                 extra_env.push(("KONSOL_AGENT_MODEL".to_string(), model.clone()));
             }
@@ -1759,12 +2084,17 @@ impl App {
             if let Some(role) = &launch.role_label {
                 extra_env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
-            if (launch.agent.as_deref() == Some("opencode")
+            if (launch.family.as_deref() == Some("opencode")
                 || launch.mcp_inject == McpInjectMode::OpenCodeEnv)
                 && let Some(oc_json) = build_opencode_config_content(
                     per_task_mcp.as_deref(),
                     launch.model.as_deref(),
                     launch.effort,
+                    // Only v2 knows `plugins`; v1 rejects unknown keys.
+                    link_url
+                        .as_deref()
+                        .filter(|_| opencode_supports_standalone(&launch.program))
+                        .and_then(|url| logged(agent_link::opencode_plugin(&link_dir, url))),
                 )
             {
                 extra_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
@@ -1780,37 +2110,35 @@ impl App {
             if let Some(url) = &per_task_mcp {
                 match launch.mcp_inject {
                     McpInjectMode::ClaudeConfig => {
-                        let cfg_dir = state_dir().join("mcp-configs");
-                        if std::fs::create_dir_all(&cfg_dir).is_ok() {
-                            let cfg_file = cfg_dir.join(format!("{tab_id}.json"));
-                            let payload = json!({
-                                "mcpServers": {
-                                    "konsol": {
-                                        "type": "http",
-                                        "url": url,
-                                    }
-                                }
-                            });
-                            if std::fs::write(
-                                &cfg_file,
-                                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                            )
-                            .is_ok()
-                            {
-                                args.push("--mcp-config".to_string());
-                                args.push(cfg_file.to_string_lossy().into_owned());
-                            }
+                        if let Ok(path) = agent_link::write_claude_mcp(&link_dir, url) {
+                            args.push("--mcp-config".to_string());
+                            args.push(path.to_string_lossy().into_owned());
                         }
                     }
                     McpInjectMode::CodexFlag => {
                         args.push("-c".to_string());
                         args.push(format!("mcp_servers.konsol.url=\"{url}\""));
+                        args.push("-c".to_string());
+                        args.push(format!(
+                            "mcp_servers.konsol.tool_timeout_sec={}",
+                            agent_link::MCP_CALL_TIMEOUT_SECS
+                        ));
                     }
                     McpInjectMode::OpenCodeEnv => {
                         // Already injected above via `build_opencode_config_content` (includes model/effort + mcp).
                     }
                     McpInjectMode::AntigravityConfig => {
-                        if let Some(agy_mcp) = self.antigravity_mcp_config_path() {
+                        let help = agent_link::cli_help(&launch.program);
+                        if help.contains("--add-dir")
+                            && help.contains("--no-server")
+                            && let Some(hook) = &link_url
+                        {
+                            agy_linked = logged(agent_link::add_antigravity_dir(
+                                &link_dir, url, hook, &mut args,
+                            ))
+                            .is_some();
+                        }
+                        if !agy_linked && let Some(agy_mcp) = self.antigravity_mcp_config_path() {
                             // Write the per-task/per-tab URL (with task+token) so
                             // Antigravity agents keep verified caller identity.
                             let _ = crate::models::upsert_antigravity_mcp_config(
@@ -1822,11 +2150,41 @@ impl App {
                     McpInjectMode::EnvOnly | McpInjectMode::None => {}
                 }
             }
-            let mut req = SpawnRequest::new(&term_id, &launch.program, launch.cwd.clone())
+            if let Some(url) = &link_url {
+                match kind {
+                    Some(AgentKind::Claude) => {
+                        logged(agent_link::add_claude_settings(
+                            &link_dir, url, auto, &mut args,
+                        ));
+                    }
+                    Some(AgentKind::Codex) => {
+                        logged(agent_link::add_codex_notify(&link_dir, url, &mut args));
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(kind), Some(id)) = (kind, launch.resume_session_id.as_deref()) {
+                resumed = agent_link::add_resume_args(kind, id, &mut args);
+            }
+            let interactive_shell = konsol_term::is_interactive_shell(&launch.program, &args);
+            let mut program = launch.program.clone();
+            if let Some(setup) = launch.setup.as_deref() {
+                let run = self.wrap_setup(&tab_id, setup, &program, &args);
+                (program, args) = (run.program, run.args);
+                extra_env.extend(run.env);
+            }
+            let mut req = SpawnRequest::new(&term_id, &program, launch.cwd.clone())
                 .size(self.last_center_size.0, self.last_center_size.1)
                 .args(args.iter().cloned());
             req.scrollback = self.cfg.scrollback_lines;
             req.env.push(("KONSOL_TAB_ID".to_string(), tab_id.clone()));
+            // Task shells run agent-written input; keep it out of the user's
+            // shell history. The user's own shell tabs keep their history.
+            if (task_id.is_some() || cfg!(test)) && interactive_shell {
+                req.env.extend(
+                    konsol_term::NO_HISTORY_ENV.map(|(k, v)| (k.to_string(), v.to_string())),
+                );
+            }
             if let Some(url) = &per_task_mcp {
                 req.env.push(("KONSOL_MCP_URL".to_string(), url.clone()));
             }
@@ -1840,7 +2198,19 @@ impl App {
                 req.env.push(("KONSOL_TASK_TOKEN".to_string(), tok.clone()));
             }
             req.env.extend(extra_env);
-            let handle = TerminalHandle::spawn(req, self.term_tx.clone()).map_err(|err| {
+            let meta = crate::kept::KeptMeta {
+                tab: tab_id.clone(),
+                task: task_id.clone(),
+                token: task_token.clone(),
+                agent: launch.agent.clone(),
+                label: launch.label.clone(),
+                title: launch.title.clone(),
+                cwd: launch.cwd.to_string_lossy().into_owned(),
+                remote: launch.remote,
+                antigravity: launch.mcp_inject == McpInjectMode::AntigravityConfig && !agy_linked,
+                mcp_url: self.mcp_url.clone(),
+            };
+            let handle = self.spawn_terminal(req, &meta).map_err(|err| {
                 CommandError::new(format!("failed to start '{}': {err:#}", launch.program))
             })?;
             (Some(handle), None)
@@ -1872,7 +2242,7 @@ impl App {
                 agent: launch.agent.clone(),
                 handle: pty_handle,
                 acp: acp_handle,
-                transcript: Vec::new(),
+                transcript: Default::default(),
                 acp_input: String::new(),
                 acp_input_cursor: 0,
                 acp_session_id: launch.resume_session_id.clone(),
@@ -1882,12 +2252,19 @@ impl App {
             right,
             scrollback: 0,
             cwd_from_osc7: false,
+            project: None,
+            run: None,
         };
         let idx = self.tabs.len();
         let was_empty = self.tabs.is_empty();
         let is_antigravity_pty = launch.mcp_inject == McpInjectMode::AntigravityConfig
-            && launch.runtime == RuntimeKind::Pty;
+            && launch.runtime == RuntimeKind::Pty
+            && !agy_linked;
         self.tabs.push(tab);
+        self.state_dirty = true;
+        if resumed {
+            self.resumed_tabs.insert(tab_id.clone(), Instant::now());
+        }
         if is_antigravity_pty {
             self.antigravity_tabs.insert(tab_id.clone());
             self.sync_antigravity_mcp_config();
@@ -2022,13 +2399,24 @@ impl App {
             acp.kill();
         }
         self.tabs.remove(idx);
+        self.state_dirty = true;
+        let kept = handle.as_ref().and_then(|h| h.kept_name());
+        agent_link::remove_link_dir(&tab_id, kept);
         drop(handle);
         drop(acp);
+        self.hook_tabs.remove(&tab_id);
+        self.attention.remove(&tab_id);
+        self.busy_tabs.remove(&tab_id);
+        self.setup_tabs.remove(&tab_id);
+        self.resumed_tabs.remove(&tab_id);
         if self.antigravity_tabs.remove(&tab_id) {
             self.sync_antigravity_mcp_config();
         }
         // Closing a task's tab by hand cancels it; let its parent know.
         for i in attached {
+            if self.tasks[i].status == TaskStatus::Cancelled {
+                self.stop_verification(i);
+            }
             self.notify_parent_if_needed(i);
         }
         if self.tabs.is_empty() {
@@ -2085,6 +2473,11 @@ impl App {
         let Some(name) = self.agent_names_ordered().into_iter().nth(index) else {
             return;
         };
+        self.spawn_agent_tab(&name);
+    }
+
+    pub(crate) fn spawn_agent_tab(&mut self, name: &str) {
+        let name = name.to_string();
         let spec = TabSpec {
             title: Some(name.clone()),
             command: None,
@@ -2222,8 +2615,7 @@ impl App {
         if self.left_collapsed && self.focus == Focus::Left {
             self.focus = Focus::Center;
         }
-        self.selection = None;
-        self.selecting_mouse = false;
+        self.clear_selection();
         self.resizing_left = None;
         self.needs_draw = true;
     }
@@ -2240,9 +2632,18 @@ impl App {
     ) -> Result<(), CommandError> {
         let tab = self
             .tabs
-            .get_mut(tab_idx)
+            .get(tab_idx)
             .ok_or_else(|| CommandError::new("tab not found"))?;
         let title = tab.title.clone();
+        // Claude Code reports the start of a turn itself and waits for us.
+        let reports = tab.terminal.acp.is_none()
+            && tab.terminal.agent.as_deref().is_some_and(|a| {
+                AgentKind::from_name(Some(self.agent_family(a))) == Some(AgentKind::Claude)
+            });
+        if submit && !reports {
+            self.checkpoint_before_turn(tab_idx, text);
+        }
+        let tab = &mut self.tabs[tab_idx];
         if let Some(acp) = tab.terminal.acp.clone() {
             if !acp.is_alive() {
                 return Err(CommandError::new(format!(
@@ -2283,8 +2684,12 @@ impl App {
         }
         tab.scrollback = 0;
         handle.set_scrollback(0);
-        handle
-            .write_text(text, submit)
+        let written = if submit {
+            handle.submit_text(text)
+        } else {
+            handle.write_text(text, false)
+        };
+        written
             .map_err(|e| CommandError::new(format!("failed to write to terminal '{title}': {e}")))
     }
 
@@ -2349,6 +2754,7 @@ impl App {
                 && matches!(task.status, TaskStatus::Waiting | TaskStatus::Starting)
             {
                 task.status = TaskStatus::Working;
+                task.parent_needs_input_notified = false;
                 task.updated_at = clock_now();
             }
         }
@@ -2547,6 +2953,10 @@ impl App {
             self.open_remote_shell(remote_id);
             return true;
         }
+        if let Some(project_id) = id.strip_prefix("@project-shell:") {
+            self.open_project_shell(project_id);
+            return true;
+        }
         match id {
             "@nav:toggle" => {
                 self.toggle_left_sidebar();
@@ -2713,6 +3123,7 @@ impl App {
                         && matches!(task.status, TaskStatus::Starting | TaskStatus::Waiting)
                     {
                         task.status = TaskStatus::Working;
+                        task.parent_needs_input_notified = false;
                         if task
                             .note
                             .as_deref()
@@ -2747,8 +3158,11 @@ impl App {
                     format!("Paused prompt for '{task_title}': waiting for {reason}"),
                     Tone::Warning,
                     Some(tab_id),
-                    Some(task_id),
+                    Some(task_id.clone()),
                 );
+                if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
+                    self.notify_parent_needs_input(idx, &format!("waiting for {reason}"));
+                }
             }
             AppSignal::PromptTimedOut {
                 tab_id,
@@ -2775,8 +3189,14 @@ impl App {
                     format!("Prompt delivery timed out for '{task_title}' ({reason})"),
                     Tone::Danger,
                     Some(tab_id),
-                    Some(task_id),
+                    Some(task_id.clone()),
                 );
+                if let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) {
+                    self.notify_parent_needs_input(
+                        idx,
+                        &format!("prompt timed out waiting for {reason}"),
+                    );
+                }
             }
             AppSignal::TrustAutoConfirmed {
                 tab_id,
@@ -2908,14 +3328,95 @@ impl App {
                 exit_code,
                 output,
                 attempts,
+                epoch,
+                completion_gate,
             } => {
                 self.handle_verification_finished(
-                    &task_id, command, passed, exit_code, output, attempts,
+                    &task_id,
+                    command,
+                    passed,
+                    exit_code,
+                    output,
+                    attempts,
+                    epoch,
+                    completion_gate,
                 );
+            }
+            AppSignal::Then(callback) => callback.run(self),
+            AppSignal::MergeFinished { id, result } => {
+                // Finalized in `drain_pending`, which may run async git cleanup.
+                self.finished_merges.push((id, result));
             }
         }
     }
 
+    // ------------------------------------------------------------------
+    // Task turn lifecycle
+    // ------------------------------------------------------------------
+
+    /// Abort a running verification (if any) and invalidate its result.
+    pub(crate) fn stop_verification(&mut self, idx: usize) {
+        if let Some(job) = self.verify_jobs.remove(&self.tasks[idx].id) {
+            job.abort.abort();
+        }
+        let task = &mut self.tasks[idx];
+        if task.verifying {
+            task.verifying = false;
+            task.verify_epoch = task.verify_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Whether a completion gate (not a manual `task_verify`) is running.
+    fn completion_gate_running(&self, idx: usize) -> bool {
+        self.tasks[idx].verifying
+            && self
+                .verify_jobs
+                .get(&self.tasks[idx].id)
+                .is_none_or(|j| j.completion_gate)
+    }
+
+    /// Forget the previous turn's report: new work must be reported and
+    /// verified again.
+    pub(crate) fn reset_turn(&mut self, idx: usize) {
+        self.stop_verification(idx);
+        let task = &mut self.tasks[idx];
+        task.verification = None;
+        task.completion = None;
+        task.parent_notified = false;
+        task.parent_needs_input_notified = false;
+        task.updated_at = clock_now();
+    }
+
+    /// New work was delivered to the task's agent.
+    pub(crate) fn begin_turn(&mut self, idx: usize) {
+        self.reset_turn(idx);
+        self.tasks[idx].status = TaskStatus::Working;
+        self.turn_running(idx);
+    }
+
+    /// The agent continues its current turn (permission answered, wake-up...).
+    pub(crate) fn resume_turn(&mut self, idx: usize) {
+        let task = &mut self.tasks[idx];
+        task.status = TaskStatus::Working;
+        task.parent_needs_input_notified = false;
+        task.updated_at = clock_now();
+        self.turn_running(idx);
+    }
+
+    /// True while typing into the tab could answer a permission request or an
+    /// interactive menu instead of reaching the agent's prompt.
+    pub(crate) fn tab_awaits_user_choice(&self, tab_idx: usize) -> bool {
+        let tab = &self.tabs[tab_idx];
+        self.permissions
+            .iter()
+            .any(|p| p.status.is_pending() && p.tab_id == tab.id)
+            || tab.terminal.handle.as_ref().is_some_and(|h| {
+                h.is_alive()
+                    && crate::commands::screen_has_blocking_prompt(&h.screen_text(false, 30))
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_verification_finished(
         &mut self,
         task_id: &str,
@@ -2924,6 +3425,8 @@ impl App {
         exit_code: Option<i32>,
         output: String,
         attempts: u32,
+        epoch: u64,
+        completion_gate: bool,
     ) {
         let Some(idx) = self.tasks.iter().position(|t| t.id == task_id) else {
             return;
@@ -2932,6 +3435,10 @@ impl App {
         // by a delayed verification result.
         if self.tasks[idx].status == TaskStatus::Cancelled {
             self.tasks[idx].verifying = false;
+            return;
+        }
+        // Stale async result from an older verification run / interrupted turn.
+        if !self.tasks[idx].verifying || self.tasks[idx].verify_epoch != epoch {
             return;
         }
         let capped_output = cap_verify_output(&output, 8192);
@@ -2943,6 +3450,7 @@ impl App {
             attempts,
             ran_at: clock_now(),
         };
+        self.verify_jobs.remove(task_id);
         let (title, max_retries, tab_id) = {
             let task = &mut self.tasks[idx];
             task.verifying = false;
@@ -2954,6 +3462,51 @@ impl App {
                 task.tab_id.clone(),
             )
         };
+        if !completion_gate {
+            let task = &mut self.tasks[idx];
+            task.note = Some(if passed {
+                format!("verified ({command})")
+            } else {
+                format!("verification failed: {command}")
+            });
+            if let Some(tid) = &tab_id
+                && let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == tid)
+                && tab.terminal.is_acp()
+            {
+                tab.terminal.transcript.push(TranscriptEntry {
+                    at: clock_now(),
+                    kind: TranscriptKind::System,
+                    title: Some(format!(
+                        "Task verification {}: {command}",
+                        if passed { "passed" } else { "failed" }
+                    )),
+                    text: clamp_text(&capped_output, 400),
+                    tone: if passed { Tone::Success } else { Tone::Danger },
+                    status: Some(if passed { "passed" } else { "failed" }.into()),
+                    call_id: None,
+                });
+            }
+            self.log_activity(
+                "verify",
+                format!(
+                    "Verification {} for '{title}' ({command})",
+                    if passed { "passed" } else { "failed" }
+                ),
+                if passed { Tone::Success } else { Tone::Danger },
+                tab_id,
+                Some(task_id.to_string()),
+            );
+            self.persist_state(
+                Some("task_verify"),
+                Some(json!({
+                    "task_id": task_id,
+                    "passed": passed,
+                    "command": command,
+                    "attempts": attempts
+                })),
+            );
+            return;
+        }
         if passed {
             {
                 let task = &mut self.tasks[idx];
@@ -3004,9 +3557,11 @@ impl App {
             .as_deref()
             .and_then(|tid| self.tabs.iter().position(|t| t.id == tid));
         let alive = tab_idx.is_some_and(|ti| self.tabs[ti].terminal.is_alive());
+        // A plain shell cannot read feedback and fix anything: fail right away.
         if attempts <= max_retries
             && alive
             && let Some(ti) = tab_idx
+            && !self.tabs[ti].terminal.is_bare_shell()
         {
             let tail: String = {
                 let chars: Vec<char> = capped_output.chars().collect();
@@ -3019,7 +3574,11 @@ impl App {
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "?".into())
             );
-            let _ = self.write_terminal(ti, &feedback, true);
+            if self.tab_awaits_user_choice(ti) {
+                self.tasks[idx].wake_notices.push(feedback);
+            } else {
+                let _ = self.write_terminal(ti, &feedback, true);
+            }
             let task = &mut self.tasks[idx];
             task.status = TaskStatus::Working;
             task.note = Some(format!(
@@ -3072,14 +3631,19 @@ impl App {
         let Some(task) = self.tasks.get(idx) else {
             return false;
         };
-        if task.status == TaskStatus::Cancelled {
+        if task.status == TaskStatus::Cancelled
+            || task.permission_policy == PermissionPolicy::ReadOnly
+        {
             return false;
         }
-        if task.verifying {
+        if self.completion_gate_running(idx) {
             return true;
         }
-        let already_verified = task.verification.as_ref().is_some_and(|v| v.passed);
-        if !self.cfg.auto_verify || already_verified {
+        // Only a task that already passed its gate may skip it. A manual
+        // `task_verify` pass does not count: files may have changed since.
+        let already_done =
+            task.status == TaskStatus::Done && task.verification.as_ref().is_some_and(|v| v.passed);
+        if !self.cfg.auto_verify || already_done {
             return false;
         }
         let Some(cmd) = task.verify_cmd.clone() else {
@@ -3094,11 +3658,13 @@ impl App {
         let title = task.title.clone();
         let tab_id = task.tab_id.clone();
         let cwd = PathBuf::from(&task.cwd);
+        self.tasks[idx].verify_epoch = self.tasks[idx].verify_epoch.wrapping_add(1);
+        let epoch = self.tasks[idx].verify_epoch;
         self.tasks[idx].status = TaskStatus::Working;
         self.tasks[idx].verifying = true;
         self.tasks[idx].note = Some(format!("verifying ({cmd})..."));
         self.tasks[idx].updated_at = clock_now();
-        self.spawn_verification_gate(task_id.clone(), cwd, cmd.clone(), attempts);
+        self.spawn_verification_gate(task_id.clone(), cwd, cmd.clone(), attempts, epoch, true);
         self.log_activity(
             "verify",
             format!("Running verification gate for '{title}': {cmd}"),
@@ -3109,65 +3675,101 @@ impl App {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_verification_gate(
-        &self,
+        &mut self,
         task_id: String,
         cwd: PathBuf,
         command: String,
         attempts: u32,
+        epoch: u64,
+        completion_gate: bool,
     ) {
         let signal_tx = self.signal_tx.clone();
         let shell = self.cfg.shell();
-        tokio::spawn(async move {
-            let fut = tokio::process::Command::new(&shell)
-                .args(["-c", &command])
-                .current_dir(&cwd)
-                .stdin(std::process::Stdio::null())
-                .output();
-            match tokio::time::timeout(Duration::from_secs(120), fut).await {
-                Ok(Ok(out)) => {
-                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !stderr.trim().is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&stderr);
-                    }
-                    let _ = signal_tx.send(AppSignal::VerificationFinished {
-                        task_id,
-                        command,
-                        passed: out.status.success(),
-                        exit_code: out.status.code(),
-                        output: cap_verify_output(&combined, 8192),
-                        attempts,
-                    });
-                }
-                Ok(Err(err)) => {
-                    let _ = signal_tx.send(AppSignal::VerificationFinished {
-                        task_id,
-                        command,
-                        passed: false,
-                        exit_code: None,
-                        output: format!("failed to run verification command: {err}"),
-                        attempts,
-                    });
-                }
-                Err(_) => {
-                    let _ = signal_tx.send(AppSignal::VerificationFinished {
-                        task_id,
-                        command,
-                        passed: false,
-                        exit_code: None,
-                        output: "verification command timed out after 120s".to_string(),
-                        attempts,
-                    });
-                }
-            }
+        let timeout = Duration::from_secs(self.cfg.verify_timeout_secs.max(1));
+        let job_key = task_id.clone();
+        let env = self.project_env_for(&cwd);
+        let job = tokio::spawn(async move {
+            let (passed, exit_code, output) =
+                match run_bounded_shell(&shell, &command, &cwd, env, timeout).await {
+                    Ok(out) => (
+                        out.passed,
+                        out.exit_code,
+                        cap_verify_output(&out.output, 8192),
+                    ),
+                    Err(err) => (
+                        false,
+                        None,
+                        format!("failed to run verification command: {err}"),
+                    ),
+                };
+            let _ = signal_tx.send(AppSignal::VerificationFinished {
+                task_id,
+                command,
+                passed,
+                exit_code,
+                output,
+                attempts,
+                epoch,
+                completion_gate,
+            });
         });
+        let job = VerifyJob {
+            abort: job.abort_handle(),
+            completion_gate,
+        };
+        // Two runs in the same directory would disturb each other.
+        if let Some(old) = self.verify_jobs.insert(job_key, job) {
+            old.abort.abort();
+        }
+    }
+
+    /// Whether the center pane currently shows this terminal.
+    fn shows_terminal(&self, terminal_id: &str) -> bool {
+        self.active_orchestration.is_none()
+            && self.active_project.is_none()
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.terminal.id == terminal_id)
+    }
+
+    /// Request a frame for new output: at once if it is visible, else with the
+    /// next tick.
+    fn output_arrived(&mut self, terminal_id: &str) {
+        if self.shows_terminal(terminal_id) {
+            self.needs_draw = true;
+        } else {
+            self.background_dirty = true;
+        }
+    }
+
+    fn active_terminal_busy(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.terminal.handle.as_ref())
+            .is_some_and(|h| h.runtime().idle_ms() < SHOWN_BUSY_MS)
+    }
+
+    /// An ACP agent in a tab without a task stopped working. Tasks are
+    /// followed by their status.
+    fn acp_tab_waits(&mut self, tag: &str, kind: crate::attention::AttentionKind, text: &str) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.terminal.id == tag)
+            && tab.terminal.task_id.is_none()
+        {
+            let id = tab.id.clone();
+            self.raise_attention(&id, kind, text);
+        }
     }
 
     pub fn handle_acp_event(&mut self, event: AcpEvent) {
+        match &event {
+            AcpEvent::MessageChunk { tag, .. } | AcpEvent::ThoughtChunk { tag, .. } => {
+                self.output_arrived(tag);
+            }
+            _ => self.needs_draw = true,
+        }
         match event {
             AcpEvent::SessionReady {
                 tag,
@@ -3308,9 +3910,7 @@ impl App {
                     if let Some(existing) = tab
                         .terminal
                         .transcript
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.call_id.as_deref() == Some(call_id.as_str()))
+                        .find_last_mut(|e| e.call_id.as_deref() == Some(call_id.as_str()))
                     {
                         existing.status = Some(status);
                         existing.tone = tone;
@@ -3364,6 +3964,10 @@ impl App {
                 );
             }
             AcpEvent::PromptCompleted { tag, stop_reason } => {
+                self.acp_tab_waits(&tag, crate::attention::AttentionKind::Done, "");
+                if let Some(i) = self.tabs.iter().position(|t| t.terminal.id == tag) {
+                    self.checkpoint_after_turn(i);
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
                     tab.terminal.transcript.push(TranscriptEntry {
                         at: clock_now(),
@@ -3400,8 +4004,10 @@ impl App {
                         return;
                     }
                     let has_queued = !self.tasks[idx].queue.is_empty();
+                    let has_completion = self.tasks[idx].completion.is_some();
                     if !has_queued
                         && stop_reason != "cancelled"
+                        && has_completion
                         && self.trigger_verify_gate_if_needed(idx)
                     {
                         self.persist_state(
@@ -3412,17 +4018,32 @@ impl App {
                         );
                         return;
                     }
-                    let task = &mut self.tasks[idx];
-                    if stop_reason == "cancelled" {
-                        task.status = TaskStatus::Waiting;
-                        task.note = Some("turn cancelled".into());
-                    } else if task.completion.is_some() {
-                        task.status = TaskStatus::Done;
-                    } else {
-                        task.status = TaskStatus::Waiting;
+                    let (needs_input, terminal_now) = {
+                        let task = &mut self.tasks[idx];
+                        if stop_reason == "cancelled" {
+                            task.status = TaskStatus::Waiting;
+                            task.note = Some("turn cancelled".into());
+                            (false, false)
+                        } else if task.completion.is_some() {
+                            task.status = TaskStatus::Done;
+                            task.note = Some("completed".into());
+                            (false, true)
+                        } else {
+                            // ACP turns only complete a task via task_complete;
+                            // silently finishing a turn must not mark Done or
+                            // trigger verify_cmd.
+                            task.status = TaskStatus::Waiting;
+                            task.note = Some("turn complete — waiting for task_complete".into());
+                            (true, false)
+                        }
+                    };
+                    if needs_input {
+                        self.notify_parent_needs_input(
+                            idx,
+                            "turn ended without task_complete (awaiting agent input)",
+                        );
                     }
-                    task.updated_at = clock_now();
-                    if task.status.is_terminal() {
+                    if terminal_now {
                         self.notify_parent_if_needed(idx);
                         self.schedule_dependents();
                     }
@@ -3433,6 +4054,7 @@ impl App {
                 }
             }
             AcpEvent::PromptFailed { tag, error } => {
+                self.acp_tab_waits(&tag, crate::attention::AttentionKind::Failed, &error);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
                     tab.terminal.transcript.push(TranscriptEntry {
                         at: clock_now(),
@@ -3457,6 +4079,19 @@ impl App {
                     self.schedule_dependents();
                 }
             }
+            AcpEvent::Notice { tag, text } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
+                    tab.terminal.transcript.push(TranscriptEntry {
+                        at: clock_now(),
+                        kind: TranscriptKind::System,
+                        title: Some("Agent settings".into()),
+                        text,
+                        tone: Tone::Warning,
+                        status: None,
+                        call_id: None,
+                    });
+                }
+            }
             AcpEvent::Stderr { tag, line } => {
                 tracing::debug!("acp[{tag}] stderr: {line}");
             }
@@ -3471,7 +4106,7 @@ impl App {
                     .position(|t| t.terminal_id.as_deref() == Some(tag.as_str()))
                 {
                     if !self.tasks[idx].status.is_terminal() {
-                        if self.tasks[idx].verifying {
+                        if self.completion_gate_running(idx) {
                             self.tasks[idx].exit_code = exit_code;
                             return;
                         }
@@ -3483,6 +4118,7 @@ impl App {
                             );
                             return;
                         }
+                        self.stop_verification(idx);
                         let status = if success {
                             TaskStatus::Done
                         } else if exit_code == Some(130) {
@@ -3728,8 +4364,13 @@ impl App {
                     self.tasks[ti].status = TaskStatus::Waiting;
                     self.tasks[ti].note = Some(format!("awaiting approval: {title}"));
                     self.tasks[ti].updated_at = clock_now();
+                    self.notify_parent_needs_input(
+                        ti,
+                        &format!("awaiting permission approval: {title}"),
+                    );
                 }
                 self.sync_permission_widget(tab_idx);
+                self.raise_attention(&tab_id, crate::attention::AttentionKind::Asks, &title);
                 self.toast(
                     format!("Approval needed: {}", clamp_text(&title, 40)),
                     Tone::Warning,
@@ -3865,9 +4506,7 @@ impl App {
             if let Some(entry) = self.tabs[tab_idx]
                 .terminal
                 .transcript
-                .iter_mut()
-                .rev()
-                .find(|e| e.call_id.as_deref() == Some(request_id))
+                .find_last_mut(|e| e.call_id.as_deref() == Some(request_id))
             {
                 entry.status = Some(decision.as_str().to_string());
                 entry.tone = if decision == PermissionDecision::Reject {
@@ -3884,6 +4523,7 @@ impl App {
         {
             task.status = TaskStatus::Working;
             task.note = None;
+            task.parent_needs_input_notified = false;
             task.updated_at = clock_now();
         }
         self.log_activity(
@@ -4007,6 +4647,8 @@ impl App {
             let disp = display_path(&cwd);
             let tab_mut = &mut self.tabs[idx];
             tab_mut.workspace = cwd.clone();
+            self.state_dirty = true;
+            let tab_mut = &mut self.tabs[idx];
             tab_mut.workspace_display = disp;
             if is_user_shell {
                 tab_mut.agent_title_active = false;
@@ -4024,6 +4666,10 @@ impl App {
     }
 
     pub fn handle_terminal_event(&mut self, event: TerminalEvent) {
+        match &event {
+            TerminalEvent::Output { terminal_id } => self.output_arrived(terminal_id),
+            _ => self.needs_draw = true,
+        }
         match event {
             TerminalEvent::Output { .. } => {}
             TerminalEvent::CwdChanged { terminal_id, cwd } => {
@@ -4071,11 +4717,12 @@ impl App {
                     .position(|t| t.terminal_id.as_deref() == Some(terminal_id.as_str()))
                 {
                     if !self.tasks[idx].status.is_terminal() {
-                        if self.tasks[idx].verifying
+                        if self.completion_gate_running(idx)
                             || (success && self.trigger_verify_gate_if_needed(idx))
                         {
                             self.tasks[idx].exit_code = exit_code;
                         } else {
+                            self.stop_verification(idx);
                             let status = if success {
                                 TaskStatus::Done
                             } else if exit_code == Some(130) {
@@ -4162,6 +4809,7 @@ impl App {
     }
 
     pub fn on_tick(&mut self) -> bool {
+        self.tick_run_shells();
         let now = Instant::now();
         if matches!(self.overlay, Some(Overlay::Usage))
             && !self.usage_loading
@@ -4187,7 +4835,25 @@ impl App {
         let before = self.toasts.len();
         self.toasts.retain(|t| t.expires > now);
         let mut changed = self.toasts.len() != before;
+        changed |= std::mem::take(&mut self.background_dirty);
+        changed |= self.active_terminal_busy() != self.shown_busy;
+        let selected_tab = self.selection.is_some().then_some(self.active);
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            // Only while following the bottom, where nothing visible moves.
+            if tab.terminal.transcript.len() > MAX_TRANSCRIPT_ENTRIES
+                && tab.scrollback == 0
+                && selected_tab != Some(i)
+            {
+                let excess = tab.terminal.transcript.len() - MAX_TRANSCRIPT_ENTRIES;
+                tab.terminal
+                    .transcript
+                    .drop_oldest(excess + MAX_TRANSCRIPT_ENTRIES / 10);
+                changed = true;
+            }
+        }
 
+        self.setup_tabs
+            .retain(|_, done| !crate::worktree_setup::setup_ended(done));
         let idle_after = self.cfg.idle_after_ms;
         let mut updates: Vec<(usize, TaskStatus, Option<Option<i32>>)> = Vec::new();
         for (i, task) in self.tasks.iter().enumerate() {
@@ -4215,7 +4881,15 @@ impl App {
                     TaskStatus::Failed
                 };
                 updates.push((i, status, Some(rt.exit_code)));
-            } else if rt.idle_ms() >= idle_after
+            } else if !self.setup_tabs.contains_key(&tab.id)
+                && rt.idle_ms()
+                    >= if self.hook_tabs.contains(&tab.id) {
+                        // The agent says itself when a turn ends; silence only
+                        // matters as a fallback for a lost report.
+                        idle_after.max(HOOKED_IDLE_MS)
+                    } else {
+                        idle_after
+                    }
                 && matches!(task.status, TaskStatus::Working | TaskStatus::Starting)
             {
                 updates.push((i, TaskStatus::Waiting, None));
@@ -4243,14 +4917,37 @@ impl App {
             }
             let (title, task_id, exit_code) = (task.title.clone(), task.id.clone(), task.exit_code);
             changed = true;
-            match status {
-                TaskStatus::Waiting => self.log_activity(
+            if status == TaskStatus::Failed
+                && let Some(tab) = &self.tasks[i].tab_id
+                && let Some(started) = self.resumed_tabs.remove(tab)
+                && started.elapsed() < RESUME_FAILURE_WINDOW
+            {
+                // The old session is gone; the next start opens a new one.
+                self.tasks[i].acp_session_id = None;
+                self.log_activity(
                     "task",
-                    format!("Task waiting (idle): {title}"),
+                    format!(
+                        "{title}: earlier session could not be resumed; start again for a new one"
+                    ),
                     Tone::Warning,
                     None,
-                    Some(task_id),
-                ),
+                    Some(task_id.clone()),
+                );
+            }
+            match status {
+                TaskStatus::Waiting => {
+                    self.log_activity(
+                        "task",
+                        format!("Task waiting (idle): {title}"),
+                        Tone::Warning,
+                        None,
+                        Some(task_id),
+                    );
+                    // A silent shell command is just busy, not asking anything.
+                    if self.tasks[i].command.is_none() {
+                        self.notify_parent_needs_input(i, "idle / waiting for input");
+                    }
+                }
                 TaskStatus::Done => self.log_activity(
                     "task",
                     format!("Task finished: {title}"),
@@ -4284,59 +4981,71 @@ impl App {
         // Deliver queued follow-up prompts / wake prompts once the target
         // terminal has been idle for `queue_idle_ms` (or ACP turn is idle).
         let queue_idle = self.cfg.queue_idle_ms;
-        let mut deliveries: Vec<(usize, String)> = Vec::new();
-        for (i, task) in self.tasks.iter().enumerate() {
-            if task.queue.is_empty() || task.status == TaskStatus::Cancelled {
+        for i in 0..self.tasks.len() {
+            let task = &self.tasks[i];
+            if task.queue.is_empty() && task.wake_notices.is_empty() {
                 continue;
             }
-            let Some(tab) = task
+            if task.status == TaskStatus::Cancelled
+                || (task.queue.is_empty() && task.status.is_terminal())
+            {
+                // Finished: the messages stay in the inbox, but a notice must
+                // not reopen the task.
+                self.tasks[i].wake_notices.clear();
+                continue;
+            }
+            // Let a running gate finish first; its result decides what's next.
+            if task.verifying {
+                continue;
+            }
+            let Some(tab_idx) = task
                 .tab_id
                 .as_ref()
-                .and_then(|tid| self.tabs.iter().find(|t| &t.id == tid))
+                .and_then(|tid| self.tabs.iter().position(|t| &t.id == tid))
             else {
                 continue;
             };
-            let ready = if let Some(acp) = &tab.terminal.acp {
+            let terminal = &self.tabs[tab_idx].terminal;
+            let idle = if let Some(acp) = &terminal.acp {
                 acp.is_alive() && !acp.is_busy()
-            } else if let Some(handle) = &tab.terminal.handle {
+            } else if let Some(handle) = &terminal.handle {
                 let rt = handle.runtime();
                 rt.alive && rt.idle_ms() >= queue_idle
             } else {
                 false
             };
-            if ready {
-                deliveries.push((i, task.queue[0].clone()));
-            }
-        }
-        for (i, prompt) in deliveries {
-            let (tab_id, title, task_id) = {
-                let task = &self.tasks[i];
-                (task.tab_id.clone(), task.title.clone(), task.id.clone())
-            };
-            let Some(tab_idx) = tab_id
-                .as_deref()
-                .and_then(|tid| self.tabs.iter().position(|t| t.id == tid))
-            else {
+            if !idle
+                || self.setup_tabs.contains_key(&self.tabs[tab_idx].id)
+                || self.tab_awaits_user_choice(tab_idx)
+            {
                 continue;
+            }
+            let is_work = !task.queue.is_empty();
+            if !is_work && terminal.is_bare_shell() {
+                // The text stays available in the inbox / task view.
+                self.tasks[i].wake_notices.clear();
+                continue;
+            }
+            let prompt = if is_work {
+                task.queue[0].clone()
+            } else {
+                task.wake_notices.join("\n")
             };
+            let (tab_id, title, task_id) =
+                (task.tab_id.clone(), task.title.clone(), task.id.clone());
             if self.write_terminal(tab_idx, &prompt, true).is_ok() {
-                {
-                    let task = &mut self.tasks[i];
-                    if !task.queue.is_empty() {
-                        task.queue.remove(0);
-                    }
-                    task.status = TaskStatus::Working;
-                    task.parent_notified = false;
-                    task.verifying = false;
-                    task.verification = None;
-                    task.completion = None;
-                    task.updated_at = clock_now();
+                if is_work {
+                    self.tasks[i].queue.remove(0);
+                    self.begin_turn(i);
+                } else {
+                    self.tasks[i].wake_notices.clear();
+                    self.resume_turn(i);
                 }
                 self.log_activity(
                     "task",
                     format!("Delivered queued prompt to '{title}'"),
                     Tone::Info,
-                    tab_id.clone(),
+                    tab_id,
                     Some(task_id),
                 );
                 changed = true;
@@ -4344,17 +5053,23 @@ impl App {
         }
 
         // Announce results of delegated tasks to their parents and schedule DAG dependents.
-        let mut any_terminal = false;
         for i in 0..self.tasks.len() {
             if self.tasks[i].status.is_terminal() && !self.tasks[i].parent_notified {
                 self.notify_parent_if_needed(i);
-                any_terminal = true;
                 changed = true;
             }
         }
-        if any_terminal && self.schedule_dependents() {
+        // Slots free up in many ways (tab closed, task idle, child queued), so
+        // re-check on every tick while something is waiting.
+        if self.tasks.iter().any(|t| t.pending_spec.is_some()) && self.schedule_dependents() {
             changed = true;
         }
+        self.attention_tick();
+        self.tick_extras();
+        changed |= !self.pending_commands.is_empty();
+        changed |= std::mem::take(&mut self.background_dirty);
+        let working = self.cfg.features.keep_awake && self.agents_working();
+        self.awake.update(self.cfg.features.keep_awake, working);
         if self.state_dirty {
             self.persist_state_now(None, None);
         }
@@ -4504,7 +5219,7 @@ impl App {
                 let screen = handle.screen_text(false, 45);
                 if crate::commands::is_folder_trust_screen(&screen) {
                     if attempts < 6
-                        && last_send.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                        && last_send.is_none_or(|t| t.elapsed() >= TRUST_RESEND_INTERVAL)
                     {
                         let input = crate::commands::folder_trust_confirm_input(&screen, attempts);
                         if handle.write(&input).is_ok() {
@@ -4772,6 +5487,8 @@ impl App {
                 Some(usage::UsageTarget {
                     id: name.clone(),
                     name: usage::display_name(&name),
+                    family: self.agent_family(&name).to_string(),
+                    env: agent.env.clone(),
                     command: resolved,
                 })
             })
@@ -4814,6 +5531,16 @@ impl App {
             self.usage_last_refresh = Some(Instant::now());
             let _ = force;
         }
+    }
+
+    pub fn toggle_feature(&mut self, feature: Feature) {
+        let on = self.cfg.features.toggle(feature);
+        self.persist_config();
+        let state = if on { "ON" } else { "OFF" };
+        self.toast(
+            format!("{} {state}: {}", feature.label(), feature.describe(on)),
+            Tone::Info,
+        );
     }
 
     pub fn toggle_show_usage_button(&mut self) {
@@ -5061,45 +5788,202 @@ impl App {
         }
     }
 
-    /// Extract selected text from the last rendered center pane buffer.
+    /// Text of the selection, including rows that were scrolled out of view.
     pub fn extract_selection_text(&self, sel: TextSelection) -> String {
-        let Some(inner) = self.hits.center_inner else {
-            return String::new();
-        };
-        if !sel.is_non_empty() || self.hits.center_lines.is_empty() {
+        if !sel.is_non_empty() || self.selected_rows.is_empty() {
             return String::new();
         }
         let ((sc, sr), (ec, er)) = sel.normalized();
-        let r0 = sr.max(inner.y);
-        let r1 = er.min(inner.bottom().saturating_sub(1));
-        let mut out_lines: Vec<String> = Vec::new();
-        for y in r0..=r1 {
-            let rel_y = (y - inner.y) as usize;
-            let Some(line) = self.hits.center_lines.get(rel_y) else {
-                continue;
-            };
-            let chars: Vec<char> = line.chars().collect();
-            let c0 = if y == sr {
-                sc.saturating_sub(inner.x) as usize
-            } else {
-                0
-            };
-            let c1 = if y == er {
-                (ec.saturating_sub(inner.x) as usize).min(chars.len().saturating_sub(1))
-            } else {
-                chars.len().saturating_sub(1)
-            };
-            if c0 <= c1 && c0 < chars.len() {
-                let seg: String = chars[c0..=c1].iter().collect();
-                out_lines.push(seg.trim_end().to_string());
-            } else {
-                out_lines.push(String::new());
-            }
+        let mut out_lines: Vec<&str> = Vec::new();
+        for row in sr..=er {
+            let line = self.selected_rows.get(&row).map_or("", String::as_str);
+            let from = if row == sr { sc as usize } else { 0 };
+            let to = if row == er { ec as usize } else { usize::MAX };
+            out_lines.push(konsol_ui::text::slice_columns(line, from, to).trim_end());
         }
         while out_lines.last().is_some_and(|l| l.is_empty()) {
             out_lines.pop();
         }
         out_lines.join("\n")
+    }
+
+    /// Identifies what the center pane shows; a selection is only valid there.
+    fn center_view_key(&self) -> String {
+        let width = self.hits.center_inner.map_or(0, |r| r.width);
+        let view = if let Some(id) = &self.active_orchestration {
+            format!("orch:{id}:{:?}", self.orch_tab.get(id))
+        } else if let Some(id) = &self.active_project {
+            format!("project:{id}")
+        } else {
+            let tab = self.tabs.get(self.active);
+            format!("tab:{}", tab.map_or("", |t| t.id.as_str()))
+        };
+        format!("{view}:{width}")
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting_mouse = false;
+        self.drag_pos = None;
+        self.selected_rows.clear();
+    }
+
+    /// Map a screen position, clamped to the pane, to a selection position.
+    fn selection_pos(&self, col: u16, row: u16, fixed: bool) -> Option<(u16, usize)> {
+        let inner = self.hits.center_inner?;
+        let (rect, top) = match self.hits.center_scroll {
+            Some(area) if !fixed => (area.rect, area.top),
+            _ => (inner, 0),
+        };
+        let x = col.clamp(inner.x, inner.right().saturating_sub(1)) - inner.x;
+        let y = row.clamp(rect.y, rect.bottom().saturating_sub(1).max(rect.y)) - rect.y;
+        Some((x, top + y as usize))
+    }
+
+    fn begin_selection(&mut self, col: u16, row: u16) {
+        self.clear_selection();
+        let fixed = self
+            .hits
+            .center_scroll
+            .is_none_or(|area| !area.rect.contains(Position::new(col, row)));
+        let Some(pos) = self.selection_pos(col, row, fixed) else {
+            return;
+        };
+        self.selection = Some(TextSelection {
+            start: pos,
+            end: pos,
+            fixed,
+        });
+        self.selecting_mouse = true;
+        self.drag_pos = Some((col, row));
+        self.selection_view = self.center_view_key();
+        self.selection_follows_bottom = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.scrollback == 0);
+        self.capture_selected_rows();
+    }
+
+    /// Remember the visible rows, so text that scrolls away can still be copied.
+    fn capture_selected_rows(&mut self) {
+        let Some(sel) = self.selection else { return };
+        let (top, height) = match self.hits.center_scroll {
+            Some(area) if !sel.fixed => (area.top, area.rect.height as usize),
+            _ => (0, self.hits.center_lines.len()),
+        };
+        for (i, line) in self.hits.center_lines.iter().take(height).enumerate() {
+            self.selected_rows.insert(top + i, line.clone());
+        }
+    }
+
+    /// Move the end of the selection to the text currently under the mouse.
+    fn update_selection_end(&mut self) -> bool {
+        if !self.selecting_mouse {
+            return false;
+        }
+        let (Some(sel), Some((col, row))) = (self.selection, self.drag_pos) else {
+            return false;
+        };
+        let Some(end) = self.selection_pos(col, row, sel.fixed) else {
+            return false;
+        };
+        self.selection = Some(TextSelection { end, ..sel });
+        end != sel.end
+    }
+
+    fn finish_selection(&mut self) {
+        self.selecting_mouse = false;
+        self.drag_pos = None;
+        if let Some(sel) = self.selection.filter(|s| s.is_non_empty()) {
+            let text = self.extract_selection_text(sel);
+            if !text.is_empty() {
+                self.copy_text_to_clipboard(&text);
+            }
+        } else {
+            self.clear_selection();
+        }
+        // The transcript was held still for selecting; follow new output again.
+        if self.selection_follows_bottom
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.terminal.is_acp()
+        {
+            tab.scrollback = 0;
+        }
+    }
+
+    /// Rows to scroll per step while a selection is dragged past the top
+    /// (negative) or bottom edge of the pane; faster further away.
+    pub fn autoscroll_step(&self) -> i32 {
+        if !self.selecting_mouse || self.overlay.is_some() {
+            return 0;
+        }
+        let (Some(sel), Some((_, row)), Some(area)) =
+            (self.selection, self.drag_pos, self.hits.center_scroll)
+        else {
+            return 0;
+        };
+        if sel.fixed {
+            return 0;
+        }
+        let speed = |distance: u16| i32::from(distance.div_ceil(2).clamp(1, 5));
+        if row < area.rect.y && area.top > 0 {
+            -speed(area.rect.y - row)
+        } else if row >= area.rect.bottom() && area.top < area.max_top {
+            speed(row - area.rect.bottom() + 1)
+        } else {
+            0
+        }
+    }
+
+    pub fn autoscroll_selection(&mut self) {
+        let step = self.autoscroll_step();
+        if step != 0 && self.scroll_center(step) {
+            self.selection_follows_bottom = false;
+            self.update_selection_end();
+            self.needs_draw = true;
+        }
+    }
+
+    /// Scroll the center pane by `rows` (negative = up) within its content.
+    pub(crate) fn scroll_center(&mut self, rows: i32) -> bool {
+        let Some(area) = self.hits.center_scroll else {
+            return false;
+        };
+        let top = area
+            .top
+            .saturating_add_signed(rows as isize)
+            .min(area.max_top);
+        if top == area.top {
+            return false;
+        }
+        let from_bottom = area.max_top - top;
+        if let Some(orch_id) = self.active_orchestration.clone() {
+            let comms = self.orch_tab.get(&orch_id) == Some(&OrchestrationTab::Comms);
+            self.orch_scroll
+                .insert(orch_id, if comms { from_bottom } else { top });
+        } else if let Some(pid) = self.active_project.clone() {
+            self.project_scroll.insert(pid, top);
+        } else if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(handle) = &tab.terminal.handle {
+                // Relative: output may have arrived since the last frame.
+                let offset = handle
+                    .scrollback()
+                    .saturating_add_signed(area.top as isize - top as isize);
+                handle.set_scrollback(offset);
+                tab.scrollback = handle.scrollback();
+            } else {
+                tab.scrollback = from_bottom;
+                // Rows added since the last frame must not shift the view.
+                if let Some(view) = self.acp_view.as_mut() {
+                    view.2 = top;
+                    view.3 = from_bottom;
+                }
+            }
+        }
+        if let Some(area) = self.hits.center_scroll.as_mut() {
+            area.top = top;
+        }
+        true
     }
 
     /// Copy the active drag selection if any, or the entire visible center pane.
@@ -5132,8 +6016,12 @@ impl App {
         loop {
             let commands = std::mem::take(&mut self.pending_commands);
             let queued = std::mem::take(&mut self.ready_queued_tasks);
-            if commands.is_empty() && queued.is_empty() {
+            let merges = std::mem::take(&mut self.finished_merges);
+            if commands.is_empty() && queued.is_empty() && merges.is_empty() {
                 break;
+            }
+            for (id, result) in merges {
+                self.finish_pending_merge(id, result).await;
             }
             for cmd in commands {
                 if let Err(err) = self.execute_command(cmd).await {
@@ -5183,6 +6071,8 @@ impl App {
             self.sync_antigravity_mcp_config();
         }
         for tab in tabs {
+            let handle = tab.terminal.handle.as_ref();
+            agent_link::remove_link_dir(&tab.id, handle.and_then(|h| h.kept_name()));
             if let Some(handle) = tab.terminal.handle {
                 handle.kill();
                 drop(handle);
@@ -5190,11 +6080,6 @@ impl App {
             if let Some(acp) = tab.terminal.acp {
                 acp.shutdown().await;
             }
-            // Remove temporary per-tab Claude MCP config if generated.
-            let tmp_mcp = state_dir()
-                .join("mcp-configs")
-                .join(format!("{}.json", tab.id));
-            let _ = std::fs::remove_file(tmp_mcp);
         }
     }
 
@@ -5276,6 +6161,9 @@ impl App {
         }
         if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.prefix = true;
+            return;
+        }
+        if self.find_key(key) {
             return;
         }
         match self.focus {
@@ -5399,6 +6287,12 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) {
+        // Pasted text must not act as keys or end the paste early.
+        let text: String = text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect();
+        let text = text.as_str();
         if self.prefix {
             return;
         }
@@ -5414,6 +6308,12 @@ impl App {
                 .filter(|c| !c.is_control())
                 .collect()
         };
+        if self.palette_paste(&clean_single_line(text)) || self.color_paste(text) {
+            return;
+        }
+        if self.overlay.is_none() && self.find_paste(&clean_single_line(text)) {
+            return;
+        }
         let custom_field_count = match &self.overlay {
             Some(Overlay::CustomDialog { dialog_id, .. }) => self
                 .custom_dialogs
@@ -5537,43 +6437,13 @@ impl App {
                 return;
             }
             Some(Overlay::Settings {
-                custom_hex,
-                custom_hex_cursor,
-                editing_hex,
-                nav_hex_input,
-                nav_hex_cursor,
-                editing_nav_hex,
-                bg_hex_input,
-                bg_hex_cursor,
-                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
                 error,
                 ..
             }) => {
-                if *editing_hex {
-                    let cleaned: String = clean_single_line(text)
-                        .chars()
-                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
-                        .collect();
-                    text_input::insert_str(custom_hex, custom_hex_cursor, &cleaned, 7);
-                    *error = None;
-                } else if *editing_nav_hex {
-                    let cleaned: String = clean_single_line(text)
-                        .chars()
-                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
-                        .collect();
-                    text_input::insert_str(nav_hex_input, nav_hex_cursor, &cleaned, 7);
-                    *error = None;
-                } else if *editing_bg_hex {
-                    let cleaned: String = clean_single_line(text)
-                        .chars()
-                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
-                        .collect();
-                    text_input::insert_str(bg_hex_input, bg_hex_cursor, &cleaned, 7);
-                    *error = None;
-                } else if *editing_port {
+                if *editing_port {
                     let cleaned: String = clean_single_line(text)
                         .chars()
                         .filter(|c| c.is_ascii_digit())
@@ -5752,6 +6622,9 @@ impl App {
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
+        if self.palette_key(key) || self.color_key(key) {
+            return;
+        }
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
@@ -5837,6 +6710,8 @@ impl App {
                 }
                 _ => {}
             },
+            // Handled by `palette_key` and `color_key`.
+            Overlay::Palette(_) | Overlay::Form(_) | Overlay::Color(_) => {}
             Overlay::ConfirmQuit { selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -6347,9 +7222,16 @@ impl App {
                     *selected = selected.saturating_sub(1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < AgentColor::ALL.len() {
+                    // The last row opens the color picker.
+                    if *selected < AgentColor::ALL.len() {
                         *selected += 1;
                     }
+                }
+                KeyCode::Enter if *selected == AgentColor::ALL.len() => {
+                    action = Some(OverlayAction::Color(ColorTarget::Agent {
+                        orch: orch_id.clone(),
+                        agent: agent_id.clone(),
+                    }));
                 }
                 KeyCode::Enter => {
                     let color = AgentColor::ALL
@@ -6576,15 +7458,6 @@ impl App {
             }
             Overlay::Settings {
                 selected,
-                custom_hex,
-                custom_hex_cursor,
-                editing_hex,
-                nav_hex_input,
-                nav_hex_cursor,
-                editing_nav_hex,
-                bg_hex_input,
-                bg_hex_cursor,
-                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -6594,109 +7467,14 @@ impl App {
                 let hex_idx = preset_count;
                 let nav_idx = preset_count + 1;
                 let bg_idx = preset_count + 2;
-                let auto_idx = preset_count + 3;
-                let system_idx = preset_count + 4;
-                let usage_idx = preset_count + 5;
-                let mcp_toggle_idx = preset_count + 6;
-                let mcp_port_idx = preset_count + 7;
-                let plugins_idx = preset_count + 8;
-                if *editing_hex {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *editing_hex = false;
-                            *error = None;
-                        }
-                        KeyCode::Backspace => {
-                            text_input::backspace(custom_hex, custom_hex_cursor);
-                            *error = None;
-                        }
-                        KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete => {
-                            text_input::apply_nav(key.code, custom_hex, custom_hex_cursor);
-                        }
-                        KeyCode::Enter => {
-                            if konsol_core::parse_hex_rgb(custom_hex).is_some() {
-                                *editing_hex = false;
-                                *error = None;
-                                action = Some(OverlayAction::ApplyAccent(custom_hex.clone()));
-                            } else {
-                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
-                            }
-                        }
-                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
-                            text_input::insert_char(custom_hex, custom_hex_cursor, c, 7);
-                            *error = None;
-                        }
-                        _ => {}
-                    }
-                } else if *editing_nav_hex {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *editing_nav_hex = false;
-                            *error = None;
-                        }
-                        KeyCode::Backspace => {
-                            text_input::backspace(nav_hex_input, nav_hex_cursor);
-                            *error = None;
-                        }
-                        KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete => {
-                            text_input::apply_nav(key.code, nav_hex_input, nav_hex_cursor);
-                        }
-                        KeyCode::Enter => {
-                            if konsol_core::parse_hex_rgb(nav_hex_input).is_some() {
-                                *editing_nav_hex = false;
-                                *error = None;
-                                action = Some(OverlayAction::ApplyNavColor(nav_hex_input.clone()));
-                            } else {
-                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
-                            }
-                        }
-                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
-                            text_input::insert_char(nav_hex_input, nav_hex_cursor, c, 7);
-                            *error = None;
-                        }
-                        _ => {}
-                    }
-                } else if *editing_bg_hex {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *editing_bg_hex = false;
-                            *error = None;
-                        }
-                        KeyCode::Backspace => {
-                            text_input::backspace(bg_hex_input, bg_hex_cursor);
-                            *error = None;
-                        }
-                        KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete => {
-                            text_input::apply_nav(key.code, bg_hex_input, bg_hex_cursor);
-                        }
-                        KeyCode::Enter => {
-                            if konsol_core::parse_hex_rgb(bg_hex_input).is_some() {
-                                *editing_bg_hex = false;
-                                *error = None;
-                                action = Some(OverlayAction::ApplyBgColor(bg_hex_input.clone()));
-                            } else {
-                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
-                            }
-                        }
-                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
-                            text_input::insert_char(bg_hex_input, bg_hex_cursor, c, 7);
-                            *error = None;
-                        }
-                        _ => {}
-                    }
-                } else if *editing_port {
+                let reset_idx = preset_count + 3;
+                let auto_idx = preset_count + 4;
+                let system_idx = preset_count + 5;
+                let usage_idx = preset_count + 6;
+                let mcp_toggle_idx = preset_count + 7;
+                let mcp_port_idx = preset_count + 8;
+                let plugins_idx = preset_count + 9;
+                if *editing_port {
                     match key.code {
                         KeyCode::Esc => {
                             *editing_port = false;
@@ -6737,7 +7515,7 @@ impl App {
                             *selected = selected.saturating_sub(1);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if *selected < plugins_idx {
+                            if *selected < plugins_idx + Feature::ALL.len() {
                                 *selected += 1;
                             }
                         }
@@ -6758,6 +7536,12 @@ impl App {
                                 OverlayAction::ToggleMcpServer
                             });
                         }
+                        KeyCode::Char(' ') | KeyCode::Enter if *selected > plugins_idx => {
+                            *error = None;
+                            if let Some(f) = Feature::ALL.get(*selected - plugins_idx - 1) {
+                                action = Some(OverlayAction::ToggleFeature(*f));
+                            }
+                        }
                         KeyCode::Enter => {
                             if *selected < preset_count {
                                 let preset = ThemeAccentPreset::ALL[*selected];
@@ -6765,26 +7549,13 @@ impl App {
                                 action =
                                     Some(OverlayAction::ApplyAccent(preset.as_str().to_string()));
                             } else if *selected == hex_idx {
-                                *editing_hex = true;
-                                if custom_hex.is_empty() {
-                                    custom_hex.push('#');
-                                }
-                                *custom_hex_cursor = custom_hex.chars().count();
-                                *error = None;
+                                action = Some(OverlayAction::Color(ColorTarget::Accent));
                             } else if *selected == nav_idx {
-                                *editing_nav_hex = true;
-                                if nav_hex_input.is_empty() {
-                                    nav_hex_input.push('#');
-                                }
-                                *nav_hex_cursor = nav_hex_input.chars().count();
-                                *error = None;
+                                action = Some(OverlayAction::Color(ColorTarget::Navigation));
                             } else if *selected == bg_idx {
-                                *editing_bg_hex = true;
-                                if bg_hex_input.is_empty() {
-                                    bg_hex_input.push('#');
-                                }
-                                *bg_hex_cursor = bg_hex_input.chars().count();
-                                *error = None;
+                                action = Some(OverlayAction::Color(ColorTarget::Background));
+                            } else if *selected == reset_idx {
+                                action = Some(OverlayAction::AskThemeReset);
                             } else if *selected == auto_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleAutoMode);
@@ -6868,9 +7639,10 @@ impl App {
                                         *show_hidden,
                                     ) {
                                         Ok(list) => {
+                                            *selected =
+                                                crate::projects::folder_start_row(&list, None);
                                             *current_dir = resolved;
                                             *entries = list;
-                                            *selected = 0;
                                             *editing_path = false;
                                             *path_input =
                                                 current_dir.to_string_lossy().into_owned();
@@ -6972,39 +7744,32 @@ impl App {
                             }
                         }
                         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                            if let Some(entry) = entries.get(*selected).cloned() {
-                                match crate::projects::read_folder_entries_safe(
-                                    &entry.path,
+                            // "→" only ever goes deeper; Enter also follows "..".
+                            if let Some(entry) = entries.get(*selected).cloned()
+                                && (key.code == KeyCode::Enter || !entry.is_parent)
+                            {
+                                crate::projects::show_folder(
+                                    entry.path,
                                     *show_hidden,
-                                ) {
-                                    Ok(list) => {
-                                        *current_dir = entry.path;
-                                        *entries = list;
-                                        *selected = 0;
-                                        *error = None;
-                                    }
-                                    Err(err) => {
-                                        *error = Some(err);
-                                    }
-                                }
+                                    current_dir,
+                                    entries,
+                                    selected,
+                                    error,
+                                );
                             }
                         }
                         KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
                             if let Some(parent) = current_dir.parent().map(Path::to_path_buf)
                                 && parent != *current_dir
                             {
-                                match crate::projects::read_folder_entries_safe(
-                                    &parent,
+                                crate::projects::show_folder(
+                                    parent,
                                     *show_hidden,
-                                ) {
-                                    Ok(list) => {
-                                        *current_dir = parent;
-                                        *entries = list;
-                                        *selected = 0;
-                                        *error = None;
-                                    }
-                                    Err(err) => *error = Some(err),
-                                }
+                                    current_dir,
+                                    entries,
+                                    selected,
+                                    error,
+                                );
                             }
                         }
                         KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char(' ') => {
@@ -7022,8 +7787,11 @@ impl App {
                             if let Ok(list) =
                                 crate::projects::read_folder_entries_safe(current_dir, *show_hidden)
                             {
+                                // Stay on the same folder if it is still listed.
+                                let current = entries.get(*selected).map(|e| e.path.clone());
+                                *selected =
+                                    crate::projects::folder_start_row(&list, current.as_deref());
                                 *entries = list;
-                                *selected = 0;
                             }
                         }
                         KeyCode::Tab => {
@@ -7467,6 +8235,20 @@ impl App {
                             *active_field - 1
                         };
                     }
+                    KeyCode::Left | KeyCode::Right if ctrl => {
+                        let icons = konsol_core::TOOLBAR_ICONS;
+                        let current = konsol_core::resolve_toolbar_icon(icon_input).trim();
+                        let back = key.code == KeyCode::Left;
+                        let next = match icons.iter().position(|(_, g)| *g == current) {
+                            Some(i) if back => (i + icons.len() - 1) % icons.len(),
+                            Some(i) => (i + 1) % icons.len(),
+                            None => 0,
+                        };
+                        *icon_input = icons[next].1.to_string();
+                        *icon_input_cursor = icon_input.chars().count();
+                        *active_field = 2;
+                        *error = None;
+                    }
                     KeyCode::Char(' ') if *active_field == 0 => {
                         *scope = match *scope {
                             ToolbarScope::Project => ToolbarScope::Global,
@@ -7560,13 +8342,12 @@ impl App {
                 | Some(OverlayAction::InstallPlugin(_))
                 | Some(OverlayAction::RefreshPlugins)
                 | Some(OverlayAction::ApplyAccent(_))
-                | Some(OverlayAction::ApplyNavColor(_))
-                | Some(OverlayAction::ApplyBgColor(_))
                 | Some(OverlayAction::ToggleMcpServer)
                 | Some(OverlayAction::ApplyMcpPort(_))
                 | Some(OverlayAction::ToggleAutoMode)
                 | Some(OverlayAction::ToggleSystemStats)
                 | Some(OverlayAction::ToggleUsageButton)
+                | Some(OverlayAction::ToggleFeature(_))
                 | Some(OverlayAction::RefreshUsage)
         );
         let consumed = action.is_some() && !keep_for_refresh;
@@ -7723,20 +8504,8 @@ impl App {
                     *error = Some(err);
                 }
             }
-            Some(OverlayAction::ApplyNavColor(spec)) => {
-                if let Err(err) = self.apply_nav_color(&spec)
-                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
-                {
-                    *error = Some(err);
-                }
-            }
-            Some(OverlayAction::ApplyBgColor(spec)) => {
-                if let Err(err) = self.apply_bg_color(&spec)
-                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
-                {
-                    *error = Some(err);
-                }
-            }
+            Some(OverlayAction::Color(target)) => self.pick_color(target),
+            Some(OverlayAction::AskThemeReset) => self.confirm_theme_reset(),
             Some(OverlayAction::ToggleMcpServer) => {
                 let next_enabled = !self.cfg.mcp.enabled;
                 let port = self.cfg.mcp.port;
@@ -7757,7 +8526,7 @@ impl App {
                 let next = !self.cfg.auto_mode;
                 self.apply_auto_mode(next);
                 if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
-                    *selected = ThemeAccentPreset::ALL.len() + 3;
+                    *selected = ThemeAccentPreset::ALL.len() + 4;
                 }
             }
             Some(OverlayAction::ToggleSystemStats) => {
@@ -7766,6 +8535,7 @@ impl App {
             Some(OverlayAction::ToggleUsageButton) => {
                 self.toggle_show_usage_button();
             }
+            Some(OverlayAction::ToggleFeature(feature)) => self.toggle_feature(feature),
             Some(OverlayAction::RefreshUsage) => {
                 self.usage_last_refresh = None;
                 self.request_usage_refresh(true);
@@ -7838,10 +8608,18 @@ impl App {
         }
     }
 
+    /// Run the command of `Ctrl+B` + `c`.
+    pub(crate) fn run_prefix_command(&mut self, c: char) {
+        self.handle_prefix_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
     fn handle_prefix_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char(c) => match c.to_ascii_lowercase() {
-                'c' => self.new_shell_tab(),
+                'c' => match self.active_project.clone() {
+                    Some(project) => self.open_project_shell(&project),
+                    None => self.new_shell_tab(),
+                },
                 'o' | 'a' => self.open_agent_picker(),
                 't' => self.open_new_thread(),
                 'x' => match self.close_tab(self.active) {
@@ -7874,6 +8652,16 @@ impl App {
                     }
                 }
                 'n' => self.select_relative(1),
+                'w' if c == 'W' => self.open_worktrees(),
+                'w' => self.jump_to_waiting(),
+                'f' => self.open_search(),
+                '/' => self.open_find(),
+                'k' => self.open_links(),
+                'i' => self.open_waiting_prompts(),
+                'u' => self.run_action(crate::extras::Action::Turns),
+                'g' => self.run_action(crate::extras::Action::GitHub),
+                's' => self.open_schedules(),
+                'e' => self.open_profiles(),
                 'p' if key.modifiers.contains(KeyModifiers::SHIFT) || c == 'P' => {
                     self.open_plugins();
                 }
@@ -8052,11 +8840,15 @@ impl App {
         let inner_y = rect.y.saturating_add(1);
         let inner_r = rect.right().saturating_sub(1);
         let inner_b = rect.bottom().saturating_sub(1);
-        if mouse.column < inner_x
+        let outside = mouse.column < inner_x
             || mouse.column >= inner_r
             || mouse.row < inner_y
-            || mouse.row >= inner_b
-        {
+            || mouse.row >= inner_b;
+        // Like a real terminal, keep reporting a drag that left the pane (at its
+        // edge), so agents can auto-scroll and always see the button release.
+        let captured =
+            self.pty_drag && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
+        if inner_r <= inner_x || inner_b <= inner_y || (outside && !captured) {
             return false;
         }
         let Some(handle) = self
@@ -8069,8 +8861,8 @@ impl App {
         handle.send_mouse(
             mouse.kind,
             mouse.modifiers,
-            mouse.column - inner_x,
-            mouse.row - inner_y,
+            mouse.column.clamp(inner_x, inner_r - 1) - inner_x,
+            mouse.row.clamp(inner_y, inner_b - 1) - inner_y,
         )
     }
 
@@ -8081,6 +8873,16 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => self.handle_overlay_click(pos),
                 MouseEventKind::ScrollUp => self.handle_overlay_scroll(true),
                 MouseEventKind::ScrollDown => self.handle_overlay_scroll(false),
+                // The dialog opened in the middle of a drag.
+                MouseEventKind::Up(MouseButton::Left) if self.selecting_mouse => {
+                    self.finish_selection();
+                }
+                MouseEventKind::Up(MouseButton::Left) if self.pty_drag => {
+                    let _ = self.forward_mouse_to_pty(mouse);
+                    self.pty_drag = false;
+                }
+                MouseEventKind::Drag(MouseButton::Left) => self.color_drag(Some(pos)),
+                MouseEventKind::Up(MouseButton::Left) => self.color_drag(None),
                 _ => {}
             }
             return;
@@ -8190,8 +8992,7 @@ impl App {
                 }
                 if self.hits.left_resize.is_some_and(|rect| rect.contains(pos)) {
                     self.resizing_left = Some((mouse.column, self.left_width));
-                    self.selection = None;
-                    self.selecting_mouse = false;
+                    self.clear_selection();
                     return;
                 }
                 // Close / delete buttons take priority over row selection / tab clicks.
@@ -8297,8 +9098,7 @@ impl App {
                                 moved: false,
                                 changed: false,
                             });
-                            self.selection = None;
-                            self.selecting_mouse = false;
+                            self.clear_selection();
                         } else {
                             self.invoke_toolbar_button(scope, id);
                         }
@@ -8311,8 +9111,7 @@ impl App {
                         .action_at(side, mouse.column, mouse.row)
                         .map(str::to_string)
                     {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
                         self.panel_selected[side.index()] = Some(id.clone());
                         self.focus = match side {
                             Side::Left => Focus::Left,
@@ -8326,8 +9125,7 @@ impl App {
                         Side::Right => self.hits.right_rect,
                     };
                     if rect_opt.is_some_and(|rect| rect.contains(pos)) {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
                         self.focus = match side {
                             Side::Left => Focus::Left,
                             Side::Right => Focus::Right,
@@ -8340,6 +9138,12 @@ impl App {
                     let force_select = mouse.modifiers.contains(KeyModifiers::SHIFT)
                         || mouse.modifiers.contains(KeyModifiers::ALT);
                     let in_inner = self.hits.center_inner.is_some_and(|r| r.contains(pos));
+                    if mouse.modifiers.contains(KeyModifiers::CONTROL)
+                        && let Some(url) = self.link_at(pos)
+                    {
+                        self.open_url(url);
+                        return;
+                    }
                     if !force_select
                         && let Some((_, token)) = self
                             .hits
@@ -8348,60 +9152,39 @@ impl App {
                             .find(|(rect, _)| rect.contains(pos))
                     {
                         let token = token.clone();
-                        self.selection = if in_inner {
-                            Some(TextSelection {
-                                start: (mouse.column, mouse.row),
-                                end: (mouse.column, mouse.row),
-                            })
+                        if in_inner {
+                            self.begin_selection(mouse.column, mouse.row);
                         } else {
-                            None
-                        };
-                        self.selecting_mouse = in_inner;
+                            self.clear_selection();
+                        }
                         if !self.handle_orchestration_click(&token) {
                             self.handle_project_click(&token);
                         }
                     } else if !force_select && self.forward_mouse_to_pty(mouse) {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
+                        self.pty_drag = true;
                     } else if in_inner {
                         // Start native drag-to-select across shell, ACP transcript, or Orchestration.
-                        self.selection = Some(TextSelection {
-                            start: (mouse.column, mouse.row),
-                            end: (mouse.column, mouse.row),
-                        });
-                        self.selecting_mouse = true;
+                        self.begin_selection(mouse.column, mouse.row);
                     } else {
-                        self.selection = None;
-                        self.selecting_mouse = false;
+                        self.clear_selection();
                     }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.selecting_mouse
-                    && let Some(inner) = self.hits.center_inner
-                {
-                    let cx = mouse.column.clamp(inner.x, inner.right().saturating_sub(1));
-                    let cy = mouse.row.clamp(inner.y, inner.bottom().saturating_sub(1));
-                    if let Some(sel) = self.selection.as_mut() {
-                        sel.end = (cx, cy);
-                    }
+                if self.selecting_mouse {
+                    self.drag_pos = Some((mouse.column, mouse.row));
+                    self.update_selection_end();
                 } else {
                     let _ = self.forward_mouse_to_pty(mouse);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.selecting_mouse {
-                    self.selecting_mouse = false;
-                    if let Some(sel) = self.selection.filter(|s| s.is_non_empty()) {
-                        let text = self.extract_selection_text(sel);
-                        if !text.is_empty() {
-                            self.copy_text_to_clipboard(&text);
-                        }
-                    } else {
-                        self.selection = None;
-                    }
+                    self.finish_selection();
                 } else {
                     let _ = self.forward_mouse_to_pty(mouse);
+                    self.pty_drag = false;
                 }
             }
             MouseEventKind::ScrollUp => self.mouse_scroll(mouse, true),
@@ -8417,6 +9200,9 @@ impl App {
     }
 
     fn handle_overlay_scroll(&mut self, up: bool) {
+        if self.palette_scroll(up) {
+            return;
+        }
         let plugins_len = self.plugins.len();
         let task_manager_len = if matches!(self.overlay, Some(Overlay::TaskManager { .. })) {
             self.task_manager_total_rows()
@@ -8482,7 +9268,7 @@ impl App {
                 }
             }
             Overlay::OrchColorPicker { selected, .. } => {
-                let max_idx = AgentColor::ALL.len().saturating_sub(1);
+                let max_idx = AgentColor::ALL.len();
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -8499,13 +9285,10 @@ impl App {
             }
             Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 ..
-            } if !*editing_hex && !*editing_nav_hex && !*editing_bg_hex && !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 8;
+            } if !*editing_port => {
+                let max_idx = ThemeAccentPreset::ALL.len() + 9 + Feature::ALL.len();
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -8604,15 +9387,18 @@ impl App {
     }
 
     fn handle_overlay_click(&mut self, pos: Position) {
-        let Some(token) = self
+        let Some((rect, token)) = self
             .hits
             .overlay_hits
             .iter()
             .find(|(rect, _)| rect.contains(pos))
-            .map(|(_, token)| token.clone())
+            .cloned()
         else {
             return;
         };
+        if self.palette_click(&token) || self.color_click(&token, rect, pos) {
+            return;
+        }
         if token == "@quit:ok" {
             self.overlay = None;
             self.should_quit = true;
@@ -8848,9 +9634,14 @@ impl App {
             && let Some(Overlay::OrchColorPicker {
                 orch_id, agent_id, ..
             }) = self.overlay.take()
-            && let Some(color) = AgentColor::ALL.get(index).copied()
         {
-            self.apply_orch_color(&orch_id, &agent_id, color);
+            match AgentColor::ALL.get(index) {
+                Some(color) => self.apply_orch_color(&orch_id, &agent_id, *color),
+                None => self.pick_color(ColorTarget::Agent {
+                    orch: orch_id,
+                    agent: agent_id,
+                }),
+            }
         } else if let Some(idx) = token
             .strip_prefix("@settings:accent:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -8858,109 +9649,33 @@ impl App {
         {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
                 *selected = idx;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
             let _ = self.apply_theme_accent(preset.as_str());
         } else if token == "@settings:hex" {
-            if let Some(Overlay::Settings {
-                selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
-                editing_port,
-                custom_hex,
-                custom_hex_cursor,
-                error,
-                ..
-            }) = self.overlay.as_mut()
-            {
-                *selected = ThemeAccentPreset::ALL.len();
-                *editing_hex = true;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
-                *editing_port = false;
-                if custom_hex.is_empty() {
-                    custom_hex.push('#');
-                }
-                *custom_hex_cursor = custom_hex.chars().count();
-                *error = None;
-            }
+            self.pick_color(ColorTarget::Accent);
         } else if token == "@settings:nav-color" {
-            if let Some(Overlay::Settings {
-                selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
-                editing_port,
-                nav_hex_input,
-                nav_hex_cursor,
-                error,
-                ..
-            }) = self.overlay.as_mut()
-            {
-                *selected = ThemeAccentPreset::ALL.len() + 1;
-                *editing_hex = false;
-                *editing_nav_hex = true;
-                *editing_bg_hex = false;
-                *editing_port = false;
-                if nav_hex_input.is_empty() {
-                    nav_hex_input.push('#');
-                }
-                *nav_hex_cursor = nav_hex_input.chars().count();
-                *error = None;
-            }
+            self.pick_color(ColorTarget::Navigation);
         } else if token == "@settings:bg-color" {
-            if let Some(Overlay::Settings {
-                selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
-                editing_port,
-                bg_hex_input,
-                bg_hex_cursor,
-                error,
-                ..
-            }) = self.overlay.as_mut()
-            {
-                *selected = ThemeAccentPreset::ALL.len() + 2;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = true;
-                *editing_port = false;
-                if bg_hex_input.is_empty() {
-                    bg_hex_input.push('#');
-                }
-                *bg_hex_cursor = bg_hex_input.chars().count();
-                *error = None;
-            }
+            self.pick_color(ColorTarget::Background);
+        } else if token == "@settings:reset-theme" {
+            self.confirm_theme_reset();
         } else if token == "@settings:system-stats" {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 4;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 5;
                 *editing_port = false;
                 *error = None;
             }
@@ -8968,18 +9683,12 @@ impl App {
         } else if token == "@settings:usage-button" {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 5;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 6;
                 *editing_port = false;
                 *error = None;
             }
@@ -8989,18 +9698,12 @@ impl App {
             let port = self.cfg.mcp.port;
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 6;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 7;
                 *editing_port = false;
                 *error = None;
             }
@@ -9013,18 +9716,12 @@ impl App {
             let next = !self.cfg.auto_mode;
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 3;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 4;
                 *editing_port = false;
                 *error = None;
             }
@@ -9032,9 +9729,6 @@ impl App {
         } else if token == "@settings:mcp-port" {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 mcp_port_input,
                 mcp_port_cursor,
@@ -9042,14 +9736,20 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 7;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 8;
                 *editing_port = true;
                 *mcp_port_cursor = mcp_port_input.chars().count();
                 *error = None;
             }
+        } else if let Some((i, feature)) = token
+            .strip_prefix("@settings:feature:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| Some((i, *Feature::ALL.get(i)?)))
+        {
+            if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
+                *selected = ThemeAccentPreset::ALL.len() + 10 + i;
+            }
+            self.toggle_feature(feature);
         } else if token == "@settings:plugins" {
             self.open_plugins();
         } else if token == "@fp:path" {
@@ -9085,15 +9785,14 @@ impl App {
             {
                 if *selected == idx {
                     let target = entries[idx].path.clone();
-                    match crate::projects::read_folder_entries_safe(&target, *show_hidden) {
-                        Ok(list) => {
-                            *current_dir = target;
-                            *entries = list;
-                            *selected = 0;
-                            *error = None;
-                        }
-                        Err(err) => *error = Some(err),
-                    }
+                    crate::projects::show_folder(
+                        target,
+                        *show_hidden,
+                        current_dir,
+                        entries,
+                        selected,
+                        error,
+                    );
                 } else {
                     *selected = idx;
                 }
@@ -9109,15 +9808,14 @@ impl App {
             }) = self.overlay.as_mut()
                 && let Some(entry) = entries.get(*selected).cloned()
             {
-                match crate::projects::read_folder_entries_safe(&entry.path, *show_hidden) {
-                    Ok(list) => {
-                        *current_dir = entry.path;
-                        *entries = list;
-                        *selected = 0;
-                        *error = None;
-                    }
-                    Err(err) => *error = Some(err),
-                }
+                crate::projects::show_folder(
+                    entry.path,
+                    *show_hidden,
+                    current_dir,
+                    entries,
+                    selected,
+                    error,
+                );
             }
         } else if token == "@fp:choose" {
             if let Some(Overlay::FolderPicker { current_dir, .. }) = self.overlay.take() {
@@ -9276,6 +9974,20 @@ impl App {
                 }
                 *error = None;
             }
+        } else if let Some(name) = token.strip_prefix("@tbed:icon:") {
+            if let Some(Overlay::ToolbarEditor {
+                icon_input,
+                icon_input_cursor,
+                active_field,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *icon_input = konsol_core::resolve_toolbar_icon(name).to_string();
+                *icon_input_cursor = icon_input.chars().count();
+                *active_field = 2;
+                *error = None;
+            }
         } else if token == "@tbed:save"
             && let Some(Overlay::ToolbarEditor {
                 editing_id,
@@ -9323,40 +10035,20 @@ impl App {
     fn mouse_scroll(&mut self, mouse: MouseEvent, up: bool) {
         let pos = Position::new(mouse.column, mouse.row);
         if self.hits.center_rect.is_some_and(|rect| rect.contains(pos)) {
-            if let Some(orch_id) = self.active_orchestration.clone() {
-                let is_comms =
-                    self.orch_tab.get(&orch_id).copied() == Some(OrchestrationTab::Comms);
-                let cur = self.orch_scroll.get(&orch_id).copied().unwrap_or(0);
-                let next = if is_comms {
-                    // Comms view scrolls upward from latest bottom (0).
-                    if up {
-                        cur.saturating_add(3)
-                    } else {
-                        cur.saturating_sub(3)
-                    }
-                } else if up {
-                    cur.saturating_sub(3)
-                } else {
-                    cur.saturating_add(3)
-                };
-                self.orch_scroll.insert(orch_id, next);
-                return;
-            }
-            if let Some(pid) = self.active_project.clone() {
-                let cur = self.project_scroll.get(&pid).copied().unwrap_or(0);
-                let next = if up {
-                    cur.saturating_sub(3)
-                } else {
-                    cur.saturating_add(3)
-                };
-                self.project_scroll.insert(pid, next);
+            let rows = if up { -3 } else { 3 };
+            if self.active_orchestration.is_some() || self.active_project.is_some() {
+                self.scroll_center(rows);
                 return;
             }
             if self.forward_mouse_to_pty(mouse) {
                 return;
             }
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                if let Some(handle) = &tab.terminal.handle {
+            if let Some(handle) = self
+                .tabs
+                .get(self.active)
+                .and_then(|tab| tab.terminal.handle.as_ref())
+            {
+                {
                     let (alt_screen, app_cursor) =
                         handle.with_screen(|s| (s.alternate_screen(), s.application_cursor()));
                     if alt_screen {
@@ -9371,20 +10063,10 @@ impl App {
                         }
                         return;
                     }
-                    let next = if up {
-                        tab.scrollback + 3
-                    } else {
-                        tab.scrollback.saturating_sub(3)
-                    };
-                    handle.set_scrollback(next);
-                    tab.scrollback = handle.scrollback();
-                } else {
-                    tab.scrollback = if up {
-                        tab.scrollback + 3
-                    } else {
-                        tab.scrollback.saturating_sub(3)
-                    };
                 }
+            }
+            if self.scroll_center(rows) {
+                self.selection_follows_bottom = false;
             }
             return;
         }
@@ -9489,6 +10171,9 @@ impl App {
             Some(Overlay::AgentPicker { .. }) => json!("agent_picker"),
             Some(Overlay::Rename { .. }) => json!("rename"),
             Some(Overlay::McpInfo) => json!("mcp_info"),
+            Some(Overlay::Palette(p)) => json!({ "kind": "list", "title": p.title }),
+            Some(Overlay::Color(_)) => json!("color_picker"),
+            Some(Overlay::Form(f)) => json!({ "kind": "form", "title": f.title }),
             Some(Overlay::ConfirmQuit { selected }) => json!({
                 "kind": "confirm_quit",
                 "selected": if *selected == 0 { "ok" } else { "cancel" },
@@ -9798,6 +10483,7 @@ impl App {
                 title: t.title.as_str(),
                 alive: t.terminal.is_alive(),
                 active: self.active_orchestration.is_none() && i == self.active,
+                attention: self.attention.get(&t.id).map(|a| a.kind.tone()),
             })
             .collect();
 
@@ -9814,20 +10500,9 @@ impl App {
         // shells first, then Orchestration workspaces & standalone tasks.
         let (nav_projects, nav_orphan_orchs) = self.build_nav_projects_and_orphans();
         let nav = NavModel {
-            shells: self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, tab)| tab.terminal.task_id.is_none())
-                .map(|(i, tab)| NavShell {
-                    tab_id: tab.id.as_str(),
-                    title: tab.title.as_str(),
-                    alive: tab.terminal.is_alive(),
-                    active: self.active_orchestration.is_none()
-                        && self.active_project.is_none()
-                        && i == self.active,
-                })
-                .collect(),
+            shells: self.nav_shells(|project| {
+                !project.is_some_and(|id| nav_projects.iter().any(|p| p.project_id == id))
+            }),
             projects: nav_projects,
             total_projects: self.projects.len(),
             remotes: self
@@ -9987,7 +10662,7 @@ impl App {
                 } else if let Some(handle) = &tab.terminal.handle {
                     let rt = handle.runtime();
                     if rt.alive {
-                        if rt.idle_ms() < 1200 {
+                        if rt.idle_ms() < SHOWN_BUSY_MS {
                             ("working".to_string(), Tone::Accent)
                         } else {
                             ("ready".to_string(), Tone::Success)
@@ -10027,6 +10702,16 @@ impl App {
                     Some(AcpTranscriptView {
                         entries: &tab.terminal.transcript,
                         scroll: tab.scrollback,
+                        pinned_top: self
+                            .acp_view
+                            .as_ref()
+                            .filter(|(id, width, _, scrollback)| {
+                                *id == tab.id
+                                    && self.hits.center_inner.is_some_and(|r| r.width == *width)
+                                    && *scrollback == tab.scrollback
+                                    && (tab.scrollback > 0 || self.selecting_mouse)
+                            })
+                            .map(|(_, _, top, _)| *top),
                         input: &tab.terminal.acp_input,
                         input_cursor: tab.terminal.acp_input_cursor,
                         pending_permissions,
@@ -10322,6 +11007,11 @@ impl App {
                 url: self.mcp_url.as_deref(),
                 lines: Vec::new(),
             }),
+            Some(Overlay::Palette(p)) => Some(OverlayModel::Palette(p.view())),
+            Some(Overlay::Color(p)) => {
+                Some(OverlayModel::Color(p.view(&self.cfg.ui.custom_colors)))
+            }
+            Some(Overlay::Form(f)) => Some(OverlayModel::Form(f.view())),
             Some(Overlay::ConfirmQuit { selected }) => {
                 let running_processes = self.tabs.iter().filter(|t| t.terminal.is_alive()).count();
                 Some(OverlayModel::ConfirmQuit {
@@ -10507,15 +11197,6 @@ impl App {
             }),
             Some(Overlay::Settings {
                 selected,
-                custom_hex,
-                custom_hex_cursor,
-                editing_hex,
-                nav_hex_input,
-                nav_hex_cursor,
-                editing_nav_hex,
-                bg_hex_input,
-                bg_hex_cursor,
-                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -10524,17 +11205,8 @@ impl App {
                 version: env!("CARGO_PKG_VERSION"),
                 config_path: settings_cfg_path_owned.as_str(),
                 accent: self.cfg.ui.accent.as_str(),
-                custom_hex: custom_hex.as_str(),
-                custom_hex_cursor: *custom_hex_cursor,
-                editing_hex: *editing_hex,
                 nav_color: self.cfg.ui.nav_color.as_str(),
-                nav_hex: nav_hex_input.as_str(),
-                nav_hex_cursor: *nav_hex_cursor,
-                editing_nav_hex: *editing_nav_hex,
                 bg_color: self.cfg.ui.bg_color.as_str(),
-                bg_hex: bg_hex_input.as_str(),
-                bg_hex_cursor: *bg_hex_cursor,
-                editing_bg_hex: *editing_bg_hex,
                 mcp_enabled: self.cfg.mcp.enabled,
                 mcp_host: self.cfg.mcp.host.as_str(),
                 mcp_port_input: mcp_port_input.as_str(),
@@ -10544,6 +11216,13 @@ impl App {
                 auto_mode: self.cfg.auto_mode,
                 show_system_stats: self.cfg.ui.show_system_stats,
                 show_usage_button: self.cfg.ui.show_usage_button,
+                switches: Feature::ALL
+                    .iter()
+                    .map(|f| {
+                        let on = self.cfg.features.get(*f);
+                        (f.label(), on, f.describe(on))
+                    })
+                    .collect(),
                 selected: *selected,
                 plugins_installed,
                 plugins_total,
@@ -10887,7 +11566,7 @@ impl App {
                     "↑↓ choose · Enter/Space toggle or apply · Esc close"
                 }
                 Some(Overlay::FolderPicker { .. }) => {
-                    "↑↓ select · Enter/→ Go · c/Space Choose · n New Folder · . hidden · Esc"
+                    "↑↓ select · Enter/→ open · ← back · click Choose (or c) · n New Folder · Esc"
                 }
                 Some(Overlay::ProjectsList { .. }) => {
                     "Type to filter · ↑↓ select · Enter open project · Esc close"
@@ -10910,7 +11589,7 @@ impl App {
                     "Tab/Up/Down switch field · Space toggle SSH/SFTP · Enter save · Esc cancel"
                 }
                 Some(Overlay::ToolbarEditor { .. }) => {
-                    "Tab switch field · Space toggle Scope/Tone · Enter save · Esc cancel"
+                    "Tab switch field · Ctrl+←→ icon · Space toggle Scope/Tone · Enter save · Esc cancel"
                 }
                 Some(Overlay::NewThread(state)) => match state.step {
                     NewThreadStep::Name => "Type a name · Enter next · Esc cancel",
@@ -10924,6 +11603,14 @@ impl App {
                     }
                 },
                 Some(Overlay::Help) | Some(Overlay::McpInfo) => "Esc close",
+                Some(Overlay::Palette(p)) if p.searchable => {
+                    "Type to search · ↑↓ choose · Enter open · Esc close"
+                }
+                Some(Overlay::Palette(_)) => "↑↓ choose · Enter open · Esc close",
+                Some(Overlay::Color(_)) => {
+                    "Type a hex value or use arrows / mouse · Tab next · Enter use · Esc cancel"
+                }
+                Some(Overlay::Form(_)) => "↑↓/Tab field · Enter next · Esc cancel",
                 Some(Overlay::ConfirmQuit { .. }) => {
                     "←→ / Tab choose OK or Cancel · Enter confirm · Esc cancel"
                 }
@@ -10935,7 +11622,7 @@ impl App {
                             .and_then(|id| self.orch_tab.get(id).copied())
                             == Some(OrchestrationTab::Comms);
                         if in_comms {
-                            "i compose · Tab target · Enter send live · ↑↓ scroll · 1/Esc Overview · Ctrl+Esc quit"
+                            "i compose · Shift+Tab Lead/All · Tab agent · Enter send live · ↑↓ scroll · 1/Esc Overview · Ctrl+Esc quit"
                         } else {
                             "↑↓ agent · ←→/Tab field · Enter edit/open · n rename · a add · s/S start/stop · C Comms · Ctrl+Esc quit"
                         }
@@ -10950,11 +11637,24 @@ impl App {
             }
         };
 
-        let right_status = if self.cfg.ui.show_system_stats {
+        let special_hint = self.find_hint().or_else(|| {
+            let waiting = self.waiting_here();
+            (waiting > 0 && self.focus == Focus::Center && self.active_orchestration.is_none())
+                .then(|| format!("{waiting} prompt(s) wait for this agent · Ctrl+B i show"))
+        });
+        let hint = match &special_hint {
+            Some(text) if self.overlay.is_none() && !self.prefix => text,
+            _ => hint,
+        };
+        let mut right_status = if self.cfg.ui.show_system_stats {
             crate::sysmon::format_stats_line(&self.sys_stats)
         } else {
             String::new()
         };
+        if self.awake.is_held() {
+            let gap = if right_status.is_empty() { "" } else { " · " };
+            right_status = format!("awake{gap}{right_status}");
+        }
         let deployed_tasks = self
             .tasks
             .iter()
@@ -11011,6 +11711,7 @@ impl App {
                 .get(self.active)
                 .map(|tab| format!("@tab:{}", tab.id))
         };
+        let selected_before = self.panel_selected.clone();
         for side in 0..2 {
             let order = &hits.action_order[side];
             let still_valid = self.panel_selected[side]
@@ -11028,6 +11729,10 @@ impl App {
                 self.panel_selected[side] = preferred.or_else(|| order.first().cloned());
             }
         }
+        if self.panel_selected != selected_before {
+            // The frame just drawn does not highlight the new selection yet.
+            self.needs_draw = true;
+        }
         let mut hits = hits;
         if hits.left_toggle.is_none() {
             hits.left_toggle = hits.action_rects[0]
@@ -11036,6 +11741,36 @@ impl App {
                 .map(|(rect, _)| *rect);
         }
         self.hits = hits;
+        self.sync_center_scroll();
+        if self.selecting_mouse {
+            self.capture_selected_rows();
+            if self.update_selection_end() {
+                self.needs_draw = true;
+            }
+        }
+    }
+
+    /// Bring stored scroll offsets in line with what was actually rendered, so
+    /// scrolling past an end never has to be undone row by row.
+    fn sync_center_scroll(&mut self) {
+        self.acp_view = None;
+        let Some(area) = self.hits.center_scroll else {
+            return;
+        };
+        if let Some(id) = &self.active_orchestration {
+            if let Some(scroll) = self.orch_scroll.get_mut(id) {
+                *scroll = (*scroll).min(area.max_top);
+            }
+        } else if let Some(id) = &self.active_project {
+            if let Some(scroll) = self.project_scroll.get_mut(id) {
+                *scroll = (*scroll).min(area.max_top);
+            }
+        } else if let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.terminal.is_acp()
+        {
+            tab.scrollback = area.max_top - area.top;
+            self.acp_view = Some((tab.id.clone(), area.rect.width, area.top, tab.scrollback));
+        }
     }
 
     pub fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> anyhow::Result<()>
@@ -11045,9 +11780,27 @@ impl App {
         if self.overlay.is_none() {
             self.overlay_scroll = 0;
         }
+        if self.selection.is_some() && self.selection_view != self.center_view_key() {
+            self.clear_selection();
+        }
+        self.update_find();
+        self.preview_color();
+        self.background_dirty = false;
+        self.shown_busy = self.active_terminal_busy();
+        // Before the screens are read, so output during the frame is announced.
+        for handle in self.tabs.iter().filter_map(|t| t.terminal.handle.as_ref()) {
+            handle.expect_output();
+        }
         let mut captured: Option<UiHits> = None;
         terminal.draw(|frame| {
-            captured = Some(self.render_frame(frame));
+            let hits = self.render_frame(frame);
+            if self.overlay.is_none() {
+                self.paint_find(frame, &hits);
+            }
+            let console = self.depth == konsol_ui::depth::ColorDepth::Sixteen
+                && std::env::var("TERM").is_ok_and(|t| t == "linux");
+            konsol_ui::depth::fit_frame(frame.buffer_mut(), self.depth, console, &self.theme);
+            captured = Some(hits);
         })?;
         if let Some(hits) = captured {
             self.apply_hits(hits);
@@ -11824,8 +12577,13 @@ pub(crate) fn append_model_effort_args(
                 args.push(m.to_string());
             }
             if effort != EffortLevel::Default {
+                // `max` exists from gpt-5.6 on; without a chosen model the
+                // user's default may be older.
+                let has_max = clean_model.is_some_and(|m| {
+                    m.starts_with("gpt-") && (!m.starts_with("gpt-5") || m.starts_with("gpt-5.6"))
+                });
                 let codex_effort = match effort {
-                    EffortLevel::Max => "xhigh",
+                    EffortLevel::Max if !has_max => "xhigh",
                     other => other.as_str(),
                 };
                 args.push("-c".to_string());
@@ -11859,6 +12617,7 @@ pub(crate) fn build_opencode_config_content(
     mcp_url: Option<&str>,
     model: Option<&str>,
     effort: EffortLevel,
+    plugin: Option<serde_json::Value>,
 ) -> Option<String> {
     let mut root = serde_json::Map::new();
     if let Some(url) = mcp_url.map(str::trim).filter(|u| !u.is_empty()) {
@@ -11883,6 +12642,9 @@ pub(crate) fn build_opencode_config_content(
         };
         root.insert("model".to_string(), serde_json::Value::String(value));
     }
+    if let Some(plugin) = plugin {
+        root.insert("plugins".to_string(), json!([plugin]));
+    }
     if root.is_empty() {
         None
     } else {
@@ -11894,33 +12656,12 @@ pub(crate) fn build_opencode_config_content(
 /// (OpenCode v2+), which ensures per-tab `OPENCODE_CONFIG_CONTENT` is honored instead
 /// of attaching to a shared background server.
 fn opencode_supports_standalone(program: &str) -> bool {
-    #[cfg(test)]
-    {
-        let _ = program;
-        false
-    }
-    #[cfg(not(test))]
-    {
-        use std::sync::{Mutex, OnceLock};
-        static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(map) = cache.lock()
-            && let Some(&supported) = map.get(program)
-        {
-            return supported;
-        }
-        let supported = std::process::Command::new(program)
-            .arg("--help")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| {
-                String::from_utf8_lossy(&out.stdout).contains("--standalone")
-                    || String::from_utf8_lossy(&out.stderr).contains("--standalone")
-            });
-        if let Ok(mut map) = cache.lock() {
-            map.insert(program.to_string(), supported);
-        }
-        supported
-    }
+    agent_link::cli_help(program).contains("--standalone")
+}
+
+/// A tab still works without its hooks, so failures are only logged.
+fn logged<T>(result: std::io::Result<T>) -> Option<T> {
+    result
+        .inspect_err(|err| tracing::warn!("agent link files not written: {err}"))
+        .ok()
 }

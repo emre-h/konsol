@@ -1,19 +1,36 @@
 //! Konsol — MCP-customisable terminal workspace and coding-agent orchestrator.
 
+mod agent_link;
 mod app;
+mod attention;
+mod awake;
+mod checkpoints;
 mod clipboard;
+mod color_picker;
 mod commands;
 mod config;
+mod conversations;
+mod desktop_notify;
+mod extras;
+mod features;
+mod find;
+mod github;
+mod kept;
+mod manage;
 mod models;
 mod orchestration;
+mod palette;
 mod plugins;
 mod projects;
 mod remotes;
+mod run_shells;
+mod schedules;
 mod store;
 mod sysmon;
 mod text_input;
 mod usage;
 mod worktree;
+mod worktree_setup;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -123,8 +140,36 @@ enum ConfigCmd {
     Init,
 }
 
+/// Hidden first argument that makes this process a terminal keeper.
+#[cfg(unix)]
+const KEEPER_ARG: &str = "keep-terminal";
+
+fn main() {
+    // Before anything else, as a keeper must stay small.
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == KEEPER_ARG) {
+        let code = i32::from(konsol_term::keeper::run().is_err());
+        std::process::exit(code);
+    }
+    run_cli();
+}
+
+#[cfg(unix)]
+fn keeper(state: &Path) -> Option<konsol_term::keeper::Keeper> {
+    // An update replaces the file, but this process can still be started.
+    let program = std::env::current_exe()
+        .ok()
+        .filter(|path| path.exists())
+        .or_else(|| cfg!(target_os = "linux").then(|| PathBuf::from("/proc/self/exe")))?;
+    Some(konsol_term::keeper::Keeper {
+        program,
+        args: vec![KEEPER_ARG.to_string()],
+        dir: state.join("terminals"),
+    })
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_cli() {
     let cli = Cli::parse();
     if let Err(err) = run(cli).await {
         eprintln!("konsol: {err:#}");
@@ -229,27 +274,16 @@ fn command_on_path(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Generate an unguessable per-session operator token for unscoped MCP clients
-/// (CLI bridge / human tools). Falls back to a time+pid hash if /dev/urandom is
-/// unavailable.
-fn generate_operator_token() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 24];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut bytes).is_ok()
-    {
-        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+/// Process ids are reused, so a leftover instance file may name any program.
+fn process_is_konsol(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(name) => name.trim() == "konsol",
+        // Without /proc (macOS) ask `ps`.
+        Err(_) => std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("konsol")),
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut h: u64 = 0xcbf29ce484222325 ^ nanos as u64;
-    for b in format!("operator:{nanos}:{}", std::process::id()).bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}{:016x}", nanos as u64 ^ 0x9e3779b97f4a7c15)
 }
 
 fn run_doctor() -> Result<()> {
@@ -398,6 +432,22 @@ fn setup_logging(state: &Path) -> Option<PathBuf> {
     if result.is_ok() { Some(log_path) } else { None }
 }
 
+/// At most about 60 frames per second.
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Make the next draw write every cell, without clearing the screen (which
+/// would flicker). Only the colors are poisoned: ratatui also compares symbols
+/// to decide about the second half of wide emoji.
+fn invalidate_frame<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) {
+    let buffer = terminal.current_buffer_mut();
+    buffer.reset();
+    for cell in &mut buffer.content {
+        cell.fg = ratatui::style::Color::Rgb(1, 2, 3);
+        cell.modifier = ratatui::style::Modifier::HIDDEN | ratatui::style::Modifier::RAPID_BLINK;
+    }
+    terminal.swap_buffers();
+}
+
 async fn run_tui(cli: Cli) -> Result<()> {
     let cwd = match &cli.cwd {
         Some(dir) => {
@@ -432,7 +482,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let (acp_tx, mut acp_rx) = unbounded_channel::<AcpEvent>();
     let (signal_tx, mut signal_rx) = unbounded_channel::<AppSignal>();
 
-    let operator_token = generate_operator_token();
+    let operator_token = crate::store::random_token();
     let mut running_server = None;
     let mut mcp_error: Option<String> = None;
     if cfg.mcp.enabled {
@@ -460,6 +510,9 @@ async fn run_tui(cli: Cli) -> Result<()> {
         started_at: chrono::Local::now().to_rfc3339(),
         operator_token: Some(operator_token.clone()),
     };
+    // Two running instances must not continue the same conversations.
+    let other_instance = InstanceInfo::read()
+        .is_ok_and(|other| other.pid != instance.pid && process_is_konsol(other.pid));
     if let Err(err) = instance.write() {
         tracing::warn!("could not write instance file: {err:#}");
     }
@@ -473,11 +526,29 @@ async fn run_tui(cli: Cli) -> Result<()> {
         signal_tx.clone(),
     );
     app.mcp_actual_port = running_server.as_ref().map(|s| s.port);
+    app.update_color_depth();
+    // Reading a CLI's help takes up to a second; do it before a tab needs it.
+    let programs: Vec<String> = app
+        .cfg
+        .agents
+        .iter()
+        .filter(|(name, _)| {
+            agent_link::AgentKind::from_name(Some(app.agent_family(name))).is_some()
+        })
+        .map(|(name, agent)| app.resolve_agent_command(name, &agent.command))
+        .filter(|program| app.program_available(program))
+        .collect();
+    std::thread::spawn(move || {
+        for program in programs {
+            agent_link::cli_help(&program);
+        }
+    });
     app.attach_store(StateStore::with_orchestrations_dir(
         &state,
         &orchestrations_dir(),
     ));
-    app.restore_persisted_state();
+    let saved_tabs = app.restore_persisted_state();
+    app.load_schedules(crate::config::konsol_home_dir().join("schedules.json"));
     app.prewarm_models();
     if let Some(err) = mcp_error {
         app.toast(format!("MCP server failed: {err}"), Tone::Danger);
@@ -487,7 +558,21 @@ async fn run_tui(cli: Cli) -> Result<()> {
     } else {
         Some((cli.initial[0].clone(), cli.initial[1..].to_vec()))
     };
-    app.open_initial(initial);
+    app.load_project_env(crate::config::konsol_home_dir().join("project-env.json"));
+    #[cfg(unix)]
+    {
+        app.keeper = keeper(&state);
+    }
+    let kept = app.kept_terminals();
+    std::thread::spawn(move || agent_link::sweep_stale_links(&kept));
+    let restored = if other_instance {
+        0
+    } else {
+        app.restore_tabs(saved_tabs)
+    };
+    if restored == 0 || initial.is_some() {
+        app.open_initial(initial);
+    }
 
     // --- Enter the alternate screen ------------------------------------
     enable_raw_mode().context("failed to enable raw mode")?;
@@ -533,12 +618,18 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Only polled while a selection is dragged past the edge of the pane.
+    let mut autoscroll = tokio::time::interval(Duration::from_millis(40));
+    autoscroll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_frame = std::time::Instant::now() - MIN_FRAME_INTERVAL;
+    let mut draw_now = false;
+    let mut repaint = false;
     let mut sigint = Box::pin(tokio::signal::ctrl_c());
     let (mcp_restart_tx, mut mcp_restart_rx) = unbounded_channel::<McpRestartOutcome>();
     let mut mcp_restart_gen: u64 = 0;
     let mut force_full_redraw = true;
-    // A full redraw is reserved for explicit/rare events (FocusGained, Resize,
-    // mouse Down and the manual Ctrl+B L refresh shortcut) so normal typing,
+    // A full redraw is reserved for explicit/rare events (FocusGained, Resize
+    // and the manual Ctrl+B L refresh shortcut) so normal typing, clicking,
     // dragging and wheel scrolling never incur a full-screen clear/flicker.
 
     loop {
@@ -604,8 +695,16 @@ async fn run_tui(cli: Cli) -> Result<()> {
         if app.needs_full_redraw {
             app.needs_full_redraw = false;
         }
-        if app.needs_draw || full_redraw {
+        // Bursts of output or input share a frame; the timer below makes sure
+        // that the last change is always drawn.
+        let frame_due = draw_now || last_frame.elapsed() >= MIN_FRAME_INTERVAL;
+        if full_redraw || (app.needs_draw && frame_due) {
             app.needs_draw = false;
+            draw_now = false;
+            if repaint {
+                repaint = false;
+                invalidate_frame(&mut terminal);
+            }
             if full_redraw {
                 force_full_redraw = false;
                 // Keep clear + full frame atomic on terminals that support
@@ -624,6 +723,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 tracing::error!("draw failed: {err:#}");
                 return Err(err).context("failed to draw the TUI");
             }
+            last_frame = std::time::Instant::now();
         }
         if app.should_quit {
             break;
@@ -664,6 +764,51 @@ async fn run_tui(cli: Cli) -> Result<()> {
                 app.on_mcp_server_restarted(enabled, requested_port, url, port, err);
                 app.needs_draw = true;
             }
+            // User input goes before output: a busy agent must not block keys,
+            // selecting or scrolling.
+            Some(event) = events.next() => {
+                match event {
+                    Ok(crossterm::event::Event::FocusLost) => app.window_focused = false,
+                    Ok(crossterm::event::Event::FocusGained) => {
+                        app.window_focused = true;
+                        force_full_redraw = true;
+                        app.needs_draw = true;
+                    }
+                    Ok(crossterm::event::Event::Resize(cols, rows)) => {
+                        force_full_redraw = true;
+                        app.handle_event(crossterm::event::Event::Resize(cols, rows));
+                        app.drain_pending().await;
+                        app.needs_draw = true;
+                    }
+                    Ok(event) => {
+                        let mouse = match &event {
+                            crossterm::event::Event::Mouse(m) => Some(m.kind),
+                            _ => None,
+                        };
+                        app.handle_event(event);
+                        app.drain_pending().await;
+                        // A click also heals a possibly stale screen, by writing
+                        // every cell again without clearing first.
+                        repaint |= matches!(mouse, Some(crossterm::event::MouseEventKind::Down(_)));
+                        if matches!(mouse, Some(crossterm::event::MouseEventKind::Moved)) {
+                            // Konsol has no hover effects; a program that reacts
+                            // to the mouse causes a frame with its output.
+                            app.background_dirty = true;
+                        } else {
+                            app.needs_draw = true;
+                        }
+                        // Rows must be seen to be copied, so never skip one.
+                        draw_now |= app.selecting_mouse;
+                    }
+                    Err(err) => tracing::warn!("terminal event error: {err}"),
+                }
+            }
+            _ = tokio::time::sleep_until((last_frame + MIN_FRAME_INTERVAL).into()),
+                if app.needs_draw => {}
+            _ = autoscroll.tick(), if app.autoscroll_step() != 0 => {
+                app.autoscroll_selection();
+                draw_now = true;
+            }
             Some(signal) = signal_rx.recv() => {
                 app.handle_signal(signal);
                 app.drain_pending().await;
@@ -675,12 +820,9 @@ async fn run_tui(cli: Cli) -> Result<()> {
                     app.handle_acp_event(more);
                 }
                 app.drain_pending().await;
-                app.needs_draw = true;
             }
             Some(envelope) = cmd_rx.recv() => {
-                let konsol_core::CommandEnvelope { caller, command, reply } = envelope;
-                let result = app.execute_command_as(caller, command).await;
-                let _ = reply.send(result);
+                app.handle_envelope(envelope).await;
                 app.drain_pending().await;
                 app.needs_draw = true;
             }
@@ -690,37 +832,6 @@ async fn run_tui(cli: Cli) -> Result<()> {
                     app.handle_terminal_event(more);
                 }
                 app.drain_pending().await;
-                app.needs_draw = true;
-            }
-            Some(event) = events.next() => {
-                match event {
-                    Ok(crossterm::event::Event::FocusGained) => {
-                        force_full_redraw = true;
-                        app.needs_draw = true;
-                    }
-                    Ok(crossterm::event::Event::Resize(cols, rows)) => {
-                        force_full_redraw = true;
-                        app.handle_event(crossterm::event::Event::Resize(cols, rows));
-                        app.drain_pending().await;
-                        app.needs_draw = true;
-                    }
-                    Ok(event) => {
-                        // Only click-down heals a possibly stale screen; drag,
-                        // scroll and release must stay incremental (no flicker).
-                        let mouse_trigger = matches!(
-                            &event,
-                            crossterm::event::Event::Mouse(m)
-                                if matches!(m.kind, crossterm::event::MouseEventKind::Down(_))
-                        );
-                        app.handle_event(event);
-                        app.drain_pending().await;
-                        if mouse_trigger {
-                            force_full_redraw = true;
-                        }
-                        app.needs_draw = true;
-                    }
-                    Err(err) => tracing::warn!("terminal event error: {err}"),
-                }
             }
             _ = tick.tick() => {
                 if app.on_tick() {
@@ -792,5 +903,36 @@ mod tests {
                 cmd: Some(ConfigCmd::Show)
             })
         ));
+    }
+
+    #[test]
+    fn invalidated_frame_rewrites_every_cell_and_heals_the_screen() {
+        use ratatui::{backend::TestBackend, buffer::Buffer, layout::Rect, widgets::Paragraph};
+        let text = "plain 世界 🚀 ⚙️ x\n\n  indented";
+        let mut terminal = Terminal::new(TestBackend::new(24, 4)).unwrap();
+        let draw = |t: &mut Terminal<TestBackend>| {
+            t.draw(|f| f.render_widget(Paragraph::new(text), f.area()))
+                .unwrap();
+        };
+        draw(&mut terminal);
+        let expected = terminal.backend().buffer().clone();
+        // Another program scribbled over the screen.
+        let area = Rect::new(0, 0, 24, 4);
+        let junk = Buffer::filled(area, ratatui::buffer::Cell::new("#"));
+        let cells = area.positions().map(|p| (p.x, p.y, &junk[p]));
+        ratatui::backend::Backend::draw(terminal.backend_mut(), cells).unwrap();
+        draw(&mut terminal);
+        assert_ne!(terminal.backend().buffer(), &expected);
+        invalidate_frame(&mut terminal);
+        draw(&mut terminal);
+        let healed = terminal.backend().buffer();
+        for p in area.positions() {
+            // The second half of a wide glyph belongs to the glyph.
+            let wide_tail =
+                p.x > 0 && konsol_ui::text::str_width(expected[(p.x - 1, p.y)].symbol()) > 1;
+            if !wide_tail {
+                assert_eq!(healed[p], expected[p], "{p}");
+            }
+        }
     }
 }

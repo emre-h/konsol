@@ -289,6 +289,10 @@ impl App {
             effort: EffortLevel::Default,
             role_label: None,
             remote: true,
+            permission_policy: None,
+            family: None,
+            env: Vec::new(),
+            setup: None,
         };
         match self.create_tab(launch, true, None) {
             Ok(_) => {

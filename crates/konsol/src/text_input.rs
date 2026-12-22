@@ -11,7 +11,7 @@ pub fn clamp_cursor(s: &str, cursor: usize) -> usize {
     cursor.min(char_count(s))
 }
 
-fn byte_index(s: &str, char_idx: usize) -> usize {
+pub fn byte_index(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
         .map(|(i, _)| i)

@@ -17,11 +17,26 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **MCP-programmable sidebars & custom dialogs** — Agents add text, lists, tables, key/value cards, progress bars, and clickable action buttons to either sidebar (`ui_add_widget`, `action_invoke`). They can also register modal dialogs (`ui_register_dialog`) with wrapped text, up to 8 fields and 8 action buttons using `{{field_id}}` substitution, then open them with `ui_open_dialog` or a toolbar/sidebar button. Dialog text inputs support paste and placeholders; long dialogs scroll to keep focus visible, and focused buttons show an action preview.
 - **Security model** — Custom dialogs are owned by the creating task/workspace; Read-only tasks cannot manage them, agents cannot edit/remove another agent's dialog, `permission_respond` is forbidden in dialog buttons, and `ui_open_dialog` is refused while another overlay is open or from background tabs. Critical commands (`sudo`, `git push`, production publish/deploy, home/root/system deletion, etc.) require explicit approval; dialog `run_command` actions show a confirmation modal instead of running silently. **Auto mode** auto-approves ordinary work while always asking for critical/out-of-scope operations. Always Allow rules persist only for safe in-bounds non-critical requests; `permission_policy = read_only` is enforced first and can never be bypassed.
 - **Orchestration workspace** — Persistent rooms under `~/.konsol/orchestrations/<id>.json` with roster, canonical workspace, goals, **Run #N** history, **Next Goal** backlog (**Fresh team + summary** or **Keep Lead**), roles (Lead/Manager, Implementation, Research, Planning, Test, Review, Custom), live model/effort discovery, per-agent colors, and PTY/ACP/Auto runtime switching.
-- **Agent Comms** — Boxed, sender-colored message stream with live team/target strip and filters, docked composer (`i` to type, `Tab` to change target), broadcast/direct routing, per-recipient read tracking, and queued delivery to unstarted teammates.
+- **Agent Comms** — Boxed, sender-colored message stream with live team/target strip and filters, docked composer (`i` to type; messages go to the lead agent by default, click `★ Lead` / `All` or press `Shift+Tab` to switch, `Tab` cycles single agents), broadcast/direct routing, per-recipient read tracking, and queued delivery to unstarted teammates.
 - **Structured tasks** — `task_create` / `delegate_task` / `task_orchestrate` with roles, scopes (`readonly`/`writable` path hints), DAG `depends_on` scheduling, worktrees + branch merge (`worktree_merge`, squash/cleanup), `verify_cmd` gates with retry feedback, and structured `task_complete` handoffs.
 - **Remote SSH/SFTP** — Save named connections (`~/.konsol/remotes/<id>.json`), edit them from the sidebar or right-click, open interactive `ssh`/`sftp` tabs, and keep failed tabs readable with preserved titles. SFTP IPv6 hosts and optional `-i` identity files are supported.
-- **Projects & folder picker** — Recent projects with nested orchestrations, Project Overview screen, hide/delete controls that never touch workspace files, and a macOS-safe `$HOME` folder picker (`Go`, `Choose`, `+ New Folder`, hidden files).
+- **Projects & folder picker** — Recent projects with nested orchestrations, Project Overview screen, hide/delete controls that never touch workspace files, and a macOS-safe `$HOME` folder picker (arrow keys and `Enter` walk through folders, click `Choose` to take the open one, `+ New Folder`, hidden files).
 - **Terminal & clipboard** — `vt100` PTY emulation with scrollback, bracketed paste, wheel scrolling, synchronized-output frame coalescing, OSC 0/2 title sync, OSC 52 clipboard forwarding, and drag-to-select copy (native clipboard + OSC 52).
+- **Waiting agents** — A tab whose agent finished, failed or asks something gets a `!`; `Ctrl+B w` jumps to the next one. While the Konsol window is not focused you also get a desktop notification (a terminal notification over SSH).
+- **Search** — `Ctrl+B f` finds tabs, tasks, projects, commands and past Claude Code and Codex conversations, and continues them.
+- **Undo a turn** — Konsol records the files of a Git repository before and after each agent turn in private refs (`refs/konsol/checkpoints/`). `Ctrl+B u` shows what would change and puts them back. Commits and the staging area are not touched.
+- **Worktree setup** — New worktrees get the project's untracked `.env*` files and can run a setup command that you approve per project (search for "Worktree setup command").
+- **Terminals that survive** — On Linux and macOS every terminal runs in a small process of its own. After a crash or a closed window the next Konsol takes over the running shells and agents. Quitting Konsol normally ends them. Other tabs are opened again and agents continue their conversation.
+- **Shells of a project** — A button in the action bar runs its command in a new shell, listed under its project in "Shells". The shell stays when the command ends or is stopped with `Ctrl+C`, and the button uses it again: a run that is still going is restarted. Other shells are in "General".
+- **Search and links in a tab** — `Ctrl+B /` searches the whole history of a tab, `Ctrl+B k` lists its web links and `Ctrl+click` opens one.
+- **Waiting prompts** — `Ctrl+B i` shows the prompts that wait for a busy agent; send one now or drop it.
+- **Worktree cleanup** — `Ctrl+B W` lists worktrees with their state and removes all finished ones at once. Those with uncommitted files are only removed one by one after a warning; branches with commits of their own are kept.
+- **Project variables** — Environment variables per project (search for "Project variables"), set for its shells, agents and checks, also in worktrees. Stored unencrypted in `~/.konsol/project-env.json`, which only you can read.
+- **Color picker** — Every color setting has a picker with saved colors of your own; Settings can reset the theme.
+- **Schedules** — `Ctrl+B s` starts tasks at fixed times while Konsol is open.
+- **Agent profiles** — `Ctrl+B e` adds a second Claude Code or Codex account and can hand new tasks to another agent when a plan is used up.
+- **GitHub** — `Ctrl+B g` lists pull requests and issues through the `gh` program, starts a task from an issue, sends failed checks to the agent and opens pull requests.
+- **Keep awake** — The computer does not go to sleep while an agent works.
 - **ACP Plugins installer** — Inspect and install ACP adapters (`opencode`, `claude-agent-acp`, `codex-acp`, `agy`) from Settings → ACP Plugins or `Ctrl+B P`.
 - **Persistence** — Tasks, worktrees, messages, permissions, ACP session IDs, dialogs, remotes, projects, and toolbars persist atomically to `~/.local/state/konsol/state.json` + `events.jsonl`; orchestrations persist separately under `~/.konsol/orchestrations/`.
 
@@ -35,6 +50,8 @@ cargo build --release
 # or install onto PATH:
 cargo install --path crates/konsol
 ```
+
+Every push to `main` is tested and published as a GitHub release with binaries for Linux and macOS (x86_64 and arm64), see `.github/workflows/release.yml`. macOS binaries are not notarized: run `xattr -d com.apple.quarantine konsol` once after a download with the browser.
 
 Config locations: macOS `~/Library/Application Support/konsol/config.toml`; Linux `~/.config/konsol/config.toml`. Use `konsol config` to print the path, `konsol config show` for defaults, and `konsol doctor` for diagnostics.
 
@@ -65,10 +82,14 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 | `Ctrl+Esc` / `Ctrl+Q` / `Ctrl+B q` | Quit confirmation |
 | `Ctrl+B` `1..9` / `n` / `p` | Switch tab / next / previous |
 | `Ctrl+B` `c` / `o` (or `a`) / `t` | New shell / agent picker / quick task wizard |
+| `Ctrl+B` `/` / `k` / `Ctrl+click` | Search this tab / list its links / open a link |
+| `Ctrl+B` `i` / `W` | Waiting prompts / clean up worktrees |
 | `Ctrl+B` `x` / `r` | Close active tab / rename tab |
 | `Ctrl+B` `h` / `l` / `Tab` | Focus left / right / cycle panels |
 | `Ctrl+B` `z` | Zoom center pane |
 | `Ctrl+B` `[` `]` / `{` `}` | Shrink / grow sidebars |
+| `Ctrl+B` `f` / `w` | Search / next waiting agent |
+| `Ctrl+B` `u` / `g` / `s` / `e` | Undo a turn / GitHub / schedules / agent profiles |
 | `Ctrl+B` `m` / `P` / `?` | MCP info / ACP Plugins / help |
 | `Ctrl+Shift+C` / `Ctrl+B y` | Copy selection or visible pane |
 | Sidebars: `↑↓`/`j k`, `Enter`, `PgUp/PgDn`, `Tab`, `Esc` | Select, activate, scroll, switch focus |
@@ -79,9 +100,23 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 
 `Ctrl+Esc` relies on kitty keyboard protocol support (kitty, Ghostty, WezTerm, iTerm2, foot); `Ctrl+Q` / `Ctrl+B q` opens the same quit dialog elsewhere.
 
+### Terminals
+
+Konsol runs in any terminal on Linux and macOS and sends only colors that it can show: all colors, 256 (older Terminal.app, GNU screen) or 16 (Linux console, which also gets plain borders). If the guess is wrong, for example over SSH, choose yourself in Settings → Terminal colors (`colors` under `[ui]`: `auto`, `truecolor`, `256`, `16`).
+
 ## MCP & Agent Integration
 
-Konsol serves Streamable HTTP MCP at `http://127.0.0.1:7777/mcp` and provider webhooks at `/hooks/event`. Every tab receives `KONSOL=1`, `KONSOL_MCP_URL`, `KONSOL_HOOK_URL`, `KONSOL_TASK_TOKEN`, `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (when applicable). ACP tasks get `mcpServers` injected in `session/new`; PTY tasks receive provider-specific MCP injection (`--mcp-config`, Codex `-c`, `OPENCODE_CONFIG_CONTENT`, or Antigravity `mcp_config.json`).
+Konsol serves Streamable HTTP MCP at `http://127.0.0.1:7777/mcp` and provider webhooks at `/hooks/event`. Every tab receives `KONSOL=1`, `KONSOL_MCP_URL`, `KONSOL_HOOK_URL`, `KONSOL_TASK_TOKEN`, `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (when applicable). ACP tasks get `mcpServers` injected in `session/new`; PTY tasks receive provider-specific MCP injection (`--mcp-config`, Codex `-c`, `OPENCODE_CONFIG_CONTENT`, or a per-tab `--add-dir` folder for Antigravity).
+
+What Konsol sets up for each agent it starts in a terminal. Everything applies to that tab only; your own agent configuration is not edited:
+
+| | Claude Code | OpenCode (v2) | Codex | Antigravity (`agy`) |
+|---|---|---|---|---|
+| Status reports | HTTP hooks via `--settings` | plugin | `notify` (end of turn only; your own `notify` still runs) | `hooks.json` (turn start and end) |
+| Continue a session on restart | `--resume` | `--session` | `codex resume` | `--conversation` |
+| Auto mode ON | `--permission-mode auto` | `--auto` | `--approve-for-me` | `--mode auto` |
+
+Flags you put in a preset's `args` win over these, `read_only` tasks never get the Auto mode flag, and a CLI whose `--help` does not list the Auto mode flag is started without it. A restarted agent opens a new session when it runs in a new worktree. In ACP mode the chosen model and effort are set through the session's config options.
 
 External clients can register manually (also shown in `Ctrl+B m`):
 
@@ -168,6 +203,8 @@ default_agent = "opencode"
 default_runtime = "auto"                  # auto | acp | pty
 default_permission_policy = "auto_in_worktree"
 auto_mode = true
+max_concurrent_tasks = 8                  # working tasks only (idle or blocked in a wait call: not counted); 0 = unlimited, excess waits queued
+verify_timeout_secs = 120                 # verify_cmd limit for task gates and merges
 scrollback_lines = 5000
 always_allow_rules = []
 
@@ -201,6 +238,34 @@ mcp_inject = "open_code_env"
 
 Built-in presets include `shell`, `claude`, `codex`, `opencode`, and `antigravity`; add custom presets under `[agents.<name>]`.
 
+### Agent features
+
+Each of these is on by default and has a switch in Settings under "Agents & worktrees":
+
+```toml
+[features]
+notifications = true
+keep_awake = true
+env_files = true
+worktree_setup = true
+checkpoints = true
+restore_tabs = true
+schedules = true
+```
+
+A profile is a normal agent entry with a `base` and its own environment:
+
+```toml
+[agents.claude-work]
+command = "claude"
+base = "claude"
+env = { CLAUDE_CONFIG_DIR = "/home/me/.konsol/profiles/claude-work" }
+
+[agents.claude]
+command = "claude"
+fallback = "claude-work"   # new tasks only, when the plan is used up
+```
+
 ## Architecture
 
 ```
@@ -227,7 +292,14 @@ Coverage includes widget/action validation, PTY I/O and terminal rendering, ACP 
 
 ## Known Limitations
 
-- Separate daemon / remote detach-attach is not yet implemented; state is persisted and restored on restart.
+- Notifications outside of Konsol need a terminal that reports focus; tmux does so only with `focus-events on`.
+- Keep awake may also refuse a manual suspend while agents work. Closing the lid still suspends most laptops.
+- Checkpoints skip files over 10 MB and ignored files, and are kept for 30 days, at most 100 per folder. A prompt typed directly into Codex has only the checkpoint after the turn.
+- Schedules run only while Konsol is open; a start missed by more than an hour is skipped.
+- Two running Konsol instances share one state file; the last one to save wins.
+
+- Terminals without a Konsol end after 24 hours. ACP agents end with Konsol and are resumed through their session. After a crash an agent can only reach Konsol's tools if the MCP port is the same. There is no remote attach.
+- Full-screen programs keep their own history, so `Ctrl+B /` only finds what they show. Hidden (OSC 8) link targets are not recognized.
 - ACP `session/load` resume depends on the adapter advertising `loadSession`.
 - Cross-machine agent delegation is out of scope; Konsol focuses on local repository/worktree orchestration.
 - CLI binary and ACP adapter names are configurable in `config.toml`.

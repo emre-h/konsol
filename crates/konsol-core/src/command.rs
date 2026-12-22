@@ -140,6 +140,8 @@ pub enum AppCommand {
     TaskList,
     TaskGet {
         task: String,
+        /// The caller is blocked until this task finishes (polled repeatedly).
+        waiting: bool,
     },
     TaskSend {
         task: String,

@@ -17,6 +17,9 @@ use konsol_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Note of tasks that were open when Konsol ended.
+pub(crate) const SESSION_ENDED: &str = "previous konsol session ended";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub version: u32,
@@ -43,10 +46,51 @@ pub struct PersistedState {
     pub remotes: Vec<RemoteConnection>,
     #[serde(default)]
     pub custom_dialogs: Vec<CustomDialog>,
+    #[serde(default)]
+    pub open_tabs: Vec<crate::extras::SavedTab>,
 }
 
 impl PersistedState {
     pub const CURRENT_VERSION: u32 = 1;
+}
+
+/// Generate an unguessable token for MCP callers. Falls back to a time+pid hash if /dev/urandom is
+/// unavailable.
+pub(crate) fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h: u64 = 0xcbf29ce484222325 ^ nanos as u64;
+    for b in format!("operator:{nanos}:{}", std::process::id()).bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}{:016x}", nanos as u64 ^ 0x9e3779b97f4a7c15)
+}
+
+/// Open for writing so that only the user can read the file.
+fn private_file(path: &Path, append: bool) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    // An older version may have created it readable for everyone.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// File-backed store living inside Konsol's state directory, plus universal
@@ -367,7 +411,9 @@ impl StateStore {
         }
         let tmp = self.snapshot_path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(state)?;
-        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+        private_file(&tmp, false)
+            .and_then(|mut file| file.write_all(&bytes))
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
         fs::rename(&tmp, &self.snapshot_path)
             .with_context(|| format!("failed to commit {}", self.snapshot_path.display()))?;
         Ok(())
@@ -385,12 +431,20 @@ impl StateStore {
         });
         let mut line = serde_json::to_string(&record)?;
         line.push('\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.events_path)?;
+        let mut file = private_file(&self.events_path, true)?;
         file.write_all(line.as_bytes())?;
         Ok(())
+    }
+
+    /// Keep an unreadable snapshot; the next save would replace it.
+    pub fn set_aside_snapshot(&self) {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let to = self
+            .snapshot_path
+            .with_extension(format!("json.unreadable-{stamp}"));
+        if fs::rename(&self.snapshot_path, &to).is_ok() {
+            tracing::warn!("kept the unreadable state as {}", to.display());
+        }
     }
 
     /// Load the last persisted snapshot and universal orchestrations from
@@ -429,6 +483,7 @@ impl StateStore {
                 global_toolbar: Vec::new(),
                 remotes: Vec::new(),
                 custom_dialogs: Vec::new(),
+                open_tabs: Vec::new(),
             }
         } else {
             return Ok(None);
@@ -438,10 +493,14 @@ impl StateStore {
             task.tab_id = None;
             task.terminal_id = None;
             task.verifying = false;
-            if !task.status.is_terminal() && task.status != TaskStatus::Queued {
+            task.wake_notices.clear();
+            // Queued tasks waited on a dependency or a free slot of the session
+            // that just ended; never auto-launch agents on the next startup.
+            if !task.status.is_terminal() {
                 task.status = TaskStatus::Cancelled;
+                task.pending_spec = None;
                 if task.note.is_none() {
-                    task.note = Some("previous konsol session ended".to_string());
+                    task.note = Some(SESSION_ENDED.to_string());
                 }
             }
         }
@@ -583,6 +642,7 @@ mod tests {
         let mut counters = HashMap::new();
         counters.insert("task".into(), 3);
         let state = PersistedState {
+            open_tabs: Vec::new(),
             version: PersistedState::CURRENT_VERSION,
             saved_at: "2026-12-19T10:00:00Z".into(),
             counters,
@@ -603,6 +663,8 @@ mod tests {
                 parent_id: None,
                 queue: Vec::new(),
                 parent_notified: false,
+                parent_needs_input_notified: false,
+                wake_notices: Vec::new(),
                 role: None,
                 scope: None,
                 depends_on: Vec::new(),
@@ -614,6 +676,7 @@ mod tests {
                 completion: None,
                 verification: None,
                 verifying: false,
+                verify_epoch: 0,
                 pending_spec: None,
                 model: None,
                 effort: konsol_core::EffortLevel::Default,
@@ -708,6 +771,7 @@ mod tests {
         }))
         .unwrap();
         let state = PersistedState {
+            open_tabs: Vec::new(),
             version: PersistedState::CURRENT_VERSION,
             saved_at: String::new(),
             counters: HashMap::new(),
@@ -747,6 +811,7 @@ mod tests {
             identity_file: None,
         };
         let state = PersistedState {
+            open_tabs: Vec::new(),
             version: PersistedState::CURRENT_VERSION,
             saved_at: "now".into(),
             counters: HashMap::new(),

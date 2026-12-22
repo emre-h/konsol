@@ -2,7 +2,7 @@
 
 use konsol_core::{
     ActivityEvent, AgentColor, Focus, OrchestrationMode, RemoteKind, Side, Task, TaskStatus, Tone,
-    ToolbarScope, TranscriptEntry, Widget,
+    ToolbarScope, Widget,
 };
 use konsol_term::TerminalHandle;
 use ratatui::layout::Rect;
@@ -75,6 +75,8 @@ pub struct NavProject<'a> {
     pub name: &'a str,
     pub active: bool,
     pub orchestrations: Vec<NavOrch<'a>>,
+    /// Terminals opened for this project.
+    pub shells: Vec<NavShell<'a>>,
 }
 
 /// One saved Remote SSH/SFTP connection shown under `Remote` in the left nav.
@@ -88,6 +90,7 @@ pub struct NavRemote<'a> {
 /// projects/orchestrations tree with "+ New shell", "+ New", and "≡ List".
 #[derive(Default)]
 pub struct NavModel<'a> {
+    /// Terminals that belong to no project shown here.
     pub shells: Vec<NavShell<'a>>,
     pub projects: Vec<NavProject<'a>>,
     pub total_projects: usize,
@@ -109,8 +112,12 @@ pub struct PanelModel<'a> {
 
 /// Structured transcript view for ACP-driven agent tabs.
 pub struct AcpTranscriptView<'a> {
-    pub entries: &'a [TranscriptEntry],
+    pub entries: &'a crate::transcript::Transcript,
+    /// Rows scrolled up from the bottom.
     pub scroll: usize,
+    /// Keep this content row on top instead of following the bottom, so new
+    /// output does not move text that is being read or selected.
+    pub pinned_top: Option<usize>,
     pub input: &'a str,
     pub input_cursor: usize,
     pub pending_permissions: usize,
@@ -245,6 +252,10 @@ pub struct OrchestrationView<'a> {
     pub comms_agents: Vec<CommsAgentSummary>,
     pub comms_filter: CommsFilter,
     pub comms_target_label: &'a str,
+    /// Selected recipient: 0 = everyone, else a `CommsAgentSummary::target_index`.
+    pub comms_target: usize,
+    /// Recipient index of the lead agent, if the room has one.
+    pub comms_lead: Option<usize>,
     pub comms_input: &'a str,
     pub comms_cursor: usize,
     pub comms_composing: bool,
@@ -321,6 +332,8 @@ pub struct TabChip<'a> {
     pub title: &'a str,
     pub alive: bool,
     pub active: bool,
+    /// Set while the agent waits for the user.
+    pub attention: Option<Tone>,
 }
 
 pub struct PickerItem<'a> {
@@ -353,16 +366,29 @@ pub struct NewThreadModel<'a> {
     pub error: Option<&'a str>,
 }
 
-/// Active mouse drag text selection inside the center pane (screen coordinates).
+/// Mouse text selection inside the center pane as `(column, content row)`, so it
+/// stays on its text while the pane scrolls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSelection {
-    pub start: (u16, u16),
-    pub end: (u16, u16),
+    pub start: (u16, usize),
+    pub end: (u16, usize),
+    /// Outside the scrollable part (e.g. the prompt line): rows count from the
+    /// top of the pane and never scroll.
+    pub fixed: bool,
+}
+
+/// Scroll state of the rendered center pane. `rect` is the scrollable part and
+/// `top` the content row shown in its first line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollArea {
+    pub rect: ratatui::layout::Rect,
+    pub top: usize,
+    pub max_top: usize,
 }
 
 impl TextSelection {
     /// Return endpoints ordered top-to-bottom, left-to-right as `((col, row), (col, row))`.
-    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+    pub fn normalized(&self) -> ((u16, usize), (u16, usize)) {
         if (self.start.1, self.start.0) <= (self.end.1, self.end.0) {
             (self.start, self.end)
         } else {
@@ -401,6 +427,9 @@ pub struct ProjectListItem<'a> {
 }
 
 pub enum OverlayModel<'a> {
+    Palette(crate::palette::PaletteView<'a>),
+    Color(crate::color::ColorView<'a>),
+    Form(crate::palette::FormView<'a>),
     Help,
     AgentPicker {
         selected: usize,
@@ -511,17 +540,8 @@ pub enum OverlayModel<'a> {
         version: &'a str,
         config_path: &'a str,
         accent: &'a str,
-        custom_hex: &'a str,
-        custom_hex_cursor: usize,
-        editing_hex: bool,
         nav_color: &'a str,
-        nav_hex: &'a str,
-        nav_hex_cursor: usize,
-        editing_nav_hex: bool,
         bg_color: &'a str,
-        bg_hex: &'a str,
-        bg_hex_cursor: usize,
-        editing_bg_hex: bool,
         mcp_enabled: bool,
         mcp_host: &'a str,
         mcp_port_input: &'a str,
@@ -531,6 +551,8 @@ pub enum OverlayModel<'a> {
         auto_mode: bool,
         show_system_stats: bool,
         show_usage_button: bool,
+        /// On/off settings shown below the plugins row: label, state, text.
+        switches: Vec<(&'static str, bool, &'static str)>,
         selected: usize,
         plugins_installed: usize,
         plugins_total: usize,
@@ -735,6 +757,7 @@ pub struct UiHits {
     pub center_rect: Option<Rect>,
     pub center_inner: Option<Rect>,
     pub center_lines: Vec<String>,
+    pub center_scroll: Option<ScrollArea>,
     pub right_rect: Option<Rect>,
     /// Every clickable line in each panel: (absolute line index, action id).
     pub action_positions: [Vec<(u16, String)>; 2],

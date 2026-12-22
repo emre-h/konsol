@@ -7,7 +7,7 @@
 //! - `DELETE` returns `204 No Content` (sessions are stateless).
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -56,6 +56,9 @@ impl McpState {
     }
 }
 
+/// Tool hooks carry whole tool results.
+const HOOK_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Default, Deserialize)]
 struct CallerQuery {
     #[serde(default)]
@@ -64,6 +67,13 @@ struct CallerQuery {
     tab: Option<String>,
     #[serde(default)]
     token: Option<String>,
+    /// Hook endpoint: `none` asks for an empty 200 answer, because agents
+    /// read a hook's response body as instructions.
+    #[serde(default)]
+    reply: Option<String>,
+    /// Hook endpoint: event name for agents that do not send one.
+    #[serde(default)]
+    event: Option<String>,
 }
 
 fn extract_caller(
@@ -123,7 +133,10 @@ pub fn router(state: McpState) -> Router {
             "/mcp",
             post(handle_post).get(handle_get).delete(handle_delete),
         )
-        .route("/hooks/event", post(handle_hook_event))
+        .route(
+            "/hooks/event",
+            post(handle_hook_event).layer(DefaultBodyLimit::max(HOOK_BODY_LIMIT)),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -189,8 +202,10 @@ async fn handle_hook_event(
     let event = payload
         .get("event")
         .or_else(|| payload.get("hook_event_name"))
+        .or_else(|| payload.get("hookEventName"))
         .or_else(|| payload.get("type"))
         .and_then(Value::as_str)
+        .or(query.event.as_deref())
         .unwrap_or("notification")
         .to_string();
     let task = payload
@@ -209,10 +224,13 @@ async fn handle_hook_event(
         .get("message")
         .or_else(|| payload.get("notification"))
         .or_else(|| payload.get("reason"))
+        .or_else(|| payload.get("last_assistant_message"))
+        .or_else(|| payload.get("last-assistant-message"))
+        .or_else(|| payload.get("tool_name"))
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    match state
+    let result = state
         .bus
         .call_as(
             caller,
@@ -224,8 +242,14 @@ async fn handle_hook_event(
                 payload: Some(payload),
             },
         )
-        .await
-    {
+        .await;
+    if query.reply.as_deref() == Some("none") {
+        if let Err(err) = &result {
+            tracing::debug!("hook event not applied: {err}");
+        }
+        return StatusCode::OK.into_response();
+    }
+    match result {
         Ok(val) => json_response(StatusCode::OK, val),
         Err(err) => json_response(
             StatusCode::BAD_REQUEST,

@@ -94,7 +94,6 @@ State directory (`~/.local/state/konsol/` or `$KONSOL_STATE_DIR`):
 - `instance.json`: live instance discovery metadata
 - `state.json`: atomic snapshot of tasks, worktrees, messages, permissions, and ACP `session_id`s
 - `events.jsonl`: append-only JSONL event log
-- `mcp-configs/`: auto-generated per-tab `--mcp-config` files for Claude Code PTY sessions
 - `konsol.log`: tracing logs
 
 ---

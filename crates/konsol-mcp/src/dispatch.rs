@@ -742,7 +742,15 @@ pub async fn call_tool(
         "task_list" => run_as(bus, caller, AppCommand::TaskList).await,
         "task_get" => {
             let a: TaskGetArgs = parse(args)?;
-            run_as(bus, caller, AppCommand::TaskGet { task: a.task }).await
+            run_as(
+                bus,
+                caller,
+                AppCommand::TaskGet {
+                    task: a.task,
+                    waiting: false,
+                },
+            )
+            .await
         }
         "task_send" => {
             let a: TaskSendArgs = parse(args)?;
@@ -1192,6 +1200,7 @@ async fn wait_for_task(
                 caller.clone(),
                 AppCommand::TaskGet {
                     task: task_ref.to_string(),
+                    waiting: true,
                 },
             )
             .await
