@@ -1084,6 +1084,9 @@ pub struct Project {
     /// Per-project customizable Action Ribbon buttons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub toolbar: Vec<ToolbarButton>,
+    /// Runs in each new worktree before its agent starts. Only the user sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_command: Option<String>,
 }
 
 /// Transport type for a saved Remote connection in the left sidebar.
@@ -1295,6 +1298,8 @@ pub enum AgentColor {
     Purple,
     Teal,
     White,
+    /// Any other color, chosen in the color picker.
+    Custom(u8, u8, u8),
 }
 
 impl AgentColor {
@@ -1325,6 +1330,7 @@ impl AgentColor {
             Self::Purple => "purple",
             Self::Teal => "teal",
             Self::White => "white",
+            Self::Custom(..) => "custom",
         }
     }
 
@@ -1341,6 +1347,7 @@ impl AgentColor {
             Self::Purple => "Purple",
             Self::Teal => "Teal",
             Self::White => "White",
+            Self::Custom(..) => "Custom",
         }
     }
 
@@ -1378,6 +1385,7 @@ impl AgentColor {
             Self::Purple => Some((186, 148, 255)),
             Self::Teal => Some((78, 205, 180)),
             Self::White => Some((236, 240, 248)),
+            Self::Custom(r, g, b) => Some((r, g, b)),
         }
     }
 }

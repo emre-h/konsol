@@ -3,7 +3,9 @@
 //! The crate is a pure renderer: [`draw`] takes a [`ScreenModel`] built by the
 //! application and returns [`UiHits`] describing what the user can click.
 
+pub mod color;
 pub mod model;
+pub mod palette;
 pub mod panel_lines;
 pub mod render;
 pub mod terminal;

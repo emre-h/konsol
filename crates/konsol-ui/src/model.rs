@@ -329,6 +329,8 @@ pub struct TabChip<'a> {
     pub title: &'a str,
     pub alive: bool,
     pub active: bool,
+    /// Set while the agent waits for the user.
+    pub attention: Option<Tone>,
 }
 
 pub struct PickerItem<'a> {
@@ -422,6 +424,9 @@ pub struct ProjectListItem<'a> {
 }
 
 pub enum OverlayModel<'a> {
+    Palette(crate::palette::PaletteView<'a>),
+    Color(crate::color::ColorView<'a>),
+    Form(crate::palette::FormView<'a>),
     Help,
     AgentPicker {
         selected: usize,
@@ -532,17 +537,8 @@ pub enum OverlayModel<'a> {
         version: &'a str,
         config_path: &'a str,
         accent: &'a str,
-        custom_hex: &'a str,
-        custom_hex_cursor: usize,
-        editing_hex: bool,
         nav_color: &'a str,
-        nav_hex: &'a str,
-        nav_hex_cursor: usize,
-        editing_nav_hex: bool,
         bg_color: &'a str,
-        bg_hex: &'a str,
-        bg_hex_cursor: usize,
-        editing_bg_hex: bool,
         mcp_enabled: bool,
         mcp_host: &'a str,
         mcp_port_input: &'a str,
@@ -552,6 +548,8 @@ pub enum OverlayModel<'a> {
         auto_mode: bool,
         show_system_stats: bool,
         show_usage_button: bool,
+        /// On/off settings shown below the plugins row: label, state, text.
+        switches: Vec<(&'static str, bool, &'static str)>,
         selected: usize,
         plugins_installed: usize,
         plugins_total: usize,

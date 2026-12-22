@@ -2,19 +2,34 @@
 
 mod agent_link;
 mod app;
+mod attention;
+mod awake;
+mod checkpoints;
 mod clipboard;
+mod color_picker;
 mod commands;
 mod config;
+mod conversations;
+mod desktop_notify;
+mod extras;
+mod features;
+mod find;
+mod github;
+mod kept;
+mod manage;
 mod models;
 mod orchestration;
+mod palette;
 mod plugins;
 mod projects;
 mod remotes;
+mod schedules;
 mod store;
 mod sysmon;
 mod text_input;
 mod usage;
 mod worktree;
+mod worktree_setup;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -124,8 +139,36 @@ enum ConfigCmd {
     Init,
 }
 
+/// Hidden first argument that makes this process a terminal keeper.
+#[cfg(unix)]
+const KEEPER_ARG: &str = "keep-terminal";
+
+fn main() {
+    // Before anything else, as a keeper must stay small.
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == KEEPER_ARG) {
+        let code = i32::from(konsol_term::keeper::run().is_err());
+        std::process::exit(code);
+    }
+    run_cli();
+}
+
+#[cfg(unix)]
+fn keeper(state: &Path) -> Option<konsol_term::keeper::Keeper> {
+    // An update replaces the file, but this process can still be started.
+    let program = std::env::current_exe()
+        .ok()
+        .filter(|path| path.exists())
+        .or_else(|| cfg!(target_os = "linux").then(|| PathBuf::from("/proc/self/exe")))?;
+    Some(konsol_term::keeper::Keeper {
+        program,
+        args: vec![KEEPER_ARG.to_string()],
+        dir: state.join("terminals"),
+    })
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_cli() {
     let cli = Cli::parse();
     if let Err(err) = run(cli).await {
         eprintln!("konsol: {err:#}");
@@ -230,27 +273,16 @@ fn command_on_path(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Generate an unguessable per-session operator token for unscoped MCP clients
-/// (CLI bridge / human tools). Falls back to a time+pid hash if /dev/urandom is
-/// unavailable.
-fn generate_operator_token() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 24];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut bytes).is_ok()
-    {
-        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+/// Process ids are reused, so a leftover instance file may name any program.
+fn process_is_konsol(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(name) => name.trim() == "konsol",
+        // Without /proc (macOS) ask `ps`.
+        Err(_) => std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("konsol")),
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut h: u64 = 0xcbf29ce484222325 ^ nanos as u64;
-    for b in format!("operator:{nanos}:{}", std::process::id()).bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}{:016x}", nanos as u64 ^ 0x9e3779b97f4a7c15)
 }
 
 fn run_doctor() -> Result<()> {
@@ -449,7 +481,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let (acp_tx, mut acp_rx) = unbounded_channel::<AcpEvent>();
     let (signal_tx, mut signal_rx) = unbounded_channel::<AppSignal>();
 
-    let operator_token = generate_operator_token();
+    let operator_token = crate::store::random_token();
     let mut running_server = None;
     let mut mcp_error: Option<String> = None;
     if cfg.mcp.enabled {
@@ -477,6 +509,9 @@ async fn run_tui(cli: Cli) -> Result<()> {
         started_at: chrono::Local::now().to_rfc3339(),
         operator_token: Some(operator_token.clone()),
     };
+    // Two running instances must not continue the same conversations.
+    let other_instance = InstanceInfo::read()
+        .is_ok_and(|other| other.pid != instance.pid && process_is_konsol(other.pid));
     if let Err(err) = instance.write() {
         tracing::warn!("could not write instance file: {err:#}");
     }
@@ -495,12 +530,13 @@ async fn run_tui(cli: Cli) -> Result<()> {
         .cfg
         .agents
         .iter()
-        .filter(|(name, _)| agent_link::AgentKind::from_name(Some(name.as_str())).is_some())
+        .filter(|(name, _)| {
+            agent_link::AgentKind::from_name(Some(app.agent_family(name))).is_some()
+        })
         .map(|(name, agent)| app.resolve_agent_command(name, &agent.command))
         .filter(|program| app.program_available(program))
         .collect();
     std::thread::spawn(move || {
-        agent_link::sweep_stale_links();
         for program in programs {
             agent_link::cli_help(&program);
         }
@@ -509,7 +545,8 @@ async fn run_tui(cli: Cli) -> Result<()> {
         &state,
         &orchestrations_dir(),
     ));
-    app.restore_persisted_state();
+    let saved_tabs = app.restore_persisted_state();
+    app.load_schedules(crate::config::konsol_home_dir().join("schedules.json"));
     app.prewarm_models();
     if let Some(err) = mcp_error {
         app.toast(format!("MCP server failed: {err}"), Tone::Danger);
@@ -519,7 +556,21 @@ async fn run_tui(cli: Cli) -> Result<()> {
     } else {
         Some((cli.initial[0].clone(), cli.initial[1..].to_vec()))
     };
-    app.open_initial(initial);
+    app.load_project_env(crate::config::konsol_home_dir().join("project-env.json"));
+    #[cfg(unix)]
+    {
+        app.keeper = keeper(&state);
+    }
+    let kept = app.kept_terminals();
+    std::thread::spawn(move || agent_link::sweep_stale_links(&kept));
+    let restored = if other_instance {
+        0
+    } else {
+        app.restore_tabs(saved_tabs)
+    };
+    if restored == 0 || initial.is_some() {
+        app.open_initial(initial);
+    }
 
     // --- Enter the alternate screen ------------------------------------
     enable_raw_mode().context("failed to enable raw mode")?;
@@ -715,7 +766,9 @@ async fn run_tui(cli: Cli) -> Result<()> {
             // selecting or scrolling.
             Some(event) = events.next() => {
                 match event {
+                    Ok(crossterm::event::Event::FocusLost) => app.window_focused = false,
                     Ok(crossterm::event::Event::FocusGained) => {
+                        app.window_focused = true;
                         force_full_redraw = true;
                         app.needs_draw = true;
                     }

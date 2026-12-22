@@ -868,7 +868,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "worktree_remove",
             title: "Remove git worktree",
-            description: "Remove a Konsol-managed git worktree and optionally delete its branch. Fails on dirty worktrees unless force=true.",
+            description: "Remove a Konsol-managed git worktree and optionally delete its branch. A branch with commits that are on no other branch is kept. Fails on dirty worktrees unless force=true.",
             input_schema: obj(
                 json!({
                     "path": {"type": "string", "description": "Worktree path as returned by worktree_create/worktree_list."},

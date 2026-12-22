@@ -319,7 +319,19 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
         };
         let head = Line::from(vec![
             Span::styled(format!(" {} ", i + 1), num_style),
-            Span::styled("● ", Style::new().fg(dot_color)),
+            match tab.attention {
+                Some(tone) => Span::styled(
+                    "! ",
+                    Style::new()
+                        .fg(if tab.active {
+                            theme.terminal_bg
+                        } else {
+                            theme.tone(tone)
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                None => Span::styled("● ", Style::new().fg(dot_color)),
+            },
             Span::styled(title, title_style),
             Span::styled(" ", Style::default()),
         ]);
@@ -1262,6 +1274,28 @@ fn render_project_screen(
     })
 }
 
+impl crate::Transcript {
+    /// The text as drawn in a pane of `area_width`, one string per row.
+    pub fn text_rows(&self, area_width: u16) -> Vec<String> {
+        let (width, body_w) = transcript_widths(area_width);
+        let theme = Theme::default();
+        self.rows(body_w, 0, self.height(body_w))
+            .into_iter()
+            .map(|row| match row {
+                Row::Header(entry) => transcript_header(entry, width, &theme).to_string(),
+                Row::Body(_, body, i) => format!("    {}", body[i]),
+                Row::Blank => String::new(),
+            })
+            .collect()
+    }
+}
+
+/// Width of the transcript and of the text in it.
+fn transcript_widths(area_width: u16) -> (usize, usize) {
+    let width = area_width.saturating_sub(2).max(8) as usize;
+    (width, width.saturating_sub(4).max(8))
+}
+
 fn render_acp_transcript(
     frame: &mut Frame,
     area: Rect,
@@ -1272,7 +1306,7 @@ fn render_acp_transcript(
     let input_h: u16 = if area.height >= 4 { 2 } else { 0 };
     let body_h = area.height.saturating_sub(input_h);
     let body_rect = Rect::new(area.x, area.y, area.width, body_h);
-    let width = area.width.saturating_sub(2).max(8) as usize;
+    let (width, body_w) = transcript_widths(area.width);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(sid) = view.session_id {
@@ -1304,7 +1338,6 @@ fn render_acp_transcript(
         ));
     }
 
-    let body_w = width.saturating_sub(4).max(8);
     let intro = lines.len();
     let total = intro + view.entries.height(body_w);
     let visible_h = body_h as usize;
@@ -3136,21 +3169,17 @@ fn focus_follow_scroll(
 }
 
 fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
-    if selected < preset_count {
-        (3 + selected) as u16
-    } else {
-        match selected - preset_count {
-            0 => (3 + preset_count) as u16,      // custom hex
-            1 => (3 + preset_count + 1) as u16,  // navigation color
-            2 => (3 + preset_count + 2) as u16,  // general background
-            3 => (3 + preset_count + 3) as u16,  // auto mode
-            4 => (3 + preset_count + 4) as u16,  // system stats
-            5 => (3 + preset_count + 5) as u16,  // usage button
-            6 => (3 + preset_count + 8) as u16,  // MCP toggle
-            7 => (3 + preset_count + 9) as u16,  // MCP port
-            _ => (3 + preset_count + 11) as u16, // plugins
-        }
-    }
+    let row = match selected.saturating_sub(preset_count) {
+        // Colors, auto mode, system stats and usage button.
+        0..=6 => 3 + selected,
+        // Blank line and heading, then MCP toggle and port.
+        7 | 8 => 5 + selected,
+        // Blank line, then plugins.
+        9 => 6 + selected,
+        // Blank line and heading, then one row per switch.
+        _ => 8 + selected,
+    };
+    row as u16
 }
 
 fn task_manager_title_width(avail_width: u16) -> usize {
@@ -3236,6 +3265,66 @@ fn task_manager_layout(view: &TaskManagerView) -> (Vec<TaskManagerEntry>, usize,
     (entries, win_start, win_end)
 }
 
+/// Red, green and blue of any terminal color; the first 16 as in xterm.
+fn color_rgb(color: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
+    let index = match color {
+        Color::Rgb(r, g, b) => return (r, g, b),
+        Color::Reset => return default,
+        Color::Indexed(i) => i,
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::DarkGray => 8,
+        Color::LightRed => 9,
+        Color::LightGreen => 10,
+        Color::LightYellow => 11,
+        Color::LightBlue => 12,
+        Color::LightMagenta => 13,
+        Color::LightCyan => 14,
+        Color::White => 15,
+    };
+    match index {
+        7 => (229, 229, 229),
+        8 => (127, 127, 127),
+        0..=15 => {
+            let on = if index < 8 { 205 } else { 255 };
+            let part = |bit: u8| if index & bit != 0 { on } else { 0 };
+            (part(1), part(2), part(4))
+        }
+        16..=231 => {
+            let part = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+            let i = index - 16;
+            (part(i / 36), part(i / 6 % 6), part(i % 6))
+        }
+        _ => {
+            let gray = 8 + 10 * (index - 232);
+            (gray, gray, gray)
+        }
+    }
+}
+
+/// Lay a dark filter over what is already drawn in `area`.
+fn darken(buf: &mut Buffer, area: Rect, theme: &Theme) {
+    let shade = |color: Color, default: Color| {
+        let (r, g, b) = color_rgb(color, color_rgb(default, (0, 0, 0)));
+        let part = |v: u8| (u16::from(v) * 45 / 100) as u8;
+        Color::Rgb(part(r), part(g), part(b))
+    };
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.fg = shade(cell.fg, theme.text);
+            cell.bg = shade(cell.bg, theme.bg);
+        }
+    }
+}
+
 fn render_overlay(
     frame: &mut Frame,
     overlay: &OverlayModel<'_>,
@@ -3245,6 +3334,18 @@ fn render_overlay(
     area: Rect,
 ) -> Vec<(Rect, String)> {
     let (title, width_pref, body): (&str, u16, Vec<Line<'static>>) = match overlay {
+        OverlayModel::Palette(view) => {
+            let (width, lines) = view.lines(theme);
+            (view.title, width, lines)
+        }
+        OverlayModel::Color(view) => {
+            let (width, lines) = view.lines(theme);
+            ("Choose a color", width, lines)
+        }
+        OverlayModel::Form(view) => {
+            let (width, lines) = view.lines(theme);
+            (view.title, width, lines)
+        }
         OverlayModel::Help => ("Help & keybindings", 72, help_lines(theme, 68)),
         OverlayModel::AgentPicker { selected, items } => {
             let mut lines = Vec::new();
@@ -3808,6 +3909,14 @@ fn render_overlay(
                     Span::styled(format!("  {preview}"), Style::new().fg(fg)),
                 ]));
             }
+            let is_sel = *selected == AgentColor::ALL.len();
+            let style = if is_sel {
+                Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
+            } else {
+                Style::new().fg(theme.info)
+            };
+            let marker = if is_sel { "▸ " } else { "  " };
+            lines.push(plain_line(format!("{marker}+  Pick another color…"), style));
             lines.push(Line::default());
             lines.push(plain_line(
                 format!("Color for {agent_label} · ↑↓/scroll choose · Enter select · Esc cancel"),
@@ -4247,17 +4356,8 @@ fn render_overlay(
             version,
             config_path,
             accent,
-            custom_hex,
-            custom_hex_cursor,
-            editing_hex,
             nav_color,
-            nav_hex,
-            nav_hex_cursor,
-            editing_nav_hex,
             bg_color,
-            bg_hex,
-            bg_hex_cursor,
-            editing_bg_hex,
             mcp_enabled,
             mcp_host,
             mcp_port_input,
@@ -4267,6 +4367,7 @@ fn render_overlay(
             auto_mode,
             show_system_stats,
             show_usage_button,
+            switches,
             selected,
             plugins_installed,
             plugins_total,
@@ -4291,7 +4392,7 @@ fn render_overlay(
                     Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
                 ),
             ];
-            let editing_any = *editing_hex || *editing_nav_hex || *editing_bg_hex || *editing_port;
+            let editing_any = *editing_port;
             for (i, &preset) in ThemeAccentPreset::ALL.iter().enumerate() {
                 let is_sel = *selected == i && !editing_any;
                 let is_active = ThemeAccentPreset::parse(accent) == Some(preset);
@@ -4327,128 +4428,43 @@ fn render_overlay(
                 ]));
             }
             let hex_idx = ThemeAccentPreset::ALL.len();
-            let hex_sel = (*selected == hex_idx && !editing_any) || *editing_hex;
-            let hex_marker = if hex_sel { "▸ " } else { "  " };
-            let mut hex_spans = vec![
-                Span::styled(hex_marker, Style::new().fg(theme.accent)),
-                Span::styled(
-                    "Custom Hex: ",
-                    if hex_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_hex {
-                hex_spans.extend(input_spans(
-                    custom_hex,
-                    *custom_hex_cursor,
-                    16,
+            let row = |idx: usize, label: &'static str| {
+                let chosen = *selected == idx && !editing_any;
+                let style = if chosen {
                     Style::new()
                         .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let hex_display = if custom_hex.is_empty() {
-                    "#RRGGBB (press Enter to enter custom hex)".to_string()
+                        .fg(theme.selection_fg)
+                        .add_modifier(Modifier::BOLD)
                 } else {
-                    custom_hex.to_string()
+                    Style::new().fg(theme.muted)
                 };
-                hex_spans.push(Span::styled(hex_display, Style::new().fg(theme.info)));
+                let marker = if chosen { "▸ " } else { "  " };
+                vec![
+                    Span::styled(marker, Style::new().fg(theme.accent)),
+                    Span::styled(label, style),
+                ]
+            };
+            let info = Style::new().fg(theme.info);
+            let custom = parse_hex_rgb(accent).map(|_| *accent);
+            for (offset, label, color) in [
+                (0, "Custom accent: ", custom),
+                (1, "Navigation color: ", Some(*nav_color)),
+                (2, "General background: ", Some(*bg_color)),
+            ] {
+                let mut spans = row(hex_idx + offset, label);
+                if let Some((r, g, b)) = color.and_then(parse_hex_rgb) {
+                    spans.push(Span::styled("██ ", Style::new().fg(Color::Rgb(r, g, b))));
+                }
+                let text = color.map_or("Enter to pick a color".to_string(), |c| {
+                    format!("{c}  (Enter to pick)")
+                });
+                spans.push(Span::styled(text, info));
+                lines.push(Line::from(spans));
             }
-            lines.push(Line::from(hex_spans));
-            let nav_idx = hex_idx + 1;
-            let nav_sel = (*selected == nav_idx && !editing_any) || *editing_nav_hex;
-            let mut nav_spans = vec![
-                Span::styled(
-                    if nav_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "Navigation color: ",
-                    if nav_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_nav_hex {
-                nav_spans.extend(input_spans(
-                    nav_hex,
-                    *nav_hex_cursor,
-                    16,
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let swatch = parse_hex_rgb(nav_color)
-                    .map(|(r, g, b)| Color::Rgb(r, g, b))
-                    .unwrap_or(theme.surface);
-                nav_spans.push(Span::styled("██ ", Style::new().fg(swatch)));
-                nav_spans.push(Span::styled(
-                    format!("{nav_color}  (Enter to edit)"),
-                    Style::new().fg(theme.info),
-                ));
-            }
-            lines.push(Line::from(nav_spans));
-            let bg_idx = hex_idx + 2;
-            let bg_sel = (*selected == bg_idx && !editing_any) || *editing_bg_hex;
-            let mut bg_spans = vec![
-                Span::styled(
-                    if bg_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "General background: ",
-                    if bg_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_bg_hex {
-                bg_spans.extend(input_spans(
-                    bg_hex,
-                    *bg_hex_cursor,
-                    16,
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                let swatch = parse_hex_rgb(bg_color)
-                    .map(|(r, g, b)| Color::Rgb(r, g, b))
-                    .unwrap_or(theme.bg);
-                bg_spans.push(Span::styled("██ ", Style::new().fg(swatch)));
-                bg_spans.push(Span::styled(
-                    format!("{bg_color}  (Enter to edit)"),
-                    Style::new().fg(theme.info),
-                ));
-            }
-            lines.push(Line::from(bg_spans));
-            let auto_idx = hex_idx + 3;
+            let mut spans = row(hex_idx + 3, "Reset theme: ");
+            spans.push(Span::styled("back to the original colors", info));
+            lines.push(Line::from(spans));
+            let auto_idx = hex_idx + 4;
             let auto_sel = *selected == auto_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4556,7 +4572,7 @@ fn render_overlay(
                 Span::styled(srv_dot, Style::new().fg(srv_color)),
                 Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
             ]));
-            let mcp_toggle_idx = hex_idx + 6;
+            let mcp_toggle_idx = hex_idx + 7;
             let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4587,7 +4603,7 @@ fn render_overlay(
                     }),
                 ),
             ]));
-            let mcp_port_idx = hex_idx + 7;
+            let mcp_port_idx = hex_idx + 8;
             let mcp_port_sel = (*selected == mcp_port_idx && !editing_any) || *editing_port;
             let mut port_spans = vec![
                 Span::styled(
@@ -4626,7 +4642,7 @@ fn render_overlay(
             }
             lines.push(Line::from(port_spans));
             lines.push(Line::default());
-            let plug_idx = hex_idx + 8;
+            let plug_idx = hex_idx + 9;
             let plug_sel = *selected == plug_idx && !editing_any;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -4648,6 +4664,36 @@ fn render_overlay(
                     },
                 ),
             ]));
+            lines.push(Line::default());
+            lines.push(plain_line(
+                "Agents & worktrees",
+                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+            ));
+            for (i, (label, on, text)) in switches.iter().enumerate() {
+                let sel = *selected == plug_idx + 1 + i && !editing_any;
+                let label_style = if sel {
+                    Style::new()
+                        .bg(theme.selection_bg)
+                        .fg(theme.selection_fg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(theme.muted)
+                };
+                let (mark, color) = if *on {
+                    ("[x] ON  — ", theme.success)
+                } else {
+                    ("[ ] OFF — ", theme.warning)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(if sel { "▸ " } else { "  " }, Style::new().fg(theme.accent)),
+                    Span::styled(format!("{label}:"), label_style),
+                    Span::raw(" ".repeat(17usize.saturating_sub(str_width(label)))),
+                    Span::styled(
+                        format!("{mark}{text}"),
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
             if let Some(err) = error {
                 lines.push(plain_line(
                     format!("✗ {err}"),
@@ -5764,6 +5810,12 @@ fn render_overlay(
         w,
         h,
     );
+    // The color picker shows its color on the screen behind it.
+    if !matches!(overlay, OverlayModel::Color(_)) {
+        // The last row tells the keys of the dialog.
+        let behind = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        darken(frame.buffer_mut(), behind, theme);
+    }
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -5873,6 +5925,9 @@ fn render_overlay(
     );
     // Rows of the agent pickers and ConfirmQuit buttons are clickable.
     match overlay {
+        OverlayModel::Palette(view) => overlay_hits = view.hits(padded),
+        OverlayModel::Color(view) => overlay_hits = view.hits(padded),
+        OverlayModel::Form(view) => overlay_hits = view.hits(padded),
         OverlayModel::AgentPicker { items, .. } => {
             for i in 0..items.len() {
                 let row = i as u16;
@@ -5958,7 +6013,7 @@ fn render_overlay(
             }
         }
         OverlayModel::OrchColorPicker { .. } => {
-            for i in 0..AgentColor::ALL.len() {
+            for i in 0..=AgentColor::ALL.len() {
                 let row = i as u16;
                 if row < padded.height {
                     overlay_hits.push((
@@ -6093,7 +6148,7 @@ fn render_overlay(
                 }
             }
         }
-        OverlayModel::Settings { .. } => {
+        OverlayModel::Settings { switches, .. } => {
             let visible_y = |row: u16| -> Option<u16> {
                 row.checked_sub(scroll_y)
                     .filter(|r| *r < padded.height)
@@ -6129,49 +6184,61 @@ fn render_overlay(
                     "@settings:bg-color".into(),
                 ));
             }
-            // hex_row +3 Auto, +4 System stats, +5 Usage button, +6 blank,
-            // +7 MCP header, +8 toggle, +9 port, +10 blank, +11 plugins.
-            let auto_row = hex_row + 3;
+            if let Some(y) = visible_y(hex_row + 3) {
+                let row = Rect::new(padded.x, y, padded.width, 1);
+                overlay_hits.push((row, "@settings:reset-theme".into()));
+            }
+            // hex_row +4 Auto, +5 System stats, +6 Usage button, +7 blank,
+            // +8 MCP header, +9 toggle, +10 port, +11 blank, +12 plugins.
+            let auto_row = hex_row + 4;
             if let Some(y) = visible_y(auto_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:auto-mode".into(),
                 ));
             }
-            let system_row = hex_row + 4;
+            let system_row = hex_row + 5;
             if let Some(y) = visible_y(system_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:system-stats".into(),
                 ));
             }
-            let usage_row = hex_row + 5;
+            let usage_row = hex_row + 6;
             if let Some(y) = visible_y(usage_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:usage-button".into(),
                 ));
             }
-            let mcp_toggle_row = hex_row + 8;
+            let mcp_toggle_row = hex_row + 9;
             if let Some(y) = visible_y(mcp_toggle_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-toggle".into(),
                 ));
             }
-            let mcp_port_row = hex_row + 9;
+            let mcp_port_row = hex_row + 10;
             if let Some(y) = visible_y(mcp_port_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:mcp-port".into(),
                 ));
             }
-            let plug_row = hex_row + 11;
+            let plug_row = hex_row + 12;
             if let Some(y) = visible_y(plug_row) {
                 overlay_hits.push((
                     Rect::new(padded.x, y, padded.width, 1),
                     "@settings:plugins".into(),
                 ));
+            }
+            for i in 0..switches.len() {
+                if let Some(y) = visible_y(plug_row + 3 + i as u16) {
+                    overlay_hits.push((
+                        Rect::new(padded.x, y, padded.width, 1),
+                        format!("@settings:feature:{i}"),
+                    ));
+                }
             }
         }
         OverlayModel::FolderPicker {
@@ -6446,7 +6513,7 @@ fn icon_palette_row(row: usize, current: &str, theme: &Theme) -> Line<'static> {
 /// Spans rendering a single-line text value with an inline block cursor at
 /// `cursor` (character index). The visible window scrolls horizontally to keep
 /// the cursor in view; `max_chars` bounds the display width.
-fn input_spans(
+pub(crate) fn input_spans(
     value: &str,
     cursor: usize,
     max_chars: usize,
@@ -6507,7 +6574,7 @@ fn input_spans(
     spans
 }
 
-fn input_cursor_style(theme: &Theme) -> Style {
+pub(crate) fn input_cursor_style(theme: &Theme) -> Style {
     Style::new()
         .bg(theme.accent)
         .fg(theme.terminal_bg)
@@ -6707,6 +6774,24 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "Orchestration",
             "N queue next goal · G start next (Fresh+Summary / Keep Lead) · buttons also clickable",
         ),
+        ("AGENTS", ""),
+        (
+            "Ctrl+B  f",
+            "Search tabs, tasks, past conversations and commands",
+        ),
+        ("Ctrl+B  /  /  k", "Search this tab / list its links"),
+        ("Ctrl+click", "Open the link under the mouse"),
+        (
+            "Ctrl+B  i  /  W",
+            "Prompts that wait for a busy agent / clean up worktrees",
+        ),
+        ("Ctrl+B  w", "Go to the next agent that waits for you"),
+        ("Ctrl+B  u", "Undo a turn: put the files back as they were"),
+        (
+            "Ctrl+B  g / s",
+            "GitHub pull requests and issues / scheduled tasks",
+        ),
+        ("Ctrl+B  e", "Agent profiles (second account) and fallback"),
         ("SIDEBARS", ""),
         ("↑↓ or j k · Enter", "Select and open a tab, task or action"),
         (
@@ -6810,6 +6895,7 @@ mod tests {
                 title: "API",
                 alive: true,
                 active: true,
+                attention: None,
             }],
             active_tab: 0,
             toolbar: ToolbarView::default(),

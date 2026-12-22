@@ -5,6 +5,8 @@
 //! renders from that parser's screen, and the MCP layer reads it as text.
 
 pub mod encode;
+#[cfg(unix)]
+pub mod keeper;
 
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
@@ -49,6 +51,8 @@ struct TerminalCallbacks {
     title: Option<String>,
     cwd: Option<PathBuf>,
     pending_replies: Vec<Vec<u8>>,
+    /// The output is from the past: do not answer it or act on it again.
+    past: Arc<AtomicBool>,
 }
 
 impl TerminalCallbacks {
@@ -59,11 +63,16 @@ impl TerminalCallbacks {
             title: None,
             cwd: None,
             pending_replies: Vec::new(),
+            past: Arc::default(),
         }
     }
 
     fn take_replies(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.pending_replies)
+        let replies = std::mem::take(&mut self.pending_replies);
+        if self.past.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        replies
     }
 }
 
@@ -143,7 +152,8 @@ impl Callbacks for TerminalCallbacks {
     }
 
     fn copy_to_clipboard(&mut self, _screen: &mut Screen, _ty: &[u8], data: &[u8]) {
-        if let Some(bytes) = base64_decode(data)
+        if !self.past.load(Ordering::Relaxed)
+            && let Some(bytes) = base64_decode(data)
             && let Ok(text) = String::from_utf8(bytes)
             && !text.is_empty()
         {
@@ -287,7 +297,10 @@ fn decode_osc7_path(raw: &[u8]) -> Option<PathBuf> {
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        // A deleted folder is reported as "<path> (deleted)".
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|dir| dir.is_dir())
     }
     #[cfg(target_os = "macos")]
     {
@@ -376,7 +389,7 @@ pub fn is_interactive_shell(program: &str, args: &[String]) -> bool {
 pub const NO_HISTORY_ENV: [(&str, &str); 2] = [("fish_history", ""), ("HISTFILE", "")];
 
 /// Everything needed to spawn a program inside a new PTY.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SpawnRequest {
     pub id: String,
     pub program: String,
@@ -457,10 +470,111 @@ struct RuntimeState {
     bytes_read: u64,
 }
 
+/// What is on the other side of the terminal.
+enum Link {
+    Pty {
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    },
+    /// The PTY belongs to a keeper process, see [`keeper`].
+    #[cfg(unix)]
+    Kept {
+        name: String,
+        stream: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    },
+}
+
+struct OpenedPty {
+    master: Box<dyn MasterPty + Send>,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+/// Start the program of `req` in a new PTY.
+fn open_pty(req: &SpawnRequest) -> Result<OpenedPty> {
+    let rows = req.rows.max(1);
+    let cols = req.cols.max(1);
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("failed to open a pseudo terminal")?;
+
+    let mut cmd = CommandBuilder::new(&req.program);
+    cmd.args(&req.args);
+    if req.cwd.exists() {
+        cmd.cwd(&req.cwd);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("KONSOL", "1");
+    cmd.env("KONSOL_TERMINAL_ID", &req.id);
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+    for key in &req.remove_env {
+        cmd.env_remove(key);
+    }
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .with_context(|| format!("failed to spawn '{}'", req.program))?;
+    // The slave side is no longer needed in the parent.
+    drop(pair.slave);
+
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .context("failed to clone PTY reader")?;
+    let writer = pair
+        .master
+        .take_writer()
+        .context("failed to take PTY writer")?;
+    Ok(OpenedPty {
+        master: pair.master,
+        reader,
+        writer,
+        child,
+    })
+}
+
+fn exit_of(waited: std::io::Result<portable_pty::ExitStatus>) -> (Option<i32>, bool) {
+    match waited {
+        Ok(status) if status.success() => (Some(0), true),
+        Ok(status) => (status.exit_code().try_into().ok(), false),
+        Err(_) => (None, false),
+    }
+}
+
+/// Foreground process group of the terminal whose session leader is `pid`.
+#[cfg(unix)]
+fn foreground_group(pid: u32) -> Option<u32> {
+    let text = if cfg!(target_os = "linux") {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name in parentheses may contain anything.
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(5)?.to_string()
+    } else {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "tpgid=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    text.parse().ok()
+}
+
 struct TerminalInner {
     id: String,
     parser: Mutex<Parser<TerminalCallbacks>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    link: Link,
     writer: Mutex<Box<dyn Write + Send>>,
     interactive_shell: bool,
     /// Nothing was typed since the last Enter (or Ctrl+C/Ctrl+U).
@@ -469,46 +583,137 @@ struct TerminalInner {
     output_announced: AtomicBool,
     size: Mutex<(u16, u16)>,
     runtime: Mutex<RuntimeState>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     child_pid: Option<u32>,
     started: Instant,
 }
 
+/// End the process group of `pid`: ask first, then force. Blocks shortly.
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    let pgid = format!("-{pid}");
-    let _ = std::process::Command::new("kill")
-        .args(["-HUP", &pgid])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &pgid])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    thread::sleep(std::time::Duration::from_millis(25));
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pgid])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+pub fn kill_process_group(pid: u32) {
+    use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+    let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    // The `kill` program is no help: some versions silently ignore groups.
+    let _ = kill_process_group(group, Signal::HUP);
+    let _ = kill_process_group(group, Signal::TERM);
+    for _ in 0..25 {
+        if test_kill_process_group(group).is_err() {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = kill_process_group(group, Signal::KILL);
 }
 
-impl Drop for TerminalInner {
-    fn drop(&mut self) {
+impl TerminalInner {
+    fn kill(&self) {
+        #[cfg(unix)]
+        if let Link::Kept { stream, .. } = &self.link {
+            let stream = lock(stream);
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+            // The keeper ends the program, also after this process has ended.
+            if keeper::write_frame(&*stream, b'K', b"").is_ok() || !lock(&self.runtime).alive {
+                return;
+            }
+        }
         #[cfg(unix)]
         if let Some(pid) = self.child_pid {
             kill_process_group(pid);
         }
-        if let Ok(mut killer) = self.killer.lock() {
-            let _ = killer.kill();
+        if let Link::Pty { killer, .. } = &self.link {
+            let _ = lock(killer).kill();
+        }
+    }
+
+    fn ended(
+        &self,
+        events: &UnboundedSender<TerminalEvent>,
+        exit_code: Option<i32>,
+        success: bool,
+    ) {
+        {
+            let mut rt = lock(&self.runtime);
+            rt.alive = false;
+            rt.exit_code = exit_code;
+        }
+        let _ = events.send(TerminalEvent::Exited {
+            terminal_id: self.id.clone(),
+            exit_code,
+            success,
+        });
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Drop for TerminalInner {
+    fn drop(&mut self) {
+        // Kept programs only end when asked to: a panic also drops everything.
+        if matches!(self.link, Link::Pty { .. }) {
+            self.kill();
         }
         // Dropping the master fd hangs up the slave side on Unix; the reader
         // thread unblocks and exits.
+    }
+}
+
+/// Input for a program that runs in a keeper.
+#[cfg(unix)]
+struct KeptWriter(Arc<Mutex<std::os::unix::net::UnixStream>>);
+
+#[cfg(unix)]
+impl Write for KeptWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let part = &data[..data.len().min(1024 * 1024)];
+        keeper::write_frame(&*lock(&self.0), b'I', part)?;
+        Ok(part.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Output of a program that runs in a keeper.
+#[cfg(unix)]
+struct KeptReader {
+    stream: std::io::BufReader<std::os::unix::net::UnixStream>,
+    rest: std::io::Cursor<Vec<u8>>,
+    inner: Arc<TerminalInner>,
+    events: UnboundedSender<TerminalEvent>,
+    past: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl Read for KeptReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.rest.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match keeper::read_frame(&mut self.stream) {
+                Ok((kind @ (b'O' | b'P'), data)) => {
+                    self.past.store(kind == b'P', Ordering::Relaxed);
+                    self.rest = std::io::Cursor::new(data);
+                }
+                Ok((b'X', data)) => {
+                    let (code, success) = keeper::parse_exit(&data);
+                    self.inner.ended(&self.events, code, success);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // The keeper is gone, and the program with it.
+                    if lock(&self.inner.runtime).alive {
+                        self.inner.ended(&self.events, None, false);
+                    }
+                    return Ok(0);
+                }
+            }
+        }
     }
 }
 
@@ -521,65 +726,143 @@ pub struct TerminalHandle {
 impl TerminalHandle {
     /// Spawn `req.program` inside a new PTY and start pumping its output.
     pub fn spawn(req: SpawnRequest, events: UnboundedSender<TerminalEvent>) -> Result<Self> {
-        let rows = NonZeroU16::new(req.rows.max(1)).context("rows must be non-zero")?;
-        let cols = NonZeroU16::new(req.cols.max(1)).context("cols must be non-zero")?;
+        let pty = open_pty(&req)?;
+        let child_pid = pty.child.process_id();
+        let link = Link::Pty {
+            killer: Mutex::new(pty.child.clone_killer()),
+            master: Mutex::new(pty.master),
+        };
+        let inner = Self::inner(
+            &req.id,
+            (req.rows, req.cols),
+            req.scrollback,
+            link,
+            pty.writer,
+            is_interactive_shell(&req.program, &req.args),
+            child_pid,
+            &events,
+        );
+        Self::pump(pty.reader, Arc::clone(&inner), events.clone())?;
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: rows.get(),
-                cols: cols.get(),
-                pixel_width: 0,
-                pixel_height: 0,
+        // Waiter thread: reap the child and notify the app loop.
+        let mut child = pty.child;
+        let waiter = Arc::clone(&inner);
+        thread::Builder::new()
+            .name(format!("konsol-waiter-{}", req.id))
+            .spawn(move || {
+                let (exit_code, success) = exit_of(child.wait());
+                waiter.ended(&events, exit_code, success);
             })
-            .context("failed to open a pseudo terminal")?;
+            .context("failed to spawn terminal waiter thread")?;
+        Ok(Self { inner })
+    }
 
-        let mut cmd = CommandBuilder::new(&req.program);
-        cmd.args(&req.args);
-        if req.cwd.exists() {
-            cmd.cwd(&req.cwd);
+    /// Like [`Self::spawn`], but the program survives the end of this process
+    /// unless it is ended with [`Self::kill`]. `name` must be unique; `meta` is
+    /// given back by [`Self::attach`].
+    #[cfg(unix)]
+    pub fn spawn_kept(
+        keeper: &keeper::Keeper,
+        name: &str,
+        req: SpawnRequest,
+        meta: serde_json::Value,
+        events: UnboundedSender<TerminalEvent>,
+    ) -> Result<Self> {
+        let scrollback = req.scrollback;
+        let (stream, welcome) = keeper.start(req, name, meta)?;
+        Self::from_keeper(name, stream, &welcome, scrollback, events)
+    }
+
+    /// Take over a program that survived the Konsol that started it.
+    #[cfg(unix)]
+    pub fn attach(
+        keeper: &keeper::Keeper,
+        name: &str,
+        scrollback: usize,
+        events: UnboundedSender<TerminalEvent>,
+    ) -> Result<(Self, serde_json::Value)> {
+        let (stream, welcome) = keeper.connect(name)?;
+        let handle = Self::from_keeper(name, stream, &welcome, scrollback, events)?;
+        Ok((handle, welcome.meta))
+    }
+
+    #[cfg(unix)]
+    fn from_keeper(
+        name: &str,
+        stream: std::os::unix::net::UnixStream,
+        welcome: &keeper::Welcome,
+        scrollback: usize,
+        events: UnboundedSender<TerminalEvent>,
+    ) -> Result<Self> {
+        let reader = std::io::BufReader::with_capacity(32 * 1024, stream.try_clone()?);
+        let stream = Arc::new(Mutex::new(stream));
+        let inner = Self::inner(
+            &welcome.id,
+            (welcome.rows, welcome.cols),
+            scrollback,
+            Link::Kept {
+                name: name.to_string(),
+                stream: Arc::clone(&stream),
+            },
+            Box::new(KeptWriter(stream)),
+            welcome.interactive_shell,
+            welcome.pid,
+            &events,
+        );
+        let past = Arc::clone(&lock(&inner.parser).callbacks().past);
+        let reader = KeptReader {
+            stream: reader,
+            rest: Default::default(),
+            inner: Arc::clone(&inner),
+            events: events.clone(),
+            past,
+        };
+        Self::pump(Box::new(reader), Arc::clone(&inner), events)?;
+        Ok(Self { inner })
+    }
+
+    /// Name for [`Self::attach`], if this terminal survives a crash.
+    pub fn kept_name(&self) -> Option<&str> {
+        match &self.inner.link {
+            Link::Pty { .. } => None,
+            #[cfg(unix)]
+            Link::Kept { name, .. } => Some(name),
         }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("KONSOL", "1");
-        cmd.env("KONSOL_TERMINAL_ID", &req.id);
-        for (k, v) in &req.env {
-            cmd.env(k, v);
+    }
+
+    /// Lose the connection to the keeper as in a crash. For tests.
+    #[doc(hidden)]
+    pub fn disconnect(&self) {
+        #[cfg(unix)]
+        if let Link::Kept { stream, .. } = &self.inner.link {
+            let _ = lock(stream).shutdown(std::net::Shutdown::Both);
         }
-        for key in &req.remove_env {
-            cmd.env_remove(key);
-        }
+    }
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .with_context(|| format!("failed to spawn '{}'", req.program))?;
-        // The slave side is no longer needed in the parent.
-        drop(pair.slave);
-
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .context("failed to clone PTY reader")?;
-        let writer = pair
-            .master
-            .take_writer()
-            .context("failed to take PTY writer")?;
-        let child_pid = child.process_id();
-        let killer = child.clone_killer();
-
-        let callbacks = TerminalCallbacks::new(req.id.clone(), events.clone());
-        let inner = Arc::new(TerminalInner {
-            id: req.id.clone(),
+    #[allow(clippy::too_many_arguments)]
+    fn inner(
+        id: &str,
+        (rows, cols): (u16, u16),
+        scrollback: usize,
+        link: Link,
+        writer: Box<dyn Write + Send>,
+        interactive_shell: bool,
+        child_pid: Option<u32>,
+        events: &UnboundedSender<TerminalEvent>,
+    ) -> Arc<TerminalInner> {
+        let non_zero = |n| NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN);
+        let (rows, cols) = (non_zero(rows), non_zero(cols));
+        Arc::new(TerminalInner {
+            id: id.to_string(),
             parser: Mutex::new(Parser::new_with_callbacks(
                 rows,
                 cols,
-                req.scrollback,
-                callbacks,
+                scrollback,
+                TerminalCallbacks::new(id.to_string(), events.clone()),
             )),
-            master: Mutex::new(pair.master),
+            link,
             writer: Mutex::new(writer),
-            interactive_shell: is_interactive_shell(&req.program, &req.args),
+            interactive_shell,
             line_empty: AtomicBool::new(true),
             output_announced: AtomicBool::new(false),
             size: Mutex::new((rows.get(), cols.get())),
@@ -589,11 +872,16 @@ impl TerminalHandle {
                 last_output: None,
                 bytes_read: 0,
             }),
-            killer: Mutex::new(killer),
             child_pid,
             started: Instant::now(),
-        });
+        })
+    }
 
+    fn pump(
+        reader: Box<dyn Read + Send>,
+        inner: Arc<TerminalInner>,
+        events: UnboundedSender<TerminalEvent>,
+    ) -> Result<()> {
         // Reader thread: pump PTY output into the emulator, coalescing
         // Synchronized Output (CSI ? 2026 h ... CSI ? 2026 l) frames even when
         // markers are split across read() chunks, and answering terminal queries.
@@ -617,10 +905,8 @@ impl TerminalHandle {
                 0
             }
 
-            let inner = Arc::clone(&inner);
-            let events = events.clone();
             thread::Builder::new()
-                .name(format!("konsol-reader-{}", req.id))
+                .name(format!("konsol-reader-{}", inner.id))
                 .spawn(move || {
                     let mut reader = reader;
                     let mut buf = [0u8; 16 * 1024];
@@ -801,43 +1087,7 @@ impl TerminalHandle {
                 })
                 .context("failed to spawn terminal reader thread")?;
         }
-
-        // Waiter thread: reap the child and notify the app loop.
-        {
-            let inner = Arc::clone(&inner);
-            thread::Builder::new()
-                .name(format!("konsol-waiter-{}", req.id))
-                .spawn(move || {
-                    let (exit_code, success) = match child.wait() {
-                        Ok(status) => {
-                            let success = status.success();
-                            let code = if success {
-                                Some(0)
-                            } else {
-                                status.exit_code().try_into().ok()
-                            };
-                            (code, success)
-                        }
-                        Err(_) => (None, false),
-                    };
-                    {
-                        let mut rt = inner
-                            .runtime
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        rt.alive = false;
-                        rt.exit_code = exit_code;
-                    }
-                    let _ = events.send(TerminalEvent::Exited {
-                        terminal_id: inner.id.clone(),
-                        exit_code,
-                        success,
-                    });
-                })
-                .context("failed to spawn terminal waiter thread")?;
-        }
-
-        Ok(Self { inner })
+        Ok(())
     }
 
     pub fn id(&self) -> &str {
@@ -870,14 +1120,14 @@ impl TerminalHandle {
         }
         #[cfg(unix)]
         {
-            let leader = self
-                .inner
-                .master
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .process_group_leader();
+            let leader = match &self.inner.link {
+                Link::Pty { master, .. } => lock(master)
+                    .process_group_leader()
+                    .and_then(|leader| u32::try_from(leader).ok()),
+                Link::Kept { .. } => self.inner.child_pid.and_then(foreground_group),
+            };
             match (leader, self.inner.child_pid) {
-                (Some(leader), Some(pid)) => u32::try_from(leader) == Ok(pid),
+                (Some(leader), Some(pid)) => leader == pid,
                 _ => true,
             }
         }
@@ -915,7 +1165,10 @@ impl TerminalHandle {
             if bracketed {
                 let mut out = Vec::with_capacity(normalized.len() + 16);
                 out.extend_from_slice(b"\x1b[200~");
-                out.extend_from_slice(normalized.replace('\n', "\r").as_bytes());
+                // The text must not be able to end the paste early.
+                let mut plain = normalized.replace('\n', "\r");
+                plain.retain(|c| !c.is_control() || matches!(c, '\r' | '\t'));
+                out.extend_from_slice(plain.as_bytes());
                 out.extend_from_slice(b"\x1b[201~");
                 out
             } else {
@@ -954,18 +1207,21 @@ impl TerminalHandle {
             return;
         }
         *size = (rows, cols);
-        {
-            let master = self
-                .inner
-                .master
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+        match &self.inner.link {
+            Link::Pty { master, .. } => {
+                let _ = lock(master).resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
+            #[cfg(unix)]
+            Link::Kept { stream, .. } => {
+                let [a, b] = rows.to_le_bytes();
+                let [c, d] = cols.to_le_bytes();
+                let _ = keeper::write_frame(&*lock(stream), b'R', &[a, b, c, d]);
+            }
         }
         {
             let mut parser = self
@@ -1038,27 +1294,58 @@ impl TerminalHandle {
         self.with_screen(|s| s.scrollback_len())
     }
 
+    /// Every row of the history and the screen, oldest first, each with
+    /// whether its text goes on in the next row.
+    pub fn history_rows(&self) -> Vec<(String, bool)> {
+        let mut parser = lock(&self.inner.parser);
+        let (height, width) = parser.screen().size();
+        let (height, width) = (usize::from(height.get()), width.get());
+        let saved = parser.screen().scrollback();
+        let mut above = parser.screen().scrollback_len();
+        let mut rows = Vec::with_capacity(above + height);
+        loop {
+            let screen = parser.screen_mut();
+            screen.set_scrollback(above);
+            // The last page also has the rows of the screen itself.
+            let take = if above == 0 {
+                height
+            } else {
+                above.min(height)
+            };
+            let texts = screen.rows(0, width).take(take);
+            rows.extend(
+                texts
+                    .enumerate()
+                    .map(|(y, text)| (text, screen.row_wrapped(y as u16))),
+            );
+            if above == 0 {
+                break;
+            }
+            above -= take;
+        }
+        parser.screen_mut().set_scrollback(saved);
+        rows
+    }
+
+    /// For each visible row, whether its text goes on in the next one.
+    pub fn wrapped_rows(&self) -> Vec<bool> {
+        self.with_screen(|s| (0..s.size().0.get()).map(|y| s.row_wrapped(y)).collect())
+    }
+
     /// Plain-text snapshot of the screen; optionally includes scrollback and
     /// is limited to the last `max_lines` non-empty lines.
     pub fn screen_text(&self, include_scrollback: bool, max_lines: usize) -> String {
-        let parser = self
-            .inner
-            .parser
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let content = if include_scrollback {
-            let screen = parser.screen();
-            let len = screen.scrollback_len();
-            // `contents()` renders the viewport at the current scroll offset;
-            // jump to the oldest history row to capture everything.
-            let mut parser = parser;
-            let saved = parser.screen().scrollback();
-            parser.screen_mut().set_scrollback(len);
-            let text = parser.screen().contents();
-            parser.screen_mut().set_scrollback(saved);
+            let mut text = String::new();
+            for (row, wrapped) in self.history_rows() {
+                text.push_str(&row);
+                if !wrapped {
+                    text.push('\n');
+                }
+            }
             text
         } else {
-            parser.screen().contents()
+            self.with_screen(|screen| screen.contents())
         };
         let mut lines: Vec<String> = content
             .lines()
@@ -1112,13 +1399,7 @@ impl TerminalHandle {
     /// Terminate the child process and its entire PTY process group (shells,
     /// agents, and any subprocesses they spawned).
     pub fn kill(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.inner.child_pid {
-            kill_process_group(pid);
-        }
-        if let Ok(mut killer) = self.inner.killer.lock() {
-            let _ = killer.kill();
-        }
+        self.inner.kill();
     }
 }
 
@@ -1383,5 +1664,32 @@ mod tests {
                 assert!(!saved.contains("echo agent-"), "{saved}");
             }
         }
+    }
+
+    #[test]
+    fn history_rows_are_complete_and_keep_the_view() {
+        let (tx, _rx) = unbounded_channel();
+        let script =
+            "i=0; while [ $i -lt 95 ]; do i=$((i+1)); echo line-$i; done; printf '%030d' 7";
+        let req = SpawnRequest::new("term-h", "/bin/sh", std::env::temp_dir())
+            .args(["-c", script])
+            .size(10, 20);
+        let handle = TerminalHandle::spawn(req, tx).expect("spawn");
+        assert!(wait_until(Duration::from_secs(5), || !handle.is_alive()
+            && handle.screen_text(false, 50).ends_with('7')));
+        handle.set_scrollback(13);
+        let rows = handle.history_rows();
+        assert_eq!(handle.scrollback(), 13);
+        assert_eq!(rows.len(), handle.scrollback_len() + 10);
+        for (i, (text, wrapped)) in rows.iter().take(95).enumerate() {
+            assert_eq!(
+                (text.as_str(), *wrapped),
+                (format!("line-{}", i + 1).as_str(), false)
+            );
+        }
+        assert_eq!(rows[95], ("0".repeat(20), true));
+        assert_eq!(rows[96], (format!("{}7", "0".repeat(9)), false));
+        let end = format!("line-94\nline-95\n{}7", "0".repeat(29));
+        assert_eq!(handle.screen_text(true, 3), end);
     }
 }

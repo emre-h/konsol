@@ -13,6 +13,8 @@ async fn git(args: &[&str], cwd: Option<&Path>) -> Result<Output> {
     }
     cmd.args(args);
     cmd.stdin(std::process::Stdio::null());
+    // A question would be drawn over Konsol's screen.
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.output()
         .await
         .context("failed to run git (is git installed and on PATH?)")
@@ -252,6 +254,83 @@ pub async fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
         return Err(anyhow!("git branch -D failed: {}", stderr_trim(&out)));
     }
     Ok(())
+}
+
+/// Whether every commit of `branch` is also on another branch or tag.
+pub async fn branch_is_contained(repo: &Path, branch: &str) -> bool {
+    let own = format!("refs/heads/{branch}");
+    let args = ["for-each-ref", "--format=%(refname)", "--contains", &own];
+    let scopes = ["refs/heads", "refs/remotes", "refs/tags"];
+    git(&[&args[..], &scopes[..]].concat(), Some(repo))
+        .await
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|name| name != own)
+        })
+}
+
+/// Number of commits of `branch` that are on no other branch or tag.
+pub async fn own_commits(repo: &Path, branch: &str) -> Option<usize> {
+    let own = format!("refs/heads/{branch}");
+    let exclude = format!("--exclude={branch}");
+    let args = [
+        "rev-list",
+        "--count",
+        &own,
+        "--not",
+        &exclude,
+        "--branches",
+        "--remotes",
+        "--tags",
+    ];
+    let out = git(&args, Some(repo)).await.ok()?;
+    if !out.status.success() {
+        // A branch that is gone has nothing to lose.
+        return (!branch_exists(repo, branch).await).then_some(0);
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Whether merging `branch` into the merge commit `merged` would change
+/// nothing, and that commit is still on a branch: true after a squash merge.
+pub async fn work_is_in(repo: &Path, branch: &str, merged: &str) -> bool {
+    let args = [
+        "for-each-ref",
+        "--count=1",
+        "--contains",
+        merged,
+        "refs/heads",
+    ];
+    let kept = git(&args, Some(repo)).await;
+    if !kept.is_ok_and(|out| out.status.success() && !out.stdout.is_empty()) {
+        return false;
+    }
+    let own = format!("refs/heads/{branch}");
+    let Ok(out) = git(&["merge-tree", "--write-tree", merged, &own], Some(repo)).await else {
+        return false;
+    };
+    let tree = git(&["rev-parse", &format!("{merged}^{{tree}}")], Some(repo)).await;
+    out.status.success() && tree.is_ok_and(|t| t.status.success() && t.stdout == out.stdout)
+}
+
+/// Path and branch of every worktree of `repo`.
+pub async fn list_worktrees(repo: &Path) -> Vec<(PathBuf, Option<String>)> {
+    let Ok(out) = git(&["worktree", "list", "--porcelain", "-z"], Some(repo)).await else {
+        return Vec::new();
+    };
+    let mut list: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for field in String::from_utf8_lossy(&out.stdout).split('\0') {
+        if let Some(path) = field.strip_prefix("worktree ") {
+            list.push((path.into(), None));
+        } else if let (Some(branch), Some(last)) =
+            (field.strip_prefix("branch refs/heads/"), list.last_mut())
+        {
+            last.1 = Some(branch.to_string());
+        }
+    }
+    list
 }
 
 async fn has_head(repo: &Path) -> bool {

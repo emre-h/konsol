@@ -161,29 +161,10 @@ impl App {
         let selected = ThemeAccentPreset::parse(&self.cfg.ui.accent)
             .and_then(|p| ThemeAccentPreset::ALL.iter().position(|x| *x == p))
             .unwrap_or(ThemeAccentPreset::ALL.len()); // custom hex row
-        let custom_hex = if ThemeAccentPreset::parse(&self.cfg.ui.accent).is_some() {
-            String::new()
-        } else {
-            self.cfg.ui.accent.clone()
-        };
-        let custom_hex_cursor = custom_hex.chars().count();
-        let nav_hex_input = self.cfg.ui.nav_color.clone();
-        let nav_hex_cursor = nav_hex_input.chars().count();
-        let bg_hex_input = self.cfg.ui.bg_color.clone();
-        let bg_hex_cursor = bg_hex_input.chars().count();
         let mcp_port_input = self.cfg.mcp.port.to_string();
         let mcp_port_cursor = mcp_port_input.chars().count();
         self.overlay = Some(Overlay::Settings {
             selected,
-            custom_hex,
-            custom_hex_cursor,
-            editing_hex: false,
-            nav_hex_input,
-            nav_hex_cursor,
-            editing_nav_hex: false,
-            bg_hex_input,
-            bg_hex_cursor,
-            editing_bg_hex: false,
             mcp_port_input,
             mcp_port_cursor,
             editing_port: false,
@@ -207,7 +188,7 @@ impl App {
         Ok(())
     }
 
-    fn rebuild_theme(&mut self) {
+    pub(crate) fn rebuild_theme(&mut self) {
         self.theme = konsol_ui::Theme::with_colors(
             &self.cfg.ui.accent,
             &self.cfg.ui.nav_color,
@@ -284,6 +265,21 @@ impl App {
     }
 
     /// Persist config.toml changes (skipped under unit tests).
+    /// The saved setup command of the project that contains `dir`.
+    pub(crate) fn setup_command_for(&self, dir: &Path) -> Option<String> {
+        if !self.cfg.features.worktree_setup {
+            return None;
+        }
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        self.projects
+            .iter()
+            .filter(|p| dir.starts_with(&p.path))
+            .max_by_key(|p| p.path.len())?
+            .setup_command
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+    }
+
     pub fn persist_config(&self) {
         #[cfg(not(test))]
         if let Ok(path) = crate::config::Config::path()
@@ -386,30 +382,13 @@ impl App {
         // Already-running PTY/ACP processes keep their old env/config URL, so
         // warn the user when the endpoint changed while agents are alive.
         if let Some(url) = new_url.as_deref() {
-            let cfg_dir = crate::config::state_dir().join("mcp-configs");
-            if std::fs::create_dir_all(&cfg_dir).is_ok() {
-                let entries: Vec<(String, Option<String>)> = self
-                    .tabs
-                    .iter()
-                    .map(|t| (t.id.clone(), t.terminal.task_id.clone()))
-                    .collect();
-                for (tab_id, task_id) in entries {
-                    if let Some(tab_url) = self.mcp_url_for(task_id.as_deref(), Some(&tab_id)) {
-                        let payload = serde_json::json!({
-                            "mcpServers": {
-                                "konsol": {
-                                    "type": "http",
-                                    "url": tab_url,
-                                    "timeout": crate::agent_link::MCP_CALL_TIMEOUT_SECS * 1000,
-                                }
-                            }
-                        });
-                        let path = cfg_dir.join(format!("{tab_id}.json"));
-                        let _ = std::fs::write(
-                            path,
-                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                        );
-                    }
+            for tab in &self.tabs {
+                let dir = crate::agent_link::link_dir(&tab.id);
+                let task_id = tab.terminal.task_id.as_deref();
+                if dir.join("mcp.json").exists()
+                    && let Some(url) = self.mcp_url_for(task_id, Some(&tab.id))
+                {
+                    let _ = crate::agent_link::write_claude_mcp(&dir, &url);
                 }
             }
             let _ = url;
@@ -482,6 +461,7 @@ impl App {
                     last_opened_epoch_secs: epoch.max(1),
                     hidden: false,
                     toolbar: Vec::new(),
+                    setup_command: None,
                 };
                 if let Some(store) = &self.store {
                     let _ = store.save_project(&proj);
@@ -526,6 +506,7 @@ impl App {
             last_opened_epoch_secs: now,
             hidden: false,
             toolbar: Vec::new(),
+            setup_command: None,
         };
         if let Some(store) = &self.store {
             let _ = store.save_project(&proj);

@@ -231,21 +231,40 @@ pub(crate) fn cli_help(program: &str) -> String {
 }
 
 fn links_root() -> PathBuf {
-    state_dir().join("agent-links")
+    let state = if cfg!(test) {
+        std::env::temp_dir().join("konsol-tests")
+    } else {
+        state_dir()
+    };
+    state.join("agent-links")
 }
 
 /// Private directory for one tab. The process id keeps two running Konsol
 /// instances (which both have a `tab-1`) apart.
 pub(crate) fn link_dir(tab_id: &str) -> PathBuf {
-    links_root().join(format!("{}-{tab_id}", std::process::id()))
+    // Tests run at the same time in one process and all have a `tab-1`.
+    #[cfg(test)]
+    let tab_id = &format!("{tab_id}-{:?}", std::thread::current().id());
+    links_root().join(link_name(tab_id))
 }
 
-pub(crate) fn remove_link_dir(tab_id: &str) {
-    let _ = std::fs::remove_dir_all(link_dir(tab_id));
+/// Unique name for what belongs to a tab.
+pub(crate) fn link_name(tab_id: &str) -> String {
+    format!("{}-{tab_id}", std::process::id())
+}
+
+/// `kept` is the name of a terminal that an earlier Konsol may have started.
+pub(crate) fn remove_link_dir(tab_id: &str, kept: Option<&str>) {
+    let dir = match kept {
+        Some(name) => links_root().join(name),
+        None => link_dir(tab_id),
+    };
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Remove directories left behind by Konsol processes that no longer run.
-pub(crate) fn sweep_stale_links() {
+/// Terminals in `kept` still run and use theirs.
+pub(crate) fn sweep_stale_links(kept: &[String]) {
     if !Path::new("/proc/self").exists() {
         return;
     }
@@ -258,6 +277,7 @@ pub(crate) fn sweep_stale_links() {
         let pid = name.to_str().and_then(|n| n.split_once('-')).map(|p| p.0);
         if let Some(pid) = pid.and_then(|p| p.parse::<u32>().ok())
             && !Path::new(&format!("/proc/{pid}")).exists()
+            && !kept.iter().any(|k| name.to_str() == Some(k))
         {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -265,7 +285,7 @@ pub(crate) fn sweep_stale_links() {
 }
 
 /// The files hold the task token, so only the user may read them.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut dir = std::fs::DirBuilder::new();
     dir.recursive(true);
@@ -281,6 +301,19 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
         dir.create(parent)?;
     }
     file.open(path)?.write_all(text.as_bytes())
+}
+
+/// Claude Code: MCP file for `--mcp-config`. Returns its path.
+pub(crate) fn write_claude_mcp(dir: &Path, url: &str) -> std::io::Result<PathBuf> {
+    let path = dir.join("mcp.json");
+    let config = json!({ "mcpServers": { "konsol": {
+        "type": "http",
+        "url": url,
+        // Without it Claude Code gives up after a minute.
+        "timeout": MCP_CALL_TIMEOUT_SECS * 1000,
+    }}});
+    write_private(&path, &config.to_string())?;
+    Ok(path)
 }
 
 /// Claude Code: settings file for `--settings` with HTTP status hooks.

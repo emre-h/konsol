@@ -11,7 +11,7 @@
 //! - `session/request_permission` routes approval requests back to Konsol's policy
 //!   engine and sidebar UI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -260,6 +260,8 @@ struct AcpInner {
     /// instead of racing on the same ACP session.
     prompt_lock: tokio::sync::Mutex<()>,
     prompts_pending: AtomicUsize,
+    /// Prompts whose turn has not started, in the order they will be sent.
+    waiting: Mutex<VecDeque<(u64, String)>>,
     events: UnboundedSender<AcpEvent>,
 }
 
@@ -344,6 +346,7 @@ impl AcpHandle {
             scope: Mutex::new(req.scope.clone()),
             prompt_lock: tokio::sync::Mutex::new(()),
             prompts_pending: AtomicUsize::new(0),
+            waiting: Mutex::default(),
             events,
         });
 
@@ -464,12 +467,20 @@ impl AcpHandle {
     pub fn send_prompt(&self, text: String) {
         let h = self.clone();
         h.inner.prompts_pending.fetch_add(1, Ordering::SeqCst);
+        let id = h.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        h.waiting().push_back((id, text));
         tokio::spawn(async move {
             // Only one `session/prompt` may be in flight per ACP session; extra
             // prompts queue behind the current turn. This also prevents two
             // prompts racing during initial handshake.
             let _prompt_guard = h.inner.prompt_lock.lock().await;
-            let sid = match h.wait_ready().await {
+            let ready = h.wait_ready().await;
+            // The first in line, which need not be the one sent with this
+            // call. Nothing is left when a prompt was withdrawn.
+            let Some((_, text)) = h.waiting().pop_front() else {
+                return;
+            };
+            let sid = match ready {
                 Ok(sid) => sid,
                 Err(err) => {
                     h.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
@@ -512,6 +523,38 @@ impl AcpHandle {
         });
     }
 
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, String)>> {
+        self.inner.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Prompts that wait for the current turn to end.
+    pub fn queued(&self) -> Vec<(u64, String)> {
+        self.waiting().iter().cloned().collect()
+    }
+
+    /// Do not send a waiting prompt. False when its turn has started.
+    pub fn withdraw(&self, id: u64) -> bool {
+        let mut waiting = self.waiting();
+        let Some(at) = waiting.iter().position(|(i, _)| *i == id) else {
+            return false;
+        };
+        waiting.remove(at);
+        self.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Send a waiting prompt before the others. False when its turn has started.
+    pub fn prefer(&self, id: u64) -> bool {
+        let mut waiting = self.waiting();
+        let Some(at) = waiting.iter().position(|(i, _)| *i == id) else {
+            return false;
+        };
+        if let Some(prompt) = waiting.remove(at) {
+            waiting.push_front(prompt);
+        }
+        true
+    }
+
     /// Send `session/cancel` notification for the active turn.
     pub fn cancel(&self) {
         let h = self.clone();
@@ -543,14 +586,14 @@ impl AcpHandle {
         if let Some(pid) = self.inner.child_pid {
             let pgid = format!("-{pid}");
             let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pgid])
+                .args(["-s", "TERM", "--", &pgid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pgid])
+                .args(["-s", "KILL", "--", &pgid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1730,5 +1773,73 @@ for line in sys.stdin:
             pathological,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
+    }
+
+    #[tokio::test]
+    async fn waiting_prompts_can_be_reordered_and_withdrawn() {
+        const AGENT: &str = r#"
+import json, sys
+def send(o): sys.stdout.write(json.dumps(dict(o, jsonrpc="2.0")) + "\n"); sys.stdout.flush()
+turn = None
+for line in sys.stdin:
+    m = json.loads(line); method = m.get("method")
+    if method == "initialize": send({"id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new": send({"id": m["id"], "result": {"sessionId": "s"}})
+    elif method == "session/prompt":
+        turn = m["id"]; text = m["params"]["prompt"][0]["text"]
+        send({"method": "session/update", "params": {"sessionId": "s", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+    elif method == "session/cancel": send({"id": turn, "result": {"stopReason": "cancelled"}})
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let request = AcpSpawnRequest {
+            tag: "t".into(),
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), AGENT.into()],
+            cwd: tmp.path().to_path_buf(),
+            env: vec![],
+            mcp_servers: vec![],
+            resume_session_id: None,
+            client_version: "test".into(),
+            permission_policy: PermissionPolicy::AutoInWorktree,
+            scope: None,
+            model: None,
+            effort: EffortLevel::Default,
+        };
+        let handle = AcpHandle::spawn(request, tx).unwrap();
+        async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AcpEvent>) -> String {
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv());
+                if let AcpEvent::MessageChunk { text, .. } = event.await.unwrap().unwrap() {
+                    return text;
+                }
+            }
+        }
+        handle.send_prompt("a".into());
+        assert_eq!(next(&mut rx).await, "a");
+        for text in ["b", "c", "d"] {
+            handle.send_prompt(text.into());
+        }
+        let ids: Vec<u64> = handle.queued().into_iter().map(|q| q.0).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(handle.prefer(ids[2]) && handle.withdraw(ids[1]));
+        assert!(!handle.withdraw(ids[1]));
+        handle.cancel();
+        assert_eq!(next(&mut rx).await, "d");
+        assert!(!handle.prefer(ids[2]), "already sent");
+        handle.cancel();
+        assert_eq!(next(&mut rx).await, "b");
+        assert!(handle.is_busy() && handle.queued().is_empty());
+        handle.cancel();
+        let start = std::time::Instant::now();
+        while handle.is_busy() {
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "a withdrawn prompt still counts"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        handle.shutdown().await;
     }
 }

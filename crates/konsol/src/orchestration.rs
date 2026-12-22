@@ -850,7 +850,7 @@ impl App {
         let selected = AgentColor::ALL
             .iter()
             .position(|c| *c == effective)
-            .unwrap_or(0);
+            .unwrap_or(AgentColor::ALL.len());
         self.overlay = Some(Overlay::OrchColorPicker {
             orch_id: orch_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -867,10 +867,11 @@ impl App {
         };
         let agent_name = member.agent.clone();
         member.color = color;
-        self.toast(
-            format!("{agent_name} → Color: {}", color.label()),
-            Tone::Info,
-        );
+        let shown = match color {
+            AgentColor::Custom(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
+            _ => color.label().to_string(),
+        };
+        self.toast(format!("{agent_name} → Color: {shown}"), Tone::Info);
         self.persist_state_now(
             Some("orchestration_color_updated"),
             Some(json!({"orch_id": orch_id, "agent_id": agent_id, "color": color.as_str()})),

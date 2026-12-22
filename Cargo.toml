@@ -33,6 +33,7 @@ futures = "0.3"
 http-body-util = "0.1"
 portable-pty = "0.9"
 ratatui = "0.30"
+rustix = { version = "1.1", features = ["process", "stdio"] }
 regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

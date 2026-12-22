@@ -52,7 +52,12 @@ pub struct UsageTarget {
     pub id: String,
     pub name: String,
     pub command: String,
+    /// Built-in agent that a profile is based on.
+    pub family: String,
+    pub env: Env,
 }
+
+type Env = std::collections::BTreeMap<String, String>;
 
 pub fn display_name(agent_id: &str) -> String {
     match agent_id.trim().to_ascii_lowercase().as_str() {
@@ -81,9 +86,9 @@ pub fn collect(targets: &[UsageTarget]) -> UsageSnapshot {
             updated_at: updated_at.clone(),
             ..Default::default()
         };
-        match target.id.to_ascii_lowercase().as_str() {
-            "claude" => collect_claude(&mut agent),
-            "codex" => collect_codex(&mut agent, &target.command),
+        match target.family.to_ascii_lowercase().as_str() {
+            "claude" => collect_claude(&mut agent, &target.env),
+            "codex" => collect_codex(&mut agent, &target.command, &target.env),
             "opencode" => collect_opencode(&mut agent),
             "antigravity" => collect_antigravity(&mut agent),
             _ => {
@@ -116,8 +121,8 @@ fn collect_antigravity(agent: &mut AgentUsage) {
     }
 }
 
-fn collect_claude(agent: &mut AgentUsage) {
-    let (token, plan) = match load_claude_token() {
+fn collect_claude(agent: &mut AgentUsage, env: &Env) {
+    let (token, plan) = match load_claude_token(env) {
         Ok(v) => v,
         Err(err) => {
             agent.error = Some(err);
@@ -152,16 +157,20 @@ fn collect_claude(agent: &mut AgentUsage) {
     }
 }
 
-fn load_claude_token() -> Result<(String, Option<String>), String> {
-    if let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+fn load_claude_token(env: &Env) -> Result<(String, Option<String>), String> {
+    let own_dir = env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    if own_dir.is_none()
+        && let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+    {
         let token = token.trim();
         if !token.is_empty() {
             return Ok((token.to_string(), None));
         }
     }
     let home = dirs::home_dir().ok_or_else(|| "Could not resolve home directory".to_string())?;
-    let root = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
+    let root = own_dir
+        .clone()
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
         .unwrap_or_else(|| home.join(".claude"));
     let path = root.join(".credentials.json");
     if let Ok(meta) = std::fs::metadata(&path)
@@ -172,8 +181,9 @@ fn load_claude_token() -> Result<(String, Option<String>), String> {
     {
         return Ok(found);
     }
+    // The keychain entry belongs to the default account.
     #[cfg(target_os = "macos")]
-    {
+    if own_dir.is_none() {
         if let Some(out) = run_cmd_timeout(
             "security",
             &[
@@ -346,9 +356,9 @@ pub fn parse_claude_usage(value: &Value) -> Result<(Vec<UsageWindow>, Vec<String
     Ok((windows, notes))
 }
 
-fn collect_codex(agent: &mut AgentUsage, command: &str) {
+fn collect_codex(agent: &mut AgentUsage, command: &str, env: &Env) {
     agent.source = "Codex app-server".into();
-    match run_codex_app_server(command, Duration::from_secs(8)) {
+    match run_codex_app_server(command, env, Duration::from_secs(8)) {
         Ok(value) => match parse_codex_usage(&value) {
             Ok((windows, notes, plan)) => {
                 agent.windows = windows;
@@ -361,9 +371,10 @@ fn collect_codex(agent: &mut AgentUsage, command: &str) {
     }
 }
 
-fn run_codex_app_server(command: &str, timeout: Duration) -> Result<Value, String> {
+fn run_codex_app_server(command: &str, env: &Env, timeout: Duration) -> Result<Value, String> {
     let mut child = Command::new(command)
         .arg("app-server")
+        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

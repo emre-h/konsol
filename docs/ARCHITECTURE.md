@@ -52,7 +52,7 @@ Konsol is a six-crate Rust workspace. Its goal is to keep the **hybrid ACP + PTY
   3. `send_prompt` awaits handshake readiness (`ready_notify`) automatically and invokes `session/prompt` — zero `startup_delay_ms` heuristics.
   4. Incoming `session/request_permission` requests are handled asynchronously in a spawned task so stdout reading never blocks while waiting for user approval.
 - **PTY automatic MCP injection (`McpInjectMode`):**
-  - `claude_config`: Writes `<state_dir>/mcp-configs/<tab_id>.json` and appends `--mcp-config <path>`.
+  - `write_claude_mcp`: Writes a private (0600) file in the tab's link directory and appends `--mcp-config <path>`.
   - `codex_flag`: Appends `-c mcp_servers.konsol.url="<url>"` and a matching `tool_timeout_sec`.
   - `open_code_env`: Sets `OPENCODE_CONFIG_CONTENT` JSON.
   - `antigravity_config`: Adds a per-tab folder with `.agents/mcp_config.json` and `hooks.json` (`--add-dir`, `--no-server`). Versions without these flags fall back to one shared entry: it safely upserts `mcpServers.konsol.url` into `~/.gemini/config/mcp_config.json` (preserving all existing user MCP servers).
@@ -79,6 +79,17 @@ Konsol is a six-crate Rust workspace. Its goal is to keep the **hybrid ACP + PTY
 6. **Git merge (`worktree_merge`):** Ensures clean working trees, builds the `--no-ff` or `--squash` merge in a temporary worktree off the event loop, runs the task's `verify_cmd` on it, then fast-forwards the target branch (which stays untouched on conflict or failure), and optionally cleans up the worktree and branch (`remove_after: true`).
 7. **Persistence (`StateStore`):** Saves universal Orchestration definitions atomically as individual JSON files under `~/.konsol/orchestrations/<id>.json` (`$KONSOL_HOME/orchestrations`) with each orchestration's canonical workspace `cwd`, so launching Konsol from any directory restores all orchestrations and reconciles member `task_id`/`tab_id` links (`reconcile_orchestrations`). Runtime task/message/worktree mutations debounce writes to `<state_dir>/state.json` (via `save_snapshot_only`, avoiding duplicate orchestration disk rewrites) and flush on tick and shutdown alongside append-only `<state_dir>/events.jsonl`.
 
+## Agent Features
+
+- `features.rs`: the on/off switches of `[features]`, shown in Settings.
+- `extras.rs`: what the lists and forms do; `palette.rs` (app and UI crate) holds the shared list and form dialogs.
+- Slow work (Git, `gh`, reading conversations) runs in a background task and comes back to the event loop as `AppSignal::Then`.
+- `checkpoints.rs`: snapshots through a private Git index and refs. Claude Code's `UserPromptSubmit` hook is answered only after the snapshot (at most 4 s), so no edit precedes it.
+- `attention.rs`, `desktop_notify.rs`, `awake.rs`: waiting marks, notifications and the sleep inhibitor.
+- `worktree_setup.rs`: `.env*` copies and the approved setup command, run in the agent's own terminal before the agent.
+- `schedules.rs`: `~/.konsol/schedules.json`; a run is claimed under a lock file before it starts, so two instances do not start it twice.
+- Profiles: `AgentConfig.base` names the built-in agent whose options, hooks and usage reader apply.
+
 ## Testing Strategy
 
 - `konsol-core` (8): widget/action validation, role/policy/runtime parsing, slug/id helpers.
@@ -87,3 +98,9 @@ Konsol is a six-crate Rust workspace. Its goal is to keep the **hybrid ACP + PTY
 - `konsol-mcp` (15): MCP protocol, 42 tool schemas, `/mcp?task=...&token=...` caller identity, `/hooks/event` webhook, error codes, stdio bridge.
 - `konsol-ui` (14): wrapping, widgets, left navigation `Projects` + nested orchestrations (`acp`/`!N` badges), `unicode_width` block-logo & wide-glyph terminal rendering, and `TestBackend` rendering of ACP transcripts + prompt input.
 - `konsol` (47): Settings dialog (`Cmd+Shift+P`, accent presets + custom `#RRGGBB`, Plugins jump), dynamic 1–3 line customizable Action Ribbon (`toolbar_get`/`toolbar_upsert_button`/`toolbar_remove_button` + TUI art click), `Projects` sidebar (recent 4 + 2-space nested orchestrations, macOS-safe Folder Picker, `≡ List`, Project Overview), per-agent color picker & brand defaults, dedicated Orchestration & **Agent Comms** workspace UI, **Plugins** ACP adapter dialog & drag-to-select clipboard copy, per-task token auth & ownership checks, Antigravity `mcp_config.json` upsert, interactive trust/setup prompt guard, universal `~/.konsol/` persistence, worktree + `worktree_merge`, transitive DAG `depends_on`, single `verify_cmd` gate, real ACP task + permission policy, `/hooks/event`, Quit confirmation dialog & process-group shutdown, mouse/keyboard E2E, config/CLI.
+
+## Terminals that outlive Konsol
+
+`konsol keep-terminal` (hidden) is the keeper of one terminal: it owns the PTY and talks to Konsol over a private Unix socket in `<state dir>/terminals/`. It remembers the last 1 MB of output and the screen before that, so the next Konsol can rebuild the tab. The name of the socket is `<pid of the first Konsol>-<tab id>`, the same as that of the tab's directory in `agent-links/`. The metadata (task, token, MCP address) only lives in the memory of the keeper. If a keeper cannot be started, Konsol opens the PTY itself.
+
+At startup `App::restore_tabs` first takes over running terminals (`kept.rs`), then opens the rest again. Nothing is taken over while another Konsol runs.

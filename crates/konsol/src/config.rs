@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use konsol_core::{PermissionPolicy, RuntimeKind, expand_tilde};
 use serde::{Deserialize, Serialize};
 
+use crate::features::FeaturesConfig;
+
 /// How Konsol automatically registers its per-task MCP server on PTY agent CLIs.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +77,7 @@ pub struct Config {
     pub max_concurrent_tasks: usize,
     /// Persist tasks, worktrees, messages and ACP session ids under the state dir.
     pub persist_state: bool,
+    pub features: FeaturesConfig,
     pub agents: BTreeMap<String, AgentConfig>,
 }
 
@@ -100,6 +103,7 @@ impl Default for Config {
             verify_timeout_secs: 120,
             max_concurrent_tasks: 8,
             persist_state: true,
+            features: FeaturesConfig::default(),
             agents: default_agents(),
         }
     }
@@ -144,6 +148,8 @@ pub struct UiConfig {
     pub nav_color: String,
     /// General app + terminal background color (`#RRGGBB`, defaults to `#0D1017`).
     pub bg_color: String,
+    /// Colors saved in the color picker (`#RRGGBB`).
+    pub custom_colors: Vec<String>,
     /// Show total CPU / RAM / GPU usage and per-task process stats.
     #[serde(default = "default_show_system_stats")]
     pub show_system_stats: bool,
@@ -171,6 +177,7 @@ impl Default for UiConfig {
             accent: "blue".to_string(),
             nav_color: "#131822".to_string(),
             bg_color: "#0D1017".to_string(),
+            custom_colors: Vec::new(),
             show_system_stats: true,
             show_usage_button: true,
         }
@@ -203,6 +210,15 @@ pub struct AgentConfig {
     /// Curated models offered in the Orchestration model picker for this agent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// The agent this one is a profile of, such as `claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Agent that starts new tasks while this one's plan is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// Environment variables for the agent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl AgentConfig {
@@ -265,6 +281,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::None,
             ready_pattern: None,
             models: Vec::new(),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -280,6 +297,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::OpenCodeEnv,
             ready_pattern: None,
             models: default_models_for_agent("opencode"),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -295,6 +313,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::ClaudeConfig,
             ready_pattern: None,
             models: default_models_for_agent("claude"),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -310,6 +329,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::CodexFlag,
             ready_pattern: None,
             models: default_models_for_agent("codex"),
+            ..Default::default()
         },
     );
     agents.insert(
@@ -325,6 +345,7 @@ fn default_agents() -> BTreeMap<String, AgentConfig> {
             mcp_inject: McpInjectMode::AntigravityConfig,
             ready_pattern: None,
             models: default_models_for_agent("antigravity"),
+            ..Default::default()
         },
     );
     agents

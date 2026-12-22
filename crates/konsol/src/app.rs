@@ -22,6 +22,8 @@ use konsol_core::{
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
+
+use crate::color_picker::ColorTarget;
 use konsol_ui::model::{
     AcpTranscriptView, AgentView, CenterModel, CommsFilter, DialogStep, FolderEntryView, NavModel,
     NavRemote, NavShell, NavTask, NewThreadModel, OrchestrationTab, OverlayModel, PanelData,
@@ -37,7 +39,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::agent_link::{self, AgentKind};
-use crate::config::{Config, McpInjectMode, state_dir};
+use crate::config::{Config, McpInjectMode};
+use crate::features::Feature;
 use crate::plugins::{PluginEntry, default_plugins, spawn_plugin_install};
 use crate::store::{PersistedState, StateStore};
 use crate::text_input;
@@ -99,6 +102,8 @@ pub enum AppSignal {
         epoch: u64,
         completion_gate: bool,
     },
+    /// A background job of [`crate::extras`] ended.
+    Then(crate::extras::Callback),
     /// Background part of a `worktree_merge` ended; `id` keys `pending_merges`.
     MergeFinished {
         id: u64,
@@ -242,6 +247,9 @@ pub enum DeleteTarget {
 
 #[derive(Debug, Clone)]
 pub enum Overlay {
+    Palette(Box<crate::palette::Palette>),
+    Color(Box<crate::color_picker::ColorPicker>),
+    Form(Box<crate::palette::Form>),
     Help,
     AgentPicker {
         selected: usize,
@@ -342,15 +350,6 @@ pub enum Overlay {
     },
     Settings {
         selected: usize,
-        custom_hex: String,
-        custom_hex_cursor: usize,
-        editing_hex: bool,
-        nav_hex_input: String,
-        nav_hex_cursor: usize,
-        editing_nav_hex: bool,
-        bg_hex_input: String,
-        bg_hex_cursor: usize,
-        editing_bg_hex: bool,
         mcp_port_input: String,
         mcp_port_cursor: usize,
         editing_port: bool,
@@ -489,6 +488,11 @@ pub struct Launch {
     pub remote: bool,
     /// The task's policy; `None` uses the configured default.
     pub permission_policy: Option<PermissionPolicy>,
+    /// Built-in agent whose options and hooks apply.
+    pub family: Option<String>,
+    pub env: Vec<(String, String)>,
+    /// Command to run in the same terminal before the program starts.
+    pub setup: Option<String>,
 }
 
 /// Actions either finish immediately or are deferred as an [`AppCommand`] so
@@ -578,13 +582,14 @@ enum OverlayAction {
     RefreshPlugins,
     OpenPluginsFromSettings,
     ApplyAccent(String),
-    ApplyNavColor(String),
-    ApplyBgColor(String),
+    Color(ColorTarget),
+    AskThemeReset,
     ToggleMcpServer,
     ApplyMcpPort(u16),
     ToggleAutoMode,
     ToggleSystemStats,
     ToggleUsageButton,
+    ToggleFeature(Feature),
     RefreshUsage,
     ChooseProjectFolder(PathBuf),
     SelectProjectById(String),
@@ -666,11 +671,13 @@ pub(crate) async fn run_bounded_shell(
     shell: &str,
     command: &str,
     cwd: &Path,
+    env: Vec<(String, String)>,
     timeout: Duration,
 ) -> Result<BoundedShellOutput, String> {
     let mut cmd = tokio::process::Command::new(shell);
     cmd.args(["-c", command])
         .current_dir(cwd)
+        .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -882,6 +889,34 @@ pub struct App {
     pub(crate) blocked_waiters: HashMap<String, Instant>,
     pub(crate) finished_merges: Vec<(u64, Result<crate::commands::MergeResult, String>)>,
     pub(crate) merge_seq: u64,
+    /// False while another window has the keyboard.
+    pub window_focused: bool,
+    /// Tabs whose agent waits for the user.
+    pub(crate) attention: HashMap<String, crate::attention::Attention>,
+    /// Tabs without a task whose agent reported that it works.
+    pub(crate) busy_tabs: HashSet<String>,
+    /// Task status at the last tick, to notice changes.
+    pub(crate) seen_status: HashMap<String, TaskStatus>,
+    /// Notifications collected since the last tick.
+    pub(crate) alerts: Vec<crate::attention::Alert>,
+    pub(crate) sent_alerts: Vec<crate::attention::Alert>,
+    pub(crate) awake: crate::awake::Awake,
+    #[cfg(unix)]
+    pub(crate) keeper: Option<konsol_term::keeper::Keeper>,
+    /// The theme shows a color that is not saved.
+    pub(crate) color_preview: bool,
+    pub(crate) find: Option<crate::find::Find>,
+    pub(crate) project_env: crate::manage::ProjectEnv,
+    pub(crate) project_env_path: Option<PathBuf>,
+    /// Number of the last list filled in the background.
+    pub(crate) list_request: u64,
+    /// Folders without checkpoints for a while, after one failed.
+    pub(crate) checkpoint_pause: HashMap<PathBuf, Instant>,
+    pub(crate) schedules: Vec<crate::schedules::Schedule>,
+    pub(crate) schedules_path: Option<PathBuf>,
+    pub(crate) schedules_checked: Instant,
+    /// Tabs whose setup command still runs, with the file that marks its end.
+    pub(crate) setup_tabs: HashMap<String, PathBuf>,
 }
 
 impl App {
@@ -999,6 +1034,25 @@ impl App {
             blocked_waiters: HashMap::new(),
             finished_merges: Vec::new(),
             merge_seq: 0,
+            window_focused: true,
+            attention: HashMap::new(),
+            busy_tabs: HashSet::new(),
+            seen_status: HashMap::new(),
+            alerts: Vec::new(),
+            sent_alerts: Vec::new(),
+            awake: Default::default(),
+            setup_tabs: HashMap::new(),
+            #[cfg(unix)]
+            keeper: None,
+            color_preview: false,
+            find: None,
+            project_env: Default::default(),
+            project_env_path: None,
+            list_request: 0,
+            checkpoint_pause: HashMap::new(),
+            schedules: Vec::new(),
+            schedules_path: None,
+            schedules_checked: Instant::now(),
         }
     }
 
@@ -1006,9 +1060,11 @@ impl App {
         self.store = Some(store);
     }
 
-    pub fn restore_persisted_state(&mut self) {
+    /// Returns the tabs that were open, for [`App::restore_tabs`].
+    pub fn restore_persisted_state(&mut self) -> Vec<crate::extras::SavedTab> {
+        let mut open_tabs = Vec::new();
         let Some(store) = self.store.clone() else {
-            return;
+            return open_tabs;
         };
         match store.load_snapshot() {
             Ok(Some(state)) => {
@@ -1024,6 +1080,7 @@ impl App {
                     self.messages = state.messages;
                     self.activity = state.activity;
                     self.permissions = state.permissions;
+                    open_tabs = state.open_tabs;
                 }
                 self.orchestrations = state.orchestrations;
                 self.projects = state.projects;
@@ -1065,8 +1122,10 @@ impl App {
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!("could not restore state snapshot: {err:#}");
+                store.set_aside_snapshot();
             }
         }
+        open_tabs
     }
 
     /// Mark state dirty for debounced persistence (flushed on the next 250ms
@@ -1111,6 +1170,7 @@ impl App {
             remotes: self.remotes.clone(),
             custom_dialogs: self.custom_dialogs.values().cloned().collect(),
             global_toolbar: self.global_toolbar.clone(),
+            open_tabs: self.saved_tabs(),
         };
         if let Err(err) = store.save_snapshot_only(&snap) {
             tracing::warn!("failed to save state snapshot: {err:#}");
@@ -1125,24 +1185,7 @@ impl App {
         if let Some(existing) = self.task_tokens.get(task_id) {
             return existing.clone();
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = self.next_id("tok");
-        let pid = std::process::id();
-        // Mix wall clock, process id and monotonic sequence into an unguessable hex token.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in format!("{task_id}:{seq}:{pid}:{nanos}").bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        let mut h2: u64 = 0x84222325cbf29ce4 ^ (nanos as u64);
-        for b in format!("{nanos}:{pid}:{task_id}:{seq}").bytes() {
-            h2 ^= b as u64;
-            h2 = h2.wrapping_mul(0x100000001b3);
-        }
-        let token = format!("{h:016x}{h2:016x}");
+        let token = crate::store::random_token();
         self.task_tokens.insert(task_id.to_string(), token.clone());
         token
     }
@@ -1318,7 +1361,7 @@ impl App {
             .collect()
     }
 
-    fn default_panels(&mut self) -> (Panel, Panel) {
+    pub(crate) fn default_panels(&mut self) -> (Panel, Panel) {
         // The left panel hosts global navigation (Shells + Orchestration) plus
         // custom MCP widgets. The right panel starts empty (Activity removed) so
         // terminals get full width; it only renders when MCP widgets or pending
@@ -1670,6 +1713,9 @@ impl App {
                 role_label: None,
                 remote: false,
                 permission_policy: None,
+                family: None,
+                env: Vec::new(),
+                setup: None,
             });
         }
         let agent_name = spec.agent.as_deref().unwrap_or("shell");
@@ -1705,6 +1751,9 @@ impl App {
                     role_label: None,
                     remote: false,
                     permission_policy: None,
+                    family: None,
+                    env: Vec::new(),
+                    setup: None,
                 });
             }
             None => {
@@ -1741,6 +1790,9 @@ impl App {
                 role_label: None,
                 remote: false,
                 permission_policy: None,
+                family: None,
+                env: Vec::new(),
+                setup: None,
             });
         }
         let requested_runtime = runtime_override.unwrap_or(match preset.runtime {
@@ -1774,7 +1826,8 @@ impl App {
                 }
             }
         };
-        let resolved_program = self.resolve_agent_command(agent_name, &preset.command);
+        let resolved_program =
+            self.resolve_agent_command(self.agent_family(agent_name), &preset.command);
         Ok(Launch {
             program: resolved_program,
             args: preset.args.clone(),
@@ -1798,6 +1851,13 @@ impl App {
             role_label: None,
             remote: false,
             permission_policy: None,
+            family: Some(self.agent_family(agent_name).to_string()),
+            env: preset
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            setup: None,
         })
     }
 
@@ -1828,6 +1888,9 @@ impl App {
                     role_label: None,
                     remote: false,
                     permission_policy: None,
+                    family: None,
+                    env: Vec::new(),
+                    setup: None,
                 }
             }
             None => {
@@ -1851,9 +1914,28 @@ impl App {
         }
     }
 
+    /// Run `setup` in the tab before its program.
+    fn wrap_setup(
+        &mut self,
+        tab_id: &str,
+        setup: &str,
+        program: &str,
+        args: &[String],
+    ) -> crate::worktree_setup::WrappedLaunch {
+        let dir = agent_link::link_dir(tab_id);
+        let done = dir.join("setup-done");
+        // Creates the private folder in which the end is marked.
+        if let Err(err) = agent_link::write_private(&dir.join("setup"), setup) {
+            tracing::warn!("cannot follow the setup command: {err}");
+        } else {
+            self.setup_tabs.insert(tab_id.to_string(), done.clone());
+        }
+        crate::worktree_setup::wrap_launch(setup, &self.cfg.shell(), &done, program, args)
+    }
+
     pub fn create_tab(
         &mut self,
-        launch: Launch,
+        mut launch: Launch,
         activate: bool,
         task_id: Option<String>,
     ) -> Result<(usize, Value), CommandError> {
@@ -1867,15 +1949,22 @@ impl App {
             .unwrap_or(self.cfg.default_permission_policy);
         let mut resumed = false;
         let mut agy_linked = false;
+        if !launch.remote {
+            // First, so that the settings of the agent win.
+            let own = std::mem::take(&mut launch.env);
+            launch.env = self.project_env_for(&launch.cwd);
+            launch.env.extend(own);
+        }
 
         let (pty_handle, acp_handle) = if launch.runtime == RuntimeKind::Acp {
             let acp_prog = launch.acp_command.clone().ok_or_else(|| {
                 CommandError::new(format!("no acp_command configured for '{}'", launch.label))
             })?;
-            let mut env = vec![
+            let mut env = launch.env.clone();
+            env.extend([
                 ("KONSOL".to_string(), "1".to_string()),
                 ("KONSOL_TAB_ID".to_string(), tab_id.clone()),
-            ];
+            ]);
             if let Some(url) = &per_task_mcp {
                 env.push(("KONSOL_MCP_URL".to_string(), url.clone()));
             }
@@ -1900,7 +1989,7 @@ impl App {
             if let Some(role) = &launch.role_label {
                 env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
-            if launch.agent.as_deref() == Some("opencode")
+            if launch.family.as_deref() == Some("opencode")
                 && let Some(oc_json) = build_opencode_config_content(
                     None,
                     launch.model.as_deref(),
@@ -1909,6 +1998,13 @@ impl App {
                 )
             {
                 env.push(("OPENCODE_CONFIG_CONTENT".to_string(), oc_json));
+            }
+            let mut program = acp_prog.clone();
+            let mut args = launch.acp_args.clone();
+            if let Some(setup) = launch.setup.as_deref() {
+                let run = self.wrap_setup(&tab_id, setup, &program, &args);
+                (program, args) = (run.program, run.args);
+                env.extend(run.env);
             }
             let mut mcp_servers = Vec::new();
             if let Some(url) = &per_task_mcp {
@@ -1928,8 +2024,8 @@ impl App {
             let acp = AcpHandle::spawn(
                 AcpSpawnRequest {
                     tag: term_id.clone(),
-                    program: acp_prog.clone(),
-                    args: launch.acp_args.clone(),
+                    program,
+                    args,
                     cwd: launch.cwd.clone(),
                     env,
                     mcp_servers,
@@ -1951,7 +2047,7 @@ impl App {
             (None, Some(acp))
         } else {
             let mut args = launch.args.clone();
-            let kind = AgentKind::from_name(launch.agent.as_deref());
+            let kind = AgentKind::from_name(launch.family.as_deref());
             let auto = self.cfg.auto_mode && policy != PermissionPolicy::ReadOnly;
             let link_dir = agent_link::link_dir(&tab_id);
             // Agents want an empty answer; `reply=none` asks for one.
@@ -1965,11 +2061,11 @@ impl App {
             }
             append_model_effort_args(
                 &mut args,
-                launch.agent.as_deref(),
+                launch.family.as_deref(),
                 launch.model.as_deref(),
                 launch.effort,
             );
-            let mut extra_env: Vec<(String, String)> = Vec::new();
+            let mut extra_env: Vec<(String, String)> = launch.env.clone();
             if let Some(model) = &launch.model {
                 extra_env.push(("KONSOL_AGENT_MODEL".to_string(), model.clone()));
             }
@@ -1982,7 +2078,7 @@ impl App {
             if let Some(role) = &launch.role_label {
                 extra_env.push(("KONSOL_AGENT_ROLE".to_string(), role.clone()));
             }
-            if (launch.agent.as_deref() == Some("opencode")
+            if (launch.family.as_deref() == Some("opencode")
                 || launch.mcp_inject == McpInjectMode::OpenCodeEnv)
                 && let Some(oc_json) = build_opencode_config_content(
                     per_task_mcp.as_deref(),
@@ -2008,28 +2104,9 @@ impl App {
             if let Some(url) = &per_task_mcp {
                 match launch.mcp_inject {
                     McpInjectMode::ClaudeConfig => {
-                        let cfg_dir = state_dir().join("mcp-configs");
-                        if std::fs::create_dir_all(&cfg_dir).is_ok() {
-                            let cfg_file = cfg_dir.join(format!("{tab_id}.json"));
-                            let payload = json!({
-                                "mcpServers": {
-                                    "konsol": {
-                                        "type": "http",
-                                        "url": url,
-                                        // Without it Claude Code gives up after a minute.
-                                        "timeout": agent_link::MCP_CALL_TIMEOUT_SECS * 1000,
-                                    }
-                                }
-                            });
-                            if std::fs::write(
-                                &cfg_file,
-                                serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                            )
-                            .is_ok()
-                            {
-                                args.push("--mcp-config".to_string());
-                                args.push(cfg_file.to_string_lossy().into_owned());
-                            }
+                        if let Ok(path) = agent_link::write_claude_mcp(&link_dir, url) {
+                            args.push("--mcp-config".to_string());
+                            args.push(path.to_string_lossy().into_owned());
                         }
                     }
                     McpInjectMode::CodexFlag => {
@@ -2083,16 +2160,21 @@ impl App {
             if let (Some(kind), Some(id)) = (kind, launch.resume_session_id.as_deref()) {
                 resumed = agent_link::add_resume_args(kind, id, &mut args);
             }
-            let mut req = SpawnRequest::new(&term_id, &launch.program, launch.cwd.clone())
+            let interactive_shell = konsol_term::is_interactive_shell(&launch.program, &args);
+            let mut program = launch.program.clone();
+            if let Some(setup) = launch.setup.as_deref() {
+                let run = self.wrap_setup(&tab_id, setup, &program, &args);
+                (program, args) = (run.program, run.args);
+                extra_env.extend(run.env);
+            }
+            let mut req = SpawnRequest::new(&term_id, &program, launch.cwd.clone())
                 .size(self.last_center_size.0, self.last_center_size.1)
                 .args(args.iter().cloned());
             req.scrollback = self.cfg.scrollback_lines;
             req.env.push(("KONSOL_TAB_ID".to_string(), tab_id.clone()));
             // Task shells run agent-written input; keep it out of the user's
             // shell history. The user's own shell tabs keep their history.
-            if (task_id.is_some() || cfg!(test))
-                && konsol_term::is_interactive_shell(&launch.program, &args)
-            {
+            if (task_id.is_some() || cfg!(test)) && interactive_shell {
                 req.env.extend(
                     konsol_term::NO_HISTORY_ENV.map(|(k, v)| (k.to_string(), v.to_string())),
                 );
@@ -2110,7 +2192,19 @@ impl App {
                 req.env.push(("KONSOL_TASK_TOKEN".to_string(), tok.clone()));
             }
             req.env.extend(extra_env);
-            let handle = TerminalHandle::spawn(req, self.term_tx.clone()).map_err(|err| {
+            let meta = crate::kept::KeptMeta {
+                tab: tab_id.clone(),
+                task: task_id.clone(),
+                token: task_token.clone(),
+                agent: launch.agent.clone(),
+                label: launch.label.clone(),
+                title: launch.title.clone(),
+                cwd: launch.cwd.to_string_lossy().into_owned(),
+                remote: launch.remote,
+                antigravity: launch.mcp_inject == McpInjectMode::AntigravityConfig && !agy_linked,
+                mcp_url: self.mcp_url.clone(),
+            };
+            let handle = self.spawn_terminal(req, &meta).map_err(|err| {
                 CommandError::new(format!("failed to start '{}': {err:#}", launch.program))
             })?;
             (Some(handle), None)
@@ -2159,6 +2253,7 @@ impl App {
             && launch.runtime == RuntimeKind::Pty
             && !agy_linked;
         self.tabs.push(tab);
+        self.state_dirty = true;
         if resumed {
             self.resumed_tabs.insert(tab_id.clone(), Instant::now());
         }
@@ -2296,11 +2391,16 @@ impl App {
             acp.kill();
         }
         self.tabs.remove(idx);
+        self.state_dirty = true;
+        let kept = handle.as_ref().and_then(|h| h.kept_name());
+        agent_link::remove_link_dir(&tab_id, kept);
         drop(handle);
         drop(acp);
         self.hook_tabs.remove(&tab_id);
+        self.attention.remove(&tab_id);
+        self.busy_tabs.remove(&tab_id);
+        self.setup_tabs.remove(&tab_id);
         self.resumed_tabs.remove(&tab_id);
-        agent_link::remove_link_dir(&tab_id);
         if self.antigravity_tabs.remove(&tab_id) {
             self.sync_antigravity_mcp_config();
         }
@@ -2365,6 +2465,11 @@ impl App {
         let Some(name) = self.agent_names_ordered().into_iter().nth(index) else {
             return;
         };
+        self.spawn_agent_tab(&name);
+    }
+
+    pub(crate) fn spawn_agent_tab(&mut self, name: &str) {
+        let name = name.to_string();
         let spec = TabSpec {
             title: Some(name.clone()),
             command: None,
@@ -2519,9 +2624,18 @@ impl App {
     ) -> Result<(), CommandError> {
         let tab = self
             .tabs
-            .get_mut(tab_idx)
+            .get(tab_idx)
             .ok_or_else(|| CommandError::new("tab not found"))?;
         let title = tab.title.clone();
+        // Claude Code reports the start of a turn itself and waits for us.
+        let reports = tab.terminal.acp.is_none()
+            && tab.terminal.agent.as_deref().is_some_and(|a| {
+                AgentKind::from_name(Some(self.agent_family(a))) == Some(AgentKind::Claude)
+            });
+        if submit && !reports {
+            self.checkpoint_before_turn(tab_idx, text);
+        }
+        let tab = &mut self.tabs[tab_idx];
         if let Some(acp) = tab.terminal.acp.clone() {
             if !acp.is_alive() {
                 return Err(CommandError::new(format!(
@@ -3216,6 +3330,7 @@ impl App {
                     completion_gate,
                 );
             }
+            AppSignal::Then(callback) => callback.run(self),
             AppSignal::MergeFinished { id, result } => {
                 // Finalized in `drain_pending`, which may run async git cleanup.
                 self.finished_merges.push((id, result));
@@ -3264,6 +3379,7 @@ impl App {
     pub(crate) fn begin_turn(&mut self, idx: usize) {
         self.reset_turn(idx);
         self.tasks[idx].status = TaskStatus::Working;
+        self.turn_running(idx);
     }
 
     /// The agent continues its current turn (permission answered, wake-up...).
@@ -3272,6 +3388,7 @@ impl App {
         task.status = TaskStatus::Working;
         task.parent_needs_input_notified = false;
         task.updated_at = clock_now();
+        self.turn_running(idx);
     }
 
     /// True while typing into the tab could answer a permission request or an
@@ -3560,9 +3677,10 @@ impl App {
         let shell = self.cfg.shell();
         let timeout = Duration::from_secs(self.cfg.verify_timeout_secs.max(1));
         let job_key = task_id.clone();
+        let env = self.project_env_for(&cwd);
         let job = tokio::spawn(async move {
             let (passed, exit_code, output) =
-                match run_bounded_shell(&shell, &command, &cwd, timeout).await {
+                match run_bounded_shell(&shell, &command, &cwd, env, timeout).await {
                     Ok(out) => (
                         out.passed,
                         out.exit_code,
@@ -3620,6 +3738,17 @@ impl App {
             .get(self.active)
             .and_then(|tab| tab.terminal.handle.as_ref())
             .is_some_and(|h| h.runtime().idle_ms() < SHOWN_BUSY_MS)
+    }
+
+    /// An ACP agent in a tab without a task stopped working. Tasks are
+    /// followed by their status.
+    fn acp_tab_waits(&mut self, tag: &str, kind: crate::attention::AttentionKind, text: &str) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.terminal.id == tag)
+            && tab.terminal.task_id.is_none()
+        {
+            let id = tab.id.clone();
+            self.raise_attention(&id, kind, text);
+        }
     }
 
     pub fn handle_acp_event(&mut self, event: AcpEvent) {
@@ -3823,6 +3952,10 @@ impl App {
                 );
             }
             AcpEvent::PromptCompleted { tag, stop_reason } => {
+                self.acp_tab_waits(&tag, crate::attention::AttentionKind::Done, "");
+                if let Some(i) = self.tabs.iter().position(|t| t.terminal.id == tag) {
+                    self.checkpoint_after_turn(i);
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
                     tab.terminal.transcript.push(TranscriptEntry {
                         at: clock_now(),
@@ -3909,6 +4042,7 @@ impl App {
                 }
             }
             AcpEvent::PromptFailed { tag, error } => {
+                self.acp_tab_waits(&tag, crate::attention::AttentionKind::Failed, &error);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.terminal.id == tag) {
                     tab.terminal.transcript.push(TranscriptEntry {
                         at: clock_now(),
@@ -4224,6 +4358,7 @@ impl App {
                     );
                 }
                 self.sync_permission_widget(tab_idx);
+                self.raise_attention(&tab_id, crate::attention::AttentionKind::Asks, &title);
                 self.toast(
                     format!("Approval needed: {}", clamp_text(&title, 40)),
                     Tone::Warning,
@@ -4500,6 +4635,8 @@ impl App {
             let disp = display_path(&cwd);
             let tab_mut = &mut self.tabs[idx];
             tab_mut.workspace = cwd.clone();
+            self.state_dirty = true;
+            let tab_mut = &mut self.tabs[idx];
             tab_mut.workspace_display = disp;
             if is_user_shell {
                 tab_mut.agent_title_active = false;
@@ -4702,6 +4839,8 @@ impl App {
             }
         }
 
+        self.setup_tabs
+            .retain(|_, done| !crate::worktree_setup::setup_ended(done));
         let idle_after = self.cfg.idle_after_ms;
         let mut updates: Vec<(usize, TaskStatus, Option<Option<i32>>)> = Vec::new();
         for (i, task) in self.tasks.iter().enumerate() {
@@ -4729,14 +4868,15 @@ impl App {
                     TaskStatus::Failed
                 };
                 updates.push((i, status, Some(rt.exit_code)));
-            } else if rt.idle_ms()
-                >= if self.hook_tabs.contains(&tab.id) {
-                    // The agent says itself when a turn ends; silence only
-                    // matters as a fallback for a lost report.
-                    idle_after.max(HOOKED_IDLE_MS)
-                } else {
-                    idle_after
-                }
+            } else if !self.setup_tabs.contains_key(&tab.id)
+                && rt.idle_ms()
+                    >= if self.hook_tabs.contains(&tab.id) {
+                        // The agent says itself when a turn ends; silence only
+                        // matters as a fallback for a lost report.
+                        idle_after.max(HOOKED_IDLE_MS)
+                    } else {
+                        idle_after
+                    }
                 && matches!(task.status, TaskStatus::Working | TaskStatus::Starting)
             {
                 updates.push((i, TaskStatus::Waiting, None));
@@ -4861,7 +5001,10 @@ impl App {
             } else {
                 false
             };
-            if !idle || self.tab_awaits_user_choice(tab_idx) {
+            if !idle
+                || self.setup_tabs.contains_key(&self.tabs[tab_idx].id)
+                || self.tab_awaits_user_choice(tab_idx)
+            {
                 continue;
             }
             let is_work = !task.queue.is_empty();
@@ -4908,6 +5051,12 @@ impl App {
         if self.tasks.iter().any(|t| t.pending_spec.is_some()) && self.schedule_dependents() {
             changed = true;
         }
+        self.attention_tick();
+        self.tick_extras();
+        changed |= !self.pending_commands.is_empty();
+        changed |= std::mem::take(&mut self.background_dirty);
+        let working = self.cfg.features.keep_awake && self.agents_working();
+        self.awake.update(self.cfg.features.keep_awake, working);
         if self.state_dirty {
             self.persist_state_now(None, None);
         }
@@ -5325,6 +5474,8 @@ impl App {
                 Some(usage::UsageTarget {
                     id: name.clone(),
                     name: usage::display_name(&name),
+                    family: self.agent_family(&name).to_string(),
+                    env: agent.env.clone(),
                     command: resolved,
                 })
             })
@@ -5367,6 +5518,16 @@ impl App {
             self.usage_last_refresh = Some(Instant::now());
             let _ = force;
         }
+    }
+
+    pub fn toggle_feature(&mut self, feature: Feature) {
+        let on = self.cfg.features.toggle(feature);
+        self.persist_config();
+        let state = if on { "ON" } else { "OFF" };
+        self.toast(
+            format!("{} {state}: {}", feature.label(), feature.describe(on)),
+            Tone::Info,
+        );
     }
 
     pub fn toggle_show_usage_button(&mut self) {
@@ -5771,7 +5932,7 @@ impl App {
     }
 
     /// Scroll the center pane by `rows` (negative = up) within its content.
-    fn scroll_center(&mut self, rows: i32) -> bool {
+    pub(crate) fn scroll_center(&mut self, rows: i32) -> bool {
         let Some(area) = self.hits.center_scroll else {
             return false;
         };
@@ -5897,6 +6058,8 @@ impl App {
             self.sync_antigravity_mcp_config();
         }
         for tab in tabs {
+            let handle = tab.terminal.handle.as_ref();
+            agent_link::remove_link_dir(&tab.id, handle.and_then(|h| h.kept_name()));
             if let Some(handle) = tab.terminal.handle {
                 handle.kill();
                 drop(handle);
@@ -5904,12 +6067,6 @@ impl App {
             if let Some(acp) = tab.terminal.acp {
                 acp.shutdown().await;
             }
-            // Remove temporary per-tab Claude MCP config if generated.
-            let tmp_mcp = state_dir()
-                .join("mcp-configs")
-                .join(format!("{}.json", tab.id));
-            let _ = std::fs::remove_file(tmp_mcp);
-            agent_link::remove_link_dir(&tab.id);
         }
     }
 
@@ -5991,6 +6148,9 @@ impl App {
         }
         if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.prefix = true;
+            return;
+        }
+        if self.find_key(key) {
             return;
         }
         match self.focus {
@@ -6114,6 +6274,12 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) {
+        // Pasted text must not act as keys or end the paste early.
+        let text: String = text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            .collect();
+        let text = text.as_str();
         if self.prefix {
             return;
         }
@@ -6129,6 +6295,12 @@ impl App {
                 .filter(|c| !c.is_control())
                 .collect()
         };
+        if self.palette_paste(&clean_single_line(text)) || self.color_paste(text) {
+            return;
+        }
+        if self.overlay.is_none() && self.find_paste(&clean_single_line(text)) {
+            return;
+        }
         let custom_field_count = match &self.overlay {
             Some(Overlay::CustomDialog { dialog_id, .. }) => self
                 .custom_dialogs
@@ -6252,43 +6424,13 @@ impl App {
                 return;
             }
             Some(Overlay::Settings {
-                custom_hex,
-                custom_hex_cursor,
-                editing_hex,
-                nav_hex_input,
-                nav_hex_cursor,
-                editing_nav_hex,
-                bg_hex_input,
-                bg_hex_cursor,
-                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
                 error,
                 ..
             }) => {
-                if *editing_hex {
-                    let cleaned: String = clean_single_line(text)
-                        .chars()
-                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
-                        .collect();
-                    text_input::insert_str(custom_hex, custom_hex_cursor, &cleaned, 7);
-                    *error = None;
-                } else if *editing_nav_hex {
-                    let cleaned: String = clean_single_line(text)
-                        .chars()
-                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
-                        .collect();
-                    text_input::insert_str(nav_hex_input, nav_hex_cursor, &cleaned, 7);
-                    *error = None;
-                } else if *editing_bg_hex {
-                    let cleaned: String = clean_single_line(text)
-                        .chars()
-                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
-                        .collect();
-                    text_input::insert_str(bg_hex_input, bg_hex_cursor, &cleaned, 7);
-                    *error = None;
-                } else if *editing_port {
+                if *editing_port {
                     let cleaned: String = clean_single_line(text)
                         .chars()
                         .filter(|c| c.is_ascii_digit())
@@ -6467,6 +6609,9 @@ impl App {
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
+        if self.palette_key(key) || self.color_key(key) {
+            return;
+        }
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
@@ -6552,6 +6697,8 @@ impl App {
                 }
                 _ => {}
             },
+            // Handled by `palette_key` and `color_key`.
+            Overlay::Palette(_) | Overlay::Form(_) | Overlay::Color(_) => {}
             Overlay::ConfirmQuit { selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -7062,9 +7209,16 @@ impl App {
                     *selected = selected.saturating_sub(1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected + 1 < AgentColor::ALL.len() {
+                    // The last row opens the color picker.
+                    if *selected < AgentColor::ALL.len() {
                         *selected += 1;
                     }
+                }
+                KeyCode::Enter if *selected == AgentColor::ALL.len() => {
+                    action = Some(OverlayAction::Color(ColorTarget::Agent {
+                        orch: orch_id.clone(),
+                        agent: agent_id.clone(),
+                    }));
                 }
                 KeyCode::Enter => {
                     let color = AgentColor::ALL
@@ -7291,15 +7445,6 @@ impl App {
             }
             Overlay::Settings {
                 selected,
-                custom_hex,
-                custom_hex_cursor,
-                editing_hex,
-                nav_hex_input,
-                nav_hex_cursor,
-                editing_nav_hex,
-                bg_hex_input,
-                bg_hex_cursor,
-                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -7309,109 +7454,14 @@ impl App {
                 let hex_idx = preset_count;
                 let nav_idx = preset_count + 1;
                 let bg_idx = preset_count + 2;
-                let auto_idx = preset_count + 3;
-                let system_idx = preset_count + 4;
-                let usage_idx = preset_count + 5;
-                let mcp_toggle_idx = preset_count + 6;
-                let mcp_port_idx = preset_count + 7;
-                let plugins_idx = preset_count + 8;
-                if *editing_hex {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *editing_hex = false;
-                            *error = None;
-                        }
-                        KeyCode::Backspace => {
-                            text_input::backspace(custom_hex, custom_hex_cursor);
-                            *error = None;
-                        }
-                        KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete => {
-                            text_input::apply_nav(key.code, custom_hex, custom_hex_cursor);
-                        }
-                        KeyCode::Enter => {
-                            if konsol_core::parse_hex_rgb(custom_hex).is_some() {
-                                *editing_hex = false;
-                                *error = None;
-                                action = Some(OverlayAction::ApplyAccent(custom_hex.clone()));
-                            } else {
-                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
-                            }
-                        }
-                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
-                            text_input::insert_char(custom_hex, custom_hex_cursor, c, 7);
-                            *error = None;
-                        }
-                        _ => {}
-                    }
-                } else if *editing_nav_hex {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *editing_nav_hex = false;
-                            *error = None;
-                        }
-                        KeyCode::Backspace => {
-                            text_input::backspace(nav_hex_input, nav_hex_cursor);
-                            *error = None;
-                        }
-                        KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete => {
-                            text_input::apply_nav(key.code, nav_hex_input, nav_hex_cursor);
-                        }
-                        KeyCode::Enter => {
-                            if konsol_core::parse_hex_rgb(nav_hex_input).is_some() {
-                                *editing_nav_hex = false;
-                                *error = None;
-                                action = Some(OverlayAction::ApplyNavColor(nav_hex_input.clone()));
-                            } else {
-                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
-                            }
-                        }
-                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
-                            text_input::insert_char(nav_hex_input, nav_hex_cursor, c, 7);
-                            *error = None;
-                        }
-                        _ => {}
-                    }
-                } else if *editing_bg_hex {
-                    match key.code {
-                        KeyCode::Esc => {
-                            *editing_bg_hex = false;
-                            *error = None;
-                        }
-                        KeyCode::Backspace => {
-                            text_input::backspace(bg_hex_input, bg_hex_cursor);
-                            *error = None;
-                        }
-                        KeyCode::Left
-                        | KeyCode::Right
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete => {
-                            text_input::apply_nav(key.code, bg_hex_input, bg_hex_cursor);
-                        }
-                        KeyCode::Enter => {
-                            if konsol_core::parse_hex_rgb(bg_hex_input).is_some() {
-                                *editing_bg_hex = false;
-                                *error = None;
-                                action = Some(OverlayAction::ApplyBgColor(bg_hex_input.clone()));
-                            } else {
-                                *error = Some("Enter a valid #RRGGBB hex color".to_string());
-                            }
-                        }
-                        KeyCode::Char(c) if c == '#' || c.is_ascii_hexdigit() => {
-                            text_input::insert_char(bg_hex_input, bg_hex_cursor, c, 7);
-                            *error = None;
-                        }
-                        _ => {}
-                    }
-                } else if *editing_port {
+                let reset_idx = preset_count + 3;
+                let auto_idx = preset_count + 4;
+                let system_idx = preset_count + 5;
+                let usage_idx = preset_count + 6;
+                let mcp_toggle_idx = preset_count + 7;
+                let mcp_port_idx = preset_count + 8;
+                let plugins_idx = preset_count + 9;
+                if *editing_port {
                     match key.code {
                         KeyCode::Esc => {
                             *editing_port = false;
@@ -7452,7 +7502,7 @@ impl App {
                             *selected = selected.saturating_sub(1);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if *selected < plugins_idx {
+                            if *selected < plugins_idx + Feature::ALL.len() {
                                 *selected += 1;
                             }
                         }
@@ -7473,6 +7523,12 @@ impl App {
                                 OverlayAction::ToggleMcpServer
                             });
                         }
+                        KeyCode::Char(' ') | KeyCode::Enter if *selected > plugins_idx => {
+                            *error = None;
+                            if let Some(f) = Feature::ALL.get(*selected - plugins_idx - 1) {
+                                action = Some(OverlayAction::ToggleFeature(*f));
+                            }
+                        }
                         KeyCode::Enter => {
                             if *selected < preset_count {
                                 let preset = ThemeAccentPreset::ALL[*selected];
@@ -7480,26 +7536,13 @@ impl App {
                                 action =
                                     Some(OverlayAction::ApplyAccent(preset.as_str().to_string()));
                             } else if *selected == hex_idx {
-                                *editing_hex = true;
-                                if custom_hex.is_empty() {
-                                    custom_hex.push('#');
-                                }
-                                *custom_hex_cursor = custom_hex.chars().count();
-                                *error = None;
+                                action = Some(OverlayAction::Color(ColorTarget::Accent));
                             } else if *selected == nav_idx {
-                                *editing_nav_hex = true;
-                                if nav_hex_input.is_empty() {
-                                    nav_hex_input.push('#');
-                                }
-                                *nav_hex_cursor = nav_hex_input.chars().count();
-                                *error = None;
+                                action = Some(OverlayAction::Color(ColorTarget::Navigation));
                             } else if *selected == bg_idx {
-                                *editing_bg_hex = true;
-                                if bg_hex_input.is_empty() {
-                                    bg_hex_input.push('#');
-                                }
-                                *bg_hex_cursor = bg_hex_input.chars().count();
-                                *error = None;
+                                action = Some(OverlayAction::Color(ColorTarget::Background));
+                            } else if *selected == reset_idx {
+                                action = Some(OverlayAction::AskThemeReset);
                             } else if *selected == auto_idx {
                                 *error = None;
                                 action = Some(OverlayAction::ToggleAutoMode);
@@ -8286,13 +8329,12 @@ impl App {
                 | Some(OverlayAction::InstallPlugin(_))
                 | Some(OverlayAction::RefreshPlugins)
                 | Some(OverlayAction::ApplyAccent(_))
-                | Some(OverlayAction::ApplyNavColor(_))
-                | Some(OverlayAction::ApplyBgColor(_))
                 | Some(OverlayAction::ToggleMcpServer)
                 | Some(OverlayAction::ApplyMcpPort(_))
                 | Some(OverlayAction::ToggleAutoMode)
                 | Some(OverlayAction::ToggleSystemStats)
                 | Some(OverlayAction::ToggleUsageButton)
+                | Some(OverlayAction::ToggleFeature(_))
                 | Some(OverlayAction::RefreshUsage)
         );
         let consumed = action.is_some() && !keep_for_refresh;
@@ -8449,20 +8491,8 @@ impl App {
                     *error = Some(err);
                 }
             }
-            Some(OverlayAction::ApplyNavColor(spec)) => {
-                if let Err(err) = self.apply_nav_color(&spec)
-                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
-                {
-                    *error = Some(err);
-                }
-            }
-            Some(OverlayAction::ApplyBgColor(spec)) => {
-                if let Err(err) = self.apply_bg_color(&spec)
-                    && let Some(Overlay::Settings { error, .. }) = self.overlay.as_mut()
-                {
-                    *error = Some(err);
-                }
-            }
+            Some(OverlayAction::Color(target)) => self.pick_color(target),
+            Some(OverlayAction::AskThemeReset) => self.confirm_theme_reset(),
             Some(OverlayAction::ToggleMcpServer) => {
                 let next_enabled = !self.cfg.mcp.enabled;
                 let port = self.cfg.mcp.port;
@@ -8483,7 +8513,7 @@ impl App {
                 let next = !self.cfg.auto_mode;
                 self.apply_auto_mode(next);
                 if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
-                    *selected = ThemeAccentPreset::ALL.len() + 3;
+                    *selected = ThemeAccentPreset::ALL.len() + 4;
                 }
             }
             Some(OverlayAction::ToggleSystemStats) => {
@@ -8492,6 +8522,7 @@ impl App {
             Some(OverlayAction::ToggleUsageButton) => {
                 self.toggle_show_usage_button();
             }
+            Some(OverlayAction::ToggleFeature(feature)) => self.toggle_feature(feature),
             Some(OverlayAction::RefreshUsage) => {
                 self.usage_last_refresh = None;
                 self.request_usage_refresh(true);
@@ -8564,6 +8595,11 @@ impl App {
         }
     }
 
+    /// Run the command of `Ctrl+B` + `c`.
+    pub(crate) fn run_prefix_command(&mut self, c: char) {
+        self.handle_prefix_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
     fn handle_prefix_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char(c) => match c.to_ascii_lowercase() {
@@ -8600,6 +8636,16 @@ impl App {
                     }
                 }
                 'n' => self.select_relative(1),
+                'w' if c == 'W' => self.open_worktrees(),
+                'w' => self.jump_to_waiting(),
+                'f' => self.open_search(),
+                '/' => self.open_find(),
+                'k' => self.open_links(),
+                'i' => self.open_waiting_prompts(),
+                'u' => self.run_action(crate::extras::Action::Turns),
+                'g' => self.run_action(crate::extras::Action::GitHub),
+                's' => self.open_schedules(),
+                'e' => self.open_profiles(),
                 'p' if key.modifiers.contains(KeyModifiers::SHIFT) || c == 'P' => {
                     self.open_plugins();
                 }
@@ -8819,6 +8865,8 @@ impl App {
                     let _ = self.forward_mouse_to_pty(mouse);
                     self.pty_drag = false;
                 }
+                MouseEventKind::Drag(MouseButton::Left) => self.color_drag(Some(pos)),
+                MouseEventKind::Up(MouseButton::Left) => self.color_drag(None),
                 _ => {}
             }
             return;
@@ -9074,6 +9122,12 @@ impl App {
                     let force_select = mouse.modifiers.contains(KeyModifiers::SHIFT)
                         || mouse.modifiers.contains(KeyModifiers::ALT);
                     let in_inner = self.hits.center_inner.is_some_and(|r| r.contains(pos));
+                    if mouse.modifiers.contains(KeyModifiers::CONTROL)
+                        && let Some(url) = self.link_at(pos)
+                    {
+                        self.open_url(url);
+                        return;
+                    }
                     if !force_select
                         && let Some((_, token)) = self
                             .hits
@@ -9130,6 +9184,9 @@ impl App {
     }
 
     fn handle_overlay_scroll(&mut self, up: bool) {
+        if self.palette_scroll(up) {
+            return;
+        }
         let plugins_len = self.plugins.len();
         let task_manager_len = if matches!(self.overlay, Some(Overlay::TaskManager { .. })) {
             self.task_manager_total_rows()
@@ -9195,7 +9252,7 @@ impl App {
                 }
             }
             Overlay::OrchColorPicker { selected, .. } => {
-                let max_idx = AgentColor::ALL.len().saturating_sub(1);
+                let max_idx = AgentColor::ALL.len();
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -9212,13 +9269,10 @@ impl App {
             }
             Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 ..
-            } if !*editing_hex && !*editing_nav_hex && !*editing_bg_hex && !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 8;
+            } if !*editing_port => {
+                let max_idx = ThemeAccentPreset::ALL.len() + 9 + Feature::ALL.len();
                 if up {
                     *selected = selected.saturating_sub(1);
                 } else {
@@ -9317,15 +9371,18 @@ impl App {
     }
 
     fn handle_overlay_click(&mut self, pos: Position) {
-        let Some(token) = self
+        let Some((rect, token)) = self
             .hits
             .overlay_hits
             .iter()
             .find(|(rect, _)| rect.contains(pos))
-            .map(|(_, token)| token.clone())
+            .cloned()
         else {
             return;
         };
+        if self.palette_click(&token) || self.color_click(&token, rect, pos) {
+            return;
+        }
         if token == "@quit:ok" {
             self.overlay = None;
             self.should_quit = true;
@@ -9561,9 +9618,14 @@ impl App {
             && let Some(Overlay::OrchColorPicker {
                 orch_id, agent_id, ..
             }) = self.overlay.take()
-            && let Some(color) = AgentColor::ALL.get(index).copied()
         {
-            self.apply_orch_color(&orch_id, &agent_id, color);
+            match AgentColor::ALL.get(index) {
+                Some(color) => self.apply_orch_color(&orch_id, &agent_id, *color),
+                None => self.pick_color(ColorTarget::Agent {
+                    orch: orch_id,
+                    agent: agent_id,
+                }),
+            }
         } else if let Some(idx) = token
             .strip_prefix("@settings:accent:")
             .and_then(|s| s.parse::<usize>().ok())
@@ -9571,109 +9633,33 @@ impl App {
         {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
                 *selected = idx;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
                 *editing_port = false;
                 *error = None;
             }
             let _ = self.apply_theme_accent(preset.as_str());
         } else if token == "@settings:hex" {
-            if let Some(Overlay::Settings {
-                selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
-                editing_port,
-                custom_hex,
-                custom_hex_cursor,
-                error,
-                ..
-            }) = self.overlay.as_mut()
-            {
-                *selected = ThemeAccentPreset::ALL.len();
-                *editing_hex = true;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
-                *editing_port = false;
-                if custom_hex.is_empty() {
-                    custom_hex.push('#');
-                }
-                *custom_hex_cursor = custom_hex.chars().count();
-                *error = None;
-            }
+            self.pick_color(ColorTarget::Accent);
         } else if token == "@settings:nav-color" {
-            if let Some(Overlay::Settings {
-                selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
-                editing_port,
-                nav_hex_input,
-                nav_hex_cursor,
-                error,
-                ..
-            }) = self.overlay.as_mut()
-            {
-                *selected = ThemeAccentPreset::ALL.len() + 1;
-                *editing_hex = false;
-                *editing_nav_hex = true;
-                *editing_bg_hex = false;
-                *editing_port = false;
-                if nav_hex_input.is_empty() {
-                    nav_hex_input.push('#');
-                }
-                *nav_hex_cursor = nav_hex_input.chars().count();
-                *error = None;
-            }
+            self.pick_color(ColorTarget::Navigation);
         } else if token == "@settings:bg-color" {
-            if let Some(Overlay::Settings {
-                selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
-                editing_port,
-                bg_hex_input,
-                bg_hex_cursor,
-                error,
-                ..
-            }) = self.overlay.as_mut()
-            {
-                *selected = ThemeAccentPreset::ALL.len() + 2;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = true;
-                *editing_port = false;
-                if bg_hex_input.is_empty() {
-                    bg_hex_input.push('#');
-                }
-                *bg_hex_cursor = bg_hex_input.chars().count();
-                *error = None;
-            }
+            self.pick_color(ColorTarget::Background);
+        } else if token == "@settings:reset-theme" {
+            self.confirm_theme_reset();
         } else if token == "@settings:system-stats" {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 4;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 5;
                 *editing_port = false;
                 *error = None;
             }
@@ -9681,18 +9667,12 @@ impl App {
         } else if token == "@settings:usage-button" {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 5;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 6;
                 *editing_port = false;
                 *error = None;
             }
@@ -9702,18 +9682,12 @@ impl App {
             let port = self.cfg.mcp.port;
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 6;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 7;
                 *editing_port = false;
                 *error = None;
             }
@@ -9726,18 +9700,12 @@ impl App {
             let next = !self.cfg.auto_mode;
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 error,
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 3;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 4;
                 *editing_port = false;
                 *error = None;
             }
@@ -9745,9 +9713,6 @@ impl App {
         } else if token == "@settings:mcp-port" {
             if let Some(Overlay::Settings {
                 selected,
-                editing_hex,
-                editing_nav_hex,
-                editing_bg_hex,
                 editing_port,
                 mcp_port_input,
                 mcp_port_cursor,
@@ -9755,14 +9720,20 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 7;
-                *editing_hex = false;
-                *editing_nav_hex = false;
-                *editing_bg_hex = false;
+                *selected = ThemeAccentPreset::ALL.len() + 8;
                 *editing_port = true;
                 *mcp_port_cursor = mcp_port_input.chars().count();
                 *error = None;
             }
+        } else if let Some((i, feature)) = token
+            .strip_prefix("@settings:feature:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| Some((i, *Feature::ALL.get(i)?)))
+        {
+            if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
+                *selected = ThemeAccentPreset::ALL.len() + 10 + i;
+            }
+            self.toggle_feature(feature);
         } else if token == "@settings:plugins" {
             self.open_plugins();
         } else if token == "@fp:path" {
@@ -10184,6 +10155,9 @@ impl App {
             Some(Overlay::AgentPicker { .. }) => json!("agent_picker"),
             Some(Overlay::Rename { .. }) => json!("rename"),
             Some(Overlay::McpInfo) => json!("mcp_info"),
+            Some(Overlay::Palette(p)) => json!({ "kind": "list", "title": p.title }),
+            Some(Overlay::Color(_)) => json!("color_picker"),
+            Some(Overlay::Form(f)) => json!({ "kind": "form", "title": f.title }),
             Some(Overlay::ConfirmQuit { selected }) => json!({
                 "kind": "confirm_quit",
                 "selected": if *selected == 0 { "ok" } else { "cancel" },
@@ -10493,6 +10467,7 @@ impl App {
                 title: t.title.as_str(),
                 alive: t.terminal.is_alive(),
                 active: self.active_orchestration.is_none() && i == self.active,
+                attention: self.attention.get(&t.id).map(|a| a.kind.tone()),
             })
             .collect();
 
@@ -11027,6 +11002,11 @@ impl App {
                 url: self.mcp_url.as_deref(),
                 lines: Vec::new(),
             }),
+            Some(Overlay::Palette(p)) => Some(OverlayModel::Palette(p.view())),
+            Some(Overlay::Color(p)) => {
+                Some(OverlayModel::Color(p.view(&self.cfg.ui.custom_colors)))
+            }
+            Some(Overlay::Form(f)) => Some(OverlayModel::Form(f.view())),
             Some(Overlay::ConfirmQuit { selected }) => {
                 let running_processes = self.tabs.iter().filter(|t| t.terminal.is_alive()).count();
                 Some(OverlayModel::ConfirmQuit {
@@ -11212,15 +11192,6 @@ impl App {
             }),
             Some(Overlay::Settings {
                 selected,
-                custom_hex,
-                custom_hex_cursor,
-                editing_hex,
-                nav_hex_input,
-                nav_hex_cursor,
-                editing_nav_hex,
-                bg_hex_input,
-                bg_hex_cursor,
-                editing_bg_hex,
                 mcp_port_input,
                 mcp_port_cursor,
                 editing_port,
@@ -11229,17 +11200,8 @@ impl App {
                 version: env!("CARGO_PKG_VERSION"),
                 config_path: settings_cfg_path_owned.as_str(),
                 accent: self.cfg.ui.accent.as_str(),
-                custom_hex: custom_hex.as_str(),
-                custom_hex_cursor: *custom_hex_cursor,
-                editing_hex: *editing_hex,
                 nav_color: self.cfg.ui.nav_color.as_str(),
-                nav_hex: nav_hex_input.as_str(),
-                nav_hex_cursor: *nav_hex_cursor,
-                editing_nav_hex: *editing_nav_hex,
                 bg_color: self.cfg.ui.bg_color.as_str(),
-                bg_hex: bg_hex_input.as_str(),
-                bg_hex_cursor: *bg_hex_cursor,
-                editing_bg_hex: *editing_bg_hex,
                 mcp_enabled: self.cfg.mcp.enabled,
                 mcp_host: self.cfg.mcp.host.as_str(),
                 mcp_port_input: mcp_port_input.as_str(),
@@ -11249,6 +11211,13 @@ impl App {
                 auto_mode: self.cfg.auto_mode,
                 show_system_stats: self.cfg.ui.show_system_stats,
                 show_usage_button: self.cfg.ui.show_usage_button,
+                switches: Feature::ALL
+                    .iter()
+                    .map(|f| {
+                        let on = self.cfg.features.get(*f);
+                        (f.label(), on, f.describe(on))
+                    })
+                    .collect(),
                 selected: *selected,
                 plugins_installed,
                 plugins_total,
@@ -11629,6 +11598,14 @@ impl App {
                     }
                 },
                 Some(Overlay::Help) | Some(Overlay::McpInfo) => "Esc close",
+                Some(Overlay::Palette(p)) if p.searchable => {
+                    "Type to search · ↑↓ choose · Enter open · Esc close"
+                }
+                Some(Overlay::Palette(_)) => "↑↓ choose · Enter open · Esc close",
+                Some(Overlay::Color(_)) => {
+                    "Type a hex value or use arrows / mouse · Tab next · Enter use · Esc cancel"
+                }
+                Some(Overlay::Form(_)) => "↑↓/Tab field · Enter next · Esc cancel",
                 Some(Overlay::ConfirmQuit { .. }) => {
                     "←→ / Tab choose OK or Cancel · Enter confirm · Esc cancel"
                 }
@@ -11655,11 +11632,24 @@ impl App {
             }
         };
 
-        let right_status = if self.cfg.ui.show_system_stats {
+        let special_hint = self.find_hint().or_else(|| {
+            let waiting = self.waiting_here();
+            (waiting > 0 && self.focus == Focus::Center && self.active_orchestration.is_none())
+                .then(|| format!("{waiting} prompt(s) wait for this agent · Ctrl+B i show"))
+        });
+        let hint = match &special_hint {
+            Some(text) if self.overlay.is_none() && !self.prefix => text,
+            _ => hint,
+        };
+        let mut right_status = if self.cfg.ui.show_system_stats {
             crate::sysmon::format_stats_line(&self.sys_stats)
         } else {
             String::new()
         };
+        if self.awake.is_held() {
+            let gap = if right_status.is_empty() { "" } else { " · " };
+            right_status = format!("awake{gap}{right_status}");
+        }
         let deployed_tasks = self
             .tasks
             .iter()
@@ -11788,6 +11778,8 @@ impl App {
         if self.selection.is_some() && self.selection_view != self.center_view_key() {
             self.clear_selection();
         }
+        self.update_find();
+        self.preview_color();
         self.background_dirty = false;
         self.shown_busy = self.active_terminal_busy();
         // Before the screens are read, so output during the frame is announced.
@@ -11796,7 +11788,11 @@ impl App {
         }
         let mut captured: Option<UiHits> = None;
         terminal.draw(|frame| {
-            captured = Some(self.render_frame(frame));
+            let hits = self.render_frame(frame);
+            if self.overlay.is_none() {
+                self.paint_find(frame, &hits);
+            }
+            captured = Some(hits);
         })?;
         if let Some(hits) = captured {
             self.apply_hits(hits);
