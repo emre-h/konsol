@@ -77,6 +77,20 @@ pub async fn is_ancestor(repo: &Path, rev: &str, of: &str) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// Fallback identity for Konsol's own technical commits, used only when git has
+/// none configured. Merges for the user still require a real identity.
+async fn fallback_identity(dir: &Path) -> &'static [&'static str] {
+    match git(&["var", "GIT_COMMITTER_IDENT"], Some(dir)).await {
+        Ok(out) if out.status.success() => &[],
+        _ => &[
+            "-c",
+            "user.name=Konsol",
+            "-c",
+            "user.email=konsol@localhost",
+        ],
+    }
+}
+
 /// Unique, not yet existing path for a temporary worktree or index file.
 fn temp_path(root: &Path, kind: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -125,9 +139,11 @@ pub async fn combined_base_commit(
     let head = rev_parse(repo, "HEAD").await?;
     let temp = add_temp_worktree(repo, temp_root, "base", &head).await?;
     let result = async {
+        let identity = fallback_identity(&temp).await;
         for rev in revs {
             let msg = format!("konsol integration base: {rev}");
-            let out = git(&["merge", "--no-ff", "-m", &msg, rev], Some(&temp)).await?;
+            let args = [identity, &["merge", "--no-ff", "-m", &msg, rev]].concat();
+            let out = git(&args, Some(&temp)).await?;
             if !out.status.success() {
                 return Err(anyhow!(
                     "dependency '{rev}' failed to merge: {}",
@@ -149,15 +165,15 @@ pub async fn snapshot_uncommitted(dir: &Path) -> Result<Option<String>> {
     if status_porcelain(dir).await?.trim().is_empty() {
         return Ok(None);
     }
-    let index = temp_path(&std::env::temp_dir(), "index");
-    if let Some(parent) = index.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
+    let unique = temp_path(Path::new(""), "konsol-index");
+    let index = std::env::temp_dir().join(unique.file_name().unwrap_or_default());
+    let identity = fallback_identity(dir).await;
     let result = async {
         let run = async |args: &[&str]| -> Result<String> {
             let out = Command::new("git")
                 .current_dir(dir)
                 .env("GIT_INDEX_FILE", &index)
+                .args(identity)
                 .args(args)
                 .stdin(std::process::Stdio::null())
                 .output()

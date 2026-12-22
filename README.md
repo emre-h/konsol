@@ -168,7 +168,7 @@ default_agent = "opencode"
 default_runtime = "auto"                  # auto | acp | pty
 default_permission_policy = "auto_in_worktree"
 auto_mode = true
-max_concurrent_tasks = 8                  # working tasks only; 0 = unlimited, excess waits queued
+max_concurrent_tasks = 8                  # working tasks only (idle or blocked in a wait call: not counted); 0 = unlimited, excess waits queued
 verify_timeout_secs = 120                 # verify_cmd limit for task gates and merges
 scrollback_lines = 5000
 always_allow_rules = []

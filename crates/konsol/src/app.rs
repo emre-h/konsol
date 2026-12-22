@@ -845,6 +845,9 @@ pub struct App {
     /// finish in the background instead of blocking the event loop.
     pub(crate) deferred_reply: Option<oneshot::Sender<konsol_core::CommandResult>>,
     pub(crate) pending_merges: HashMap<u64, crate::commands::PendingMerge>,
+    /// Tasks blocked in `task_wait` / `delegate_task { wait: true }`, with the
+    /// time of their last poll.
+    pub(crate) blocked_waiters: HashMap<String, Instant>,
     pub(crate) finished_merges: Vec<(u64, Result<crate::commands::MergeResult, String>)>,
     pub(crate) merge_seq: u64,
 }
@@ -951,6 +954,7 @@ impl App {
             verify_jobs: HashMap::new(),
             deferred_reply: None,
             pending_merges: HashMap::new(),
+            blocked_waiters: HashMap::new(),
             finished_merges: Vec::new(),
             merge_seq: 0,
         }
@@ -3308,9 +3312,11 @@ impl App {
             .as_deref()
             .and_then(|tid| self.tabs.iter().position(|t| t.id == tid));
         let alive = tab_idx.is_some_and(|ti| self.tabs[ti].terminal.is_alive());
+        // A plain shell cannot read feedback and fix anything: fail right away.
         if attempts <= max_retries
             && alive
             && let Some(ti) = tab_idx
+            && !self.tabs[ti].terminal.is_bare_shell()
         {
             let tail: String = {
                 let chars: Vec<char> = capped_output.chars().collect();
@@ -3325,7 +3331,7 @@ impl App {
             );
             if self.tab_awaits_user_choice(ti) {
                 self.tasks[idx].wake_notices.push(feedback);
-            } else if !self.tabs[ti].terminal.is_bare_shell() {
+            } else {
                 let _ = self.write_terminal(ti, &feedback, true);
             }
             let task = &mut self.tasks[idx];

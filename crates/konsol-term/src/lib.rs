@@ -319,17 +319,55 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
 /// Whether this command line starts an interactive shell reading typed commands
 /// (as opposed to `sh -c "..."` or another program).
 pub fn is_interactive_shell(program: &str, args: &[String]) -> bool {
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let known = [
+    const SHELLS: &[&str] = &[
         "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
         "xonsh",
     ];
-    // Any plain argument is a script; `-c` (also as `-lc`) is a one-off command.
-    known.contains(&name)
-        && args.iter().all(|a| {
-            a.starts_with("--") && !a.starts_with("--command")
-                || a.starts_with('-') && !a.starts_with("--") && !a.contains('c')
-        })
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    if name == "busybox" {
+        return args
+            .split_first()
+            .is_some_and(|(applet, rest)| is_interactive_shell(applet, rest));
+    }
+    // Versioned binaries such as `bash-5.2`.
+    let name = match name.split_once('-') {
+        Some((base, version)) if version.starts_with(|c: char| c.is_ascii_digit()) => base,
+        _ => name,
+    };
+    if !SHELLS.contains(&name) {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let takes_value = match name {
+            "bash" => matches!(arg, "--rcfile" | "--init-file"),
+            "fish" => matches!(
+                arg,
+                "-C" | "--init-command" | "-f" | "--features" | "-d" | "--debug" | "-o"
+            ),
+            "nu" => matches!(
+                arg,
+                "-e" | "--execute" | "--config" | "--env-config" | "-I" | "--include-path"
+            ),
+            "xonsh" => matches!(arg, "--rc" | "-D"),
+            _ => false,
+        } || (name != "fish" && matches!(arg, "-o" | "+o" | "-O" | "+O"));
+        if takes_value {
+            args.next();
+        } else if arg.starts_with("--") {
+            if arg == "--command" || arg.starts_with("--command=") || arg == "--commands" {
+                return false;
+            }
+        } else if let Some(flags) = arg.strip_prefix('-') {
+            // `-c`, also combined as in `-lc`, runs a one-off command.
+            if flags.contains('c') {
+                return false;
+            }
+        } else if !arg.starts_with('+') {
+            return false; // a script
+        }
+    }
+    true
 }
 
 /// Environment that keeps a shell's input out of the user's history file:
@@ -1216,6 +1254,14 @@ mod tests {
         assert!(!shell("bash", &["-lc", "sleep 1"]));
         assert!(!shell("bash", &["script.sh"]));
         assert!(!shell("claude", &[]));
+        assert!(shell("bash", &["--rcfile", "/tmp/rc", "-O", "extglob"]));
+        assert!(shell("fish", &["-C", "set x 1"]));
+        assert!(shell("zsh", &["-o", "extendedglob"]));
+        assert!(shell("/usr/bin/bash-5.2", &[]));
+        assert!(shell("busybox", &["sh"]));
+        assert!(!shell("busybox", &["ls"]));
+        assert!(!shell("bash", &["--rcfile", "/tmp/rc", "-c", "true"]));
+        assert!(!shell("fish", &["--command=true"]));
     }
 
     #[cfg(unix)]

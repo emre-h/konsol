@@ -808,7 +808,12 @@ impl App {
                 .await
             }
             AppCommand::TaskList => Ok(json!({ "tasks": self.tasks, "count": self.tasks.len() })),
-            AppCommand::TaskGet { task } => self.cmd_task_get(&task),
+            AppCommand::TaskGet { task, waiting } => {
+                if waiting {
+                    self.note_blocked_waiter(verified_task.as_deref(), &task);
+                }
+                self.cmd_task_get(&task)
+            }
             AppCommand::TaskSend {
                 task,
                 text,
@@ -2113,15 +2118,27 @@ impl App {
     ) -> Result<Option<String>, CommandError> {
         let err = |e: anyhow::Error| CommandError::new(e.to_string());
         let mut revs: Vec<String> = Vec::new();
-        // Some dependency is already merged, so the base must include HEAD too.
-        let mut in_head = false;
         for dep_id in deps {
-            let Some((title, wt)) = self
-                .tasks
-                .iter()
-                .find(|t| &t.id == dep_id)
-                .and_then(|t| t.worktree.clone().map(|w| (t.title.clone(), w)))
-            else {
+            let Some(dep) = self.tasks.iter().find(|t| &t.id == dep_id) else {
+                continue;
+            };
+            let title = dep.title.clone();
+            let Some(wt) = dep.worktree.clone() else {
+                // It worked in the main checkout: commits are part of HEAD, but
+                // edits there may be the user's own, so they are not copied.
+                if Path::new(&dep.cwd).starts_with(repo)
+                    && worktree::status_porcelain(repo)
+                        .await
+                        .is_ok_and(|s| !s.trim().is_empty())
+                {
+                    self.log_activity(
+                        "worktree",
+                        format!("Dependency '{title}' ran without a worktree; uncommitted changes in the main checkout are not included"),
+                        Tone::Warning,
+                        None,
+                        Some(task_id.to_string()),
+                    );
+                }
                 continue;
             };
             let dir = Path::new(&wt.path);
@@ -2149,15 +2166,14 @@ impl App {
                     wt.branch
                 )));
             };
-            if worktree::is_ancestor(repo, &rev, "HEAD").await {
-                in_head = true;
-            } else if !revs.contains(&rev) {
+            if !worktree::is_ancestor(repo, &rev, "HEAD").await && !revs.contains(&rev) {
                 revs.push(rev);
             }
         }
-        match revs.len() {
-            0 => Ok(None),
-            1 if !in_head => Ok(revs.pop()),
+        match revs.as_slice() {
+            [] => Ok(None),
+            // Start from the dependency itself only if that loses nothing of HEAD.
+            [rev] if worktree::is_ancestor(repo, "HEAD", rev).await => Ok(revs.pop()),
             _ => worktree::combined_base_commit(repo, &revs, &self.cfg.worktree_root())
                 .await
                 .map(Some)
@@ -2165,22 +2181,35 @@ impl App {
         }
     }
 
+    /// Remember that a task is blocked waiting for `target`. Callers without a
+    /// verified identity count as the target's parent.
+    fn note_blocked_waiter(&mut self, caller: Option<&str>, target: &str) {
+        let Ok(target) = self.resolve_task(target) else {
+            return;
+        };
+        let waiter = caller.or(self.tasks[target].parent_id.as_deref());
+        if let Some(waiter) = waiter.and_then(|w| self.resolve_task(w).ok())
+            && waiter != target
+        {
+            let id = self.tasks[waiter].id.clone();
+            self.blocked_waiters.insert(id, std::time::Instant::now());
+        }
+    }
+
     /// Tasks occupying a concurrency slot. Idle/waiting tasks do not count, and
-    /// neither do parents of unfinished children: otherwise parents could take
+    /// neither do tasks blocked in a wait call: otherwise parents could take
     /// every slot and wait forever for children that can never start.
     fn active_task_count(&self) -> usize {
-        let parents: HashSet<&str> = self
-            .tasks
-            .iter()
-            .filter(|t| !t.status.is_terminal())
-            .filter_map(|t| t.parent_id.as_deref())
-            .collect();
+        // Waiters poll every 200 ms; allow for a busy event loop.
+        let blocked = |id: &str| {
+            self.blocked_waiters
+                .get(id)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        };
         self.tasks
             .iter()
             .filter(|t| {
-                matches!(t.status, TaskStatus::Starting | TaskStatus::Working)
-                    && !parents.contains(t.id.as_str())
-                    && !parents.contains(t.title.as_str())
+                matches!(t.status, TaskStatus::Starting | TaskStatus::Working) && !blocked(&t.id)
             })
             .count()
     }
@@ -2868,9 +2897,15 @@ impl App {
                         self.tasks[idx].updated_at = clock_now();
                         self.notify_parent_needs_input(idx, "turn ended without task_complete");
                     }
+                    let now = self.tasks[idx].status.label();
+                    let verifying = if self.tasks[idx].verifying {
+                        " (verifying)"
+                    } else {
+                        ""
+                    };
                     self.log_activity(
                         "hook",
-                        format!("Hook '{event}' on '{title}' -> waiting"),
+                        format!("Hook '{event}' on '{title}' -> {now}{verifying}"),
                         Tone::Info,
                         tab_id,
                         Some(tid),
@@ -3766,6 +3801,26 @@ impl App {
             }
         }
 
+        // Refuse before storing anything, so a retry does not duplicate it.
+        if !is_orch_broadcast && let Some(&(tab_idx, task_idx)) = deliver_targets.first() {
+            let terminal = &self.tabs[tab_idx].terminal;
+            if !terminal.is_alive() {
+                return Err(CommandError::new(format!(
+                    "terminal of recipient '{to}' has exited"
+                )));
+            }
+            if terminal.is_bare_shell() {
+                return Err(CommandError::new(format!(
+                    "'{to}' is a plain shell and would run the message as a command; send it without `deliver`, or use task_send / terminal_send to run a command"
+                )));
+            }
+            if task_idx.is_none() && self.tab_awaits_user_choice(tab_idx) {
+                return Err(CommandError::new(format!(
+                    "'{to}' is showing a permission request or menu; answer it first"
+                )));
+            }
+        }
+
         let record = AgentMessage {
             id: self.next_id("msg"),
             at: clock_now(),
@@ -3785,19 +3840,9 @@ impl App {
         for (tab_idx, task_idx) in deliver_targets {
             let awaits_user = self.tab_awaits_user_choice(tab_idx);
             if self.tabs[tab_idx].terminal.is_bare_shell() {
-                if is_orch_broadcast {
-                    continue;
-                }
-                return Err(CommandError::new(format!(
-                    "'{to}' is a plain shell and would run the message as a command; it was only stored in the inbox (use task_send or terminal_send to run a command)"
-                )));
+                continue;
             }
             let Some(ti) = task_idx else {
-                if awaits_user {
-                    return Err(CommandError::new(format!(
-                        "'{to}' is showing a permission request or menu; answer it first"
-                    )));
-                }
                 self.write_terminal(tab_idx, &delivered_text, true)?;
                 delivered_count += 1;
                 continue;
@@ -4507,7 +4552,27 @@ pub(crate) fn screen_has_blocking_prompt(screen: &str) -> bool {
     let low = recent_screen_lower(screen);
     // A *focused* option is required: agents often end a normal answer with a
     // plain numbered list, which must not hold back messages forever.
-    let has_menu = low.lines().any(|line| {
+    let lines: Vec<&str> = low.lines().collect();
+    let starts_with_decision = |text: &str| {
+        let first_word = text
+            .trim_start()
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or("");
+        ["yes", "no", "allow", "deny", "approve", "reject"].contains(&first_word)
+    };
+    // An empty input box below a menu means that menu was already answered.
+    let after_input_box = lines
+        .iter()
+        .rposition(|l| {
+            matches!(
+                l.trim_matches(|c: char| c.is_whitespace() || c == '│' || c == '|'),
+                "❯" | "›" | ">"
+            )
+        })
+        .map_or(0, |i| i + 1);
+    let has_menu = (after_input_box..lines.len()).any(|i| {
+        let line = lines[i];
         if !menu_line_is_focused(line) {
             return false;
         }
@@ -4519,14 +4584,18 @@ pub(crate) fn screen_has_blocking_prompt(screen: &str) -> bool {
             return true;
         }
         if option.is_none() && bullet {
-            return false;
+            // `● Yes` is a menu only next to another choice such as `○ No`.
+            let is_choice = |j: usize| {
+                lines.get(j).is_some_and(|l| {
+                    let l = l.trim_start();
+                    !l.starts_with('●') && starts_with_decision(l.trim_start_matches('○'))
+                })
+            };
+            if !is_choice(i + 1) && !(i > 0 && is_choice(i - 1)) {
+                return false;
+            }
         }
-        let text = option.map_or_else(|| strip_menu_focus(line).to_string(), |o| o.2);
-        let first_word = text
-            .split(|c: char| !c.is_alphanumeric())
-            .next()
-            .unwrap_or("");
-        ["yes", "no", "allow", "deny", "approve", "reject"].contains(&first_word)
+        starts_with_decision(&option.map_or_else(|| strip_menu_focus(line).to_string(), |o| o.2))
     });
     let tail: Vec<&str> = low.lines().rev().take(3).collect();
     let has_yn = ["[y/n]", "(y/n)", "[yes/no]", "(yes/no)", "y/n?"]
@@ -5092,6 +5161,7 @@ mod tests {
             let got = app
                 .execute_command(AppCommand::TaskGet {
                     task: task_id.clone(),
+                    waiting: false,
                 })
                 .await
                 .unwrap();
@@ -5319,6 +5389,7 @@ mod tests {
             .app
             .execute_command(AppCommand::TaskGet {
                 task: child_task.clone(),
+                waiting: false,
             })
             .await
             .unwrap();
@@ -16118,14 +16189,36 @@ time.sleep(5)
             .await,
             "closing a tab must start the next queued task"
         );
-        // B now delegates: it holds the only slot but waits for its child.
+        // B keeps its slot while it works, even with an unfinished child.
         let child = create(&mut h, command_task_spec("Child", "cat", Some(&b))).await;
-        assert!(
-            run_until(&mut h, 3000, |h| task_of(h, &child).status
-                == TaskStatus::Working)
-            .await,
-            "a parent must not block its own child"
+        let busy = |h: &mut Harness, id: &str| {
+            let idx = h.app.resolve_task(id).unwrap();
+            h.app.tasks[idx].status = TaskStatus::Working;
+        };
+        for _ in 0..10 {
+            busy(&mut h, &b);
+            h.app.schedule_dependents();
+            h.app.drain_pending().await;
+        }
+        assert_eq!(task_of(&h, &child).status, TaskStatus::Queued);
+        // Once B blocks on the child, exactly one other task may run.
+        let other = create(&mut h, command_task_spec("Other", "cat", None)).await;
+        h.app
+            .execute_command(AppCommand::TaskGet {
+                task: child.clone(),
+                waiting: true,
+            })
+            .await
+            .unwrap();
+        busy(&mut h, &b);
+        h.app.schedule_dependents();
+        h.app.drain_pending().await;
+        assert_eq!(
+            task_of(&h, &child).status,
+            TaskStatus::Working,
+            "a waiting parent must not block its own child"
         );
+        assert_eq!(task_of(&h, &other).status, TaskStatus::Queued);
         h.app.shutdown_all().await;
     }
 
@@ -16224,6 +16317,19 @@ time.sleep(5)
         ));
         assert!(!super::screen_has_blocking_prompt(
             "● Now I will confirm the fix\n❯ "
+        ));
+        assert!(super::screen_has_blocking_prompt(
+            "Do you want to proceed?\n● Yes, proceed\n○ No, cancel"
+        ));
+        assert!(super::screen_has_blocking_prompt(
+            "Do you want to proceed?\n  Yes\n● No"
+        ));
+        assert!(!super::screen_has_blocking_prompt(
+            "● No issues found, you can proceed\n● Yes, tests pass\n"
+        ));
+        // Already answered: the input box is back below the old menu.
+        assert!(!super::screen_has_blocking_prompt(
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No\nDone.\n│ ❯  │\n  ? for shortcuts"
         ));
         h.app.shutdown_all().await;
     }
@@ -16401,6 +16507,7 @@ time.sleep(5)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("plain shell"), "{err}");
+        assert!(h.app.messages.is_empty(), "a refused message is not stored");
         let idx = h.app.tasks.iter().position(|t| t.id == shell_id).unwrap();
         h.app.tasks[idx].wake_notices.push(evil);
         for _ in 0..12 {
@@ -16427,6 +16534,27 @@ time.sleep(5)
         }
         assert!(marker.exists());
 
+        // It cannot act on verification feedback either, so there is no retry.
+        h.app.tasks[idx].max_verify_retries = 3;
+        h.app.tasks[idx].verifying = true;
+        let tab = h.app.tasks[idx].tab_id.clone().unwrap();
+        let ti = h.app.resolve_tab(Some(&tab)).unwrap();
+        while !h.app.tabs[ti].terminal.is_bare_shell() && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let epoch = h.app.tasks[idx].verify_epoch;
+        h.app.handle_verification_finished(
+            &shell_id,
+            "false".into(),
+            false,
+            Some(1),
+            String::new(),
+            1,
+            epoch,
+            true,
+        );
+        assert_eq!(h.app.tasks[idx].status, TaskStatus::Failed);
+
         // Agents cannot smuggle critical commands in as a shell "prompt".
         let caller = konsol_core::CallerIdentity {
             token: h.app.task_tokens.get(&shell_id).cloned(),
@@ -16449,6 +16577,45 @@ time.sleep(5)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("critical"), "{err}");
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn dependents_always_include_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut h) = repo_harness(tmp.path());
+        // Neither a merge nor a snapshot may depend on a git identity.
+        git_in(&repo, &["config", "user.name", ""]);
+        git_in(&repo, &["config", "user.email", ""]);
+        let commit = |dir: &Path, name: &str| {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+            git_in(dir, &["add", name]);
+            let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            git_in(dir, &[&id[..], &["commit", "-qm", name]].concat());
+        };
+        let a = create(&mut h, worktree_spec("A", &[])).await;
+        let a_dir = worktree_dir(&h, &a);
+        commit(&a_dir, "a.txt");
+        complete(&mut h, &a).await;
+        // The main branch moves on after A was started.
+        commit(&repo, "main1.txt");
+        let b = create(&mut h, worktree_spec("B", &[&a])).await;
+        let b_dir = worktree_dir(&h, &b);
+        assert!(b_dir.join("a.txt").exists() && b_dir.join("main1.txt").exists());
+
+        // A is merged, then gets uncommitted leftovers.
+        let a_branch = task_of(&h, &a).worktree.unwrap().branch;
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git_in(
+            &repo,
+            &[&id[..], &["merge", "-q", "--no-ff", "-m", "m", &a_branch]].concat(),
+        );
+        std::fs::write(a_dir.join("late.txt"), "x\n").unwrap();
+        let c = create(&mut h, worktree_spec("C", &[&a])).await;
+        let c_dir = worktree_dir(&h, &c);
+        for file in ["a.txt", "main1.txt", "late.txt"] {
+            assert!(c_dir.join(file).exists(), "{file} missing");
+        }
         h.app.shutdown_all().await;
     }
 }
