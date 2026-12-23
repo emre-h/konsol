@@ -114,10 +114,16 @@ impl std::fmt::Display for ProgramFailed {
 
 impl std::error::Error for ProgramFailed {}
 
+/// macOS refuses this once the other side hung up. That is no reason to stop:
+/// what was sent can still be read, and after it reading ends by itself.
+fn wait_at_most(stream: &UnixStream, time: Option<Duration>) {
+    let _ = stream.set_read_timeout(time);
+}
+
 fn receive_welcome(stream: &UnixStream, wait: Duration) -> Result<Welcome> {
-    stream.set_read_timeout(Some(wait))?;
+    wait_at_most(stream, Some(wait));
     let (kind, payload) = read_frame(stream).context("the terminal keeper does not answer")?;
-    stream.set_read_timeout(None)?;
+    wait_at_most(stream, None);
     if kind != b'W' {
         bail!("unexpected answer from the terminal keeper");
     }
@@ -447,9 +453,9 @@ pub(crate) fn serve(first: UnixStream) -> Result<()> {
         }
         client = listener.accept()?.0;
         // Ask first: a Konsol that stopped waiting is not a client.
-        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        wait_at_most(&client, Some(Duration::from_secs(2)));
         let asked = read_frame(&client).is_ok_and(|(kind, _)| kind == b'A');
-        client.set_read_timeout(None)?;
+        wait_at_most(&client, None);
         attached = if asked {
             attach(&shared, &client, &mut welcome)
         } else {
