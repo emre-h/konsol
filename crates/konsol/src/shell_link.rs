@@ -164,9 +164,9 @@ pub(crate) fn startup(shell: &str, dir: &Path, bin: &Path) -> std::io::Result<(V
     let path = std::env::var("PATH").unwrap_or_default();
     let mut env = vec![
         ("PATH".to_string(), format!("{bin}:{path}")),
-        ("KONSOL_BIN".to_string(), bin.to_string()),
+        ("KONSOL_LINKS".to_string(), bin.to_string()),
     ];
-    let front = r#"[ -z "$KONSOL_BIN" ] || PATH=$KONSOL_BIN:$PATH"#;
+    let front = r#"[ -z "$KONSOL_LINKS" ] || PATH=$KONSOL_LINKS:$PATH"#;
     let name = Path::new(shell).file_name().unwrap_or_default();
     let mut args = Vec::new();
     match name.to_string_lossy().as_ref() {
@@ -210,7 +210,7 @@ pub(crate) fn startup(shell: &str, dir: &Path, bin: &Path) -> std::io::Result<(V
 }
 
 /// For fish, which also reads its files to run a single command.
-pub(crate) const FISH: &str = "test -n \"$KONSOL_BIN\"; and set -gx PATH $KONSOL_BIN $PATH";
+pub(crate) const FISH: &str = "test -n \"$KONSOL_LINKS\"; and set -gx PATH $KONSOL_LINKS $PATH";
 
 /// Prepare a shell tab. `args` are those of `program`, which may be a wrapper
 /// that starts `shell` later.
