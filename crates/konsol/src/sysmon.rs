@@ -3,6 +3,7 @@
 //! the Deployed Tasks manager. Best-effort: any unavailable source becomes
 //! None/empty instead of failing.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -39,12 +40,14 @@ pub struct SystemStats {
     pub gpu_name: Option<String>,
     pub processes: Vec<ProcSample>,
     pub listening_ports: Vec<ListeningPort>,
+    /// By PID, only for listeners that were started from Konsol.
+    pub listener_owners: HashMap<u32, ProcOwner>,
 }
 
 /// Run a helper command with a hard timeout so a stuck child can never hold
 /// `sys_stats_pending` forever or leak a worker thread.
 fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut child = konsol_term::background_command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -90,6 +93,7 @@ pub fn collect() -> SystemStats {
     let mut stats = SystemStats::default();
     collect_processes(&mut stats);
     collect_listening_ports(&mut stats);
+    collect_listener_owners(&mut stats);
     collect_memory(&mut stats);
     collect_cpu(&mut stats);
     collect_gpu(&mut stats);
@@ -160,42 +164,65 @@ pub fn tree_usage(processes: &[ProcSample], root_pid: u32) -> (f32, u64) {
     (cpu, rss)
 }
 
-/// Best-effort read of an environment variable from a running process.
-/// Used as a fallback to associate daemonized/reparented listeners (e.g.
-/// `nohup npm run dev &`) back to their owning Konsol tab/task.
-pub fn process_env_var(pid: u32, key: &str) -> Option<String> {
-    if pid <= 1 || key.is_empty() {
-        return None;
+/// The Konsol tab and task a process was started from, by its environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcOwner {
+    pub tab_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+fn owner_from_env<'a>(entries: impl Iterator<Item = &'a str>) -> Option<ProcOwner> {
+    let mut owner = ProcOwner::default();
+    for entry in entries {
+        if let Some(id) = entry.strip_prefix("KONSOL_TAB_ID=") {
+            owner.tab_id.get_or_insert_with(|| id.to_string());
+        } else if let Some(id) = entry.strip_prefix("KONSOL_TASK_ID=") {
+            owner.task_id.get_or_insert_with(|| id.to_string());
+        }
+    }
+    (owner != ProcOwner::default()).then_some(owner)
+}
+
+/// Parse `ps eww -o pid=,command=`, which appends the environment.
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_owners(out: &str) -> HashMap<u32, ProcOwner> {
+    out.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            Some((pid, owner_from_env(words)?))
+        })
+        .collect()
+}
+
+/// Find the owners of the listeners. Associates daemonized/reparented ones
+/// (e.g. `nohup npm run dev &`) with their tab/task. Too slow for drawing.
+fn collect_listener_owners(stats: &mut SystemStats) {
+    let mut pids: Vec<u32> = stats.listening_ports.iter().map(|l| l.pid).collect();
+    pids.retain(|pid| *pid > 1);
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return;
     }
     #[cfg(target_os = "linux")]
     {
-        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-        let prefix = format!("{key}=");
-        for entry in raw.split(|b| *b == 0) {
-            if let Ok(s) = std::str::from_utf8(entry)
-                && let Some(val) = s.strip_prefix(&prefix)
-            {
-                return Some(val.to_string());
-            }
-        }
-        None
+        stats.listener_owners = pids
+            .into_iter()
+            .filter_map(|pid| {
+                let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+                let entries = raw.split(|b| *b == 0);
+                let owner = owner_from_env(entries.filter_map(|e| std::str::from_utf8(e).ok()))?;
+                Some((pid, owner))
+            })
+            .collect();
     }
     #[cfg(target_os = "macos")]
     {
-        let pid_str = pid.to_string();
-        let out = run_cmd("ps", &["eww", "-o", "command=", "-p", &pid_str])?;
-        let prefix = format!("{key}=");
-        for tok in out.split_whitespace() {
-            if let Some(val) = tok.strip_prefix(&prefix) {
-                return Some(val.to_string());
-            }
+        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+        if let Some(out) = run_cmd("ps", &["eww", "-o", "pid=,command=", "-p", &list.join(",")]) {
+            stats.listener_owners = parse_ps_owners(&out);
         }
-        None
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (pid, key);
-        None
     }
 }
 
@@ -1080,6 +1107,19 @@ mod tests {
         assert!(mac_cpu::cpu_busy_percent(&prev, &[]).is_none());
     }
 
+    #[test]
+    fn owners_are_read_from_the_environment_in_ps_output() {
+        let out = "  12 node server.js HOME=/x KONSOL_TAB_ID=tab-1 KONSOL_TASK_ID=task-2\n\
+                   \x20 34 postgres -D /data HOME=/y\n\
+                   \x20 56 python3 KONSOL_TASK_ID=task-9\n";
+        let owners = parse_ps_owners(out);
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[&12].tab_id.as_deref(), Some("tab-1"));
+        assert_eq!(owners[&12].task_id.as_deref(), Some("task-2"));
+        assert_eq!(owners[&56].tab_id, None);
+        assert_eq!(owners[&56].task_id.as_deref(), Some("task-9"));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_cpu_mach_delta_is_available() {
@@ -1165,6 +1205,7 @@ Pages purgeable: 100.\n";
             gpu_name: Some("GPU".into()),
             processes: Vec::new(),
             listening_ports: Vec::new(),
+            listener_owners: HashMap::new(),
         };
         let line = format_stats_line(&stats);
         assert!(line.contains("CPU 12%"), "{line}");

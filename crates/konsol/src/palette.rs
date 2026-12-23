@@ -293,6 +293,12 @@ impl App {
         true
     }
 
+    /// Whether the list `title` is open and as it was when it opened.
+    pub(crate) fn palette_untouched(&self, title: &str) -> bool {
+        matches!(&self.overlay, Some(Overlay::Palette(p))
+            if p.title == title && p.query.is_empty() && p.selected == 0)
+    }
+
     pub(crate) fn palette_scroll(&mut self, up: bool) -> bool {
         if !matches!(self.overlay, Some(Overlay::Palette(_))) {
             return false;

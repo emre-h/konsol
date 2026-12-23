@@ -309,6 +309,25 @@ fn decode_osc7_path(raw: &[u8]) -> Option<PathBuf> {
     }
 }
 
+/// A command for a short background query. It gets a session of its own, since
+/// terminals such as Terminal.app show every program on their tty in the title.
+pub fn background_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = rustix::process::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
 /// Query the live current working directory of a running process by PID.
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -320,7 +339,7 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("lsof")
+        let out = background_command("lsof")
             .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -578,7 +597,7 @@ fn foreground_group(pid: u32) -> Option<u32> {
         let (_, rest) = stat.rsplit_once(')')?;
         rest.split_whitespace().nth(5)?.to_string()
     } else {
-        let out = std::process::Command::new("ps")
+        let out = background_command("ps")
             .args(["-o", "tpgid=", "-p", &pid.to_string()])
             .output()
             .ok()?;
@@ -1174,6 +1193,11 @@ impl TerminalHandle {
         } else {
             self.write_text(text, true)
         }
+    }
+
+    /// Whether the running program wants to know about the mouse.
+    pub fn takes_mouse(&self) -> bool {
+        self.with_screen(|s| s.mouse_protocol_mode() != vt100::MouseProtocolMode::None)
     }
 
     /// Whether the running program wants to know what was pasted.

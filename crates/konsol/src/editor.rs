@@ -805,6 +805,7 @@ impl App {
             crate::clipboard::copy_to_system_clipboard(&text);
             crate::clipboard::write_osc52_to_host_terminal(&text);
         }
+        self.remember_copied(text.trim_end_matches('\n'));
         self.editor.clip = (text, whole);
     }
 

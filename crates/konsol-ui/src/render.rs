@@ -2,8 +2,8 @@
 //! returns the [`UiHits`] needed for interaction.
 
 use konsol_core::{
-    AgentColor, Side, TOOLBAR_ICONS, ThemeAccentPreset, Tone, ToolbarScope, TranscriptEntry,
-    TranscriptKind, parse_hex_rgb, resolve_toolbar_icon,
+    AgentColor, Side, TOOLBAR_ICONS, Tone, ToolbarScope, TranscriptEntry, TranscriptKind,
+    resolve_toolbar_icon,
 };
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -522,6 +522,8 @@ fn render_center(
         );
     }
 
+    render_scroll_bar(frame.buffer_mut(), area, center, hits, theme);
+
     // Snapshot rendered inner text rows so mouse drag selection & copy work
     // identically across shells, OpenCode/Claude TUIs, ACP transcripts, and
     // Orchestration screens.
@@ -587,6 +589,55 @@ fn render_center(
     }
 }
 
+/// The scrollbar lies on the right border, so it takes no room from the text.
+fn render_scroll_bar(
+    buf: &mut Buffer,
+    area: Rect,
+    center: &CenterModel<'_>,
+    hits: &mut UiHits,
+    theme: &Theme,
+) {
+    let x = area.right().saturating_sub(1);
+    let mut put = |y: u16, symbol: &str, color: Color| {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(symbol).set_fg(color);
+        }
+    };
+    if let Some(scroll) = hits.center_scroll
+        && let Some((start, len)) = scroll.handle()
+    {
+        let color = if scroll.top < scroll.max_top {
+            theme.accent
+        } else {
+            theme.muted
+        };
+        for y in start..start + len {
+            put(scroll.rect.y + y, "█", color);
+        }
+        hits.scroll_bar = Some(Rect::new(x, scroll.rect.y, 1, scroll.rect.height));
+        return;
+    }
+    // A program that fills the screen does not say how far it is scrolled.
+    let own_scroll = hits.center_scroll.is_some()
+        && center.handle.is_some_and(|handle| {
+            handle.with_screen(|s| s.alternate_screen()) && handle.takes_mouse()
+        });
+    if own_scroll && area.height >= 6 {
+        let bar = Rect::new(x, area.y + 1, 1, area.height - 2);
+        put(bar.y, "▲", theme.muted);
+        put(bar.bottom() - 1, "▼", theme.muted);
+        let color = if center.grip.held.is_some() || center.grip.up > 0.0 {
+            theme.accent
+        } else {
+            theme.muted
+        };
+        for y in center.grip.rows(bar) {
+            put(y, "█", color);
+        }
+        hits.scroll_arrows = Some(bar);
+    }
+}
+
 fn render_toolbar(
     buf: &mut Buffer,
     toolbar: &ToolbarView<'_>,
@@ -615,11 +666,22 @@ fn render_toolbar(
         " + "
     };
     let add_w = str_width(add_label) as u16;
-    let add_x = edit_x.saturating_sub(add_w + 1);
+    // The clipboard history is between "+" and the edit button.
+    let clip_label = if area.width >= 100 {
+        " Clipboard "
+    } else {
+        " Clip "
+    };
+    let clip_w = str_width(clip_label) as u16;
+    let clip_x = edit_x.saturating_sub(clip_w + 1);
+    let clip_visible = toolbar.show_clipboard && clip_x > area.x + 8;
+    let add_x = if clip_visible { clip_x } else { edit_x }.saturating_sub(add_w + 1);
     let edit_visible = edit_w > 0 && edit_x > area.x + 8;
     let add_visible = add_w > 0 && add_x > area.x + 8;
     let controls_x = if add_visible {
         add_x
+    } else if clip_visible {
+        clip_x
     } else if edit_visible {
         edit_x
     } else if usage_visible {
@@ -666,6 +728,14 @@ fn render_toolbar(
             edit_w,
         );
         hits.toolbar_hits.push((edit_rect, "@tb:edit".to_string()));
+    }
+    if clip_visible {
+        let rect = Rect::new(clip_x, area.y + area.height / 2, clip_w, 1);
+        let style = Style::new().bg(theme.surface_alt).fg(theme.info);
+        buf.set_style(rect, style);
+        let text = Span::styled(clip_label, style.add_modifier(Modifier::BOLD));
+        buf.set_line(rect.x, rect.y, &Line::from(text), clip_w);
+        hits.toolbar_hits.push((rect, "@tb:clipboard".to_string()));
     }
     if add_visible {
         let add_y = area.y + area.height / 2;
@@ -3185,20 +3255,6 @@ fn focus_follow_scroll(
     requested.clamp(lo, hi)
 }
 
-fn settings_selected_row(selected: usize, preset_count: usize) -> u16 {
-    let row = match selected.saturating_sub(preset_count) {
-        // Colors, auto mode, system stats and usage button.
-        0..=6 => 3 + selected,
-        // Blank line and heading, then MCP toggle and port.
-        7 | 8 => 5 + selected,
-        // Blank line, then plugins.
-        9 => 6 + selected,
-        // Blank line and heading, then one row per switch.
-        _ => 8 + selected,
-    };
-    row as u16
-}
-
 fn task_manager_title_width(avail_width: u16) -> usize {
     // marker(2) + gaps(3) + status(9) + cpu(5) + ram(7) + stop(6) = 32
     (avail_width as usize).saturating_sub(32).min(48)
@@ -4369,360 +4425,10 @@ fn render_overlay(
             ));
             ("Plugins · ACP Adapters", 88, lines)
         }
-        OverlayModel::Settings {
-            version,
-            config_path,
-            accent,
-            nav_color,
-            bg_color,
-            mcp_enabled,
-            mcp_host,
-            mcp_port_input,
-            mcp_port_cursor,
-            editing_port,
-            mcp_active_url,
-            auto_mode,
-            show_system_stats,
-            show_usage_button,
-            switches,
-            selected,
-            plugins_installed,
-            plugins_total,
-            error,
-        } => {
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled(
-                        "Konsol ",
-                        Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("v{version}"),
-                        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("   ·   config: ", Style::new().fg(theme.dim)),
-                    Span::styled(ellipsize(config_path, 46), Style::new().fg(theme.muted)),
-                ]),
-                plain_line("─".repeat(72), Style::new().fg(theme.border)),
-                plain_line(
-                    "Theme Accent Color (borders, focus, active indicators)",
-                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                ),
-            ];
-            let editing_any = *editing_port;
-            for (i, &preset) in ThemeAccentPreset::ALL.iter().enumerate() {
-                let is_sel = *selected == i && !editing_any;
-                let is_active = ThemeAccentPreset::parse(accent) == Some(preset);
-                let (r, g, b) = preset.rgb();
-                let fg = Color::Rgb(r, g, b);
-                let marker = if is_sel { "▸ " } else { "  " };
-                let badge = if is_active { "  (active)" } else { "" };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        marker.to_string(),
-                        if is_sel {
-                            Style::new().bg(theme.selection_bg).fg(theme.selection_fg)
-                        } else {
-                            Style::new().fg(theme.dim)
-                        },
-                    ),
-                    Span::styled("██ ", Style::new().fg(fg)),
-                    Span::styled(
-                        format!("{:<18}", preset.label()),
-                        if is_sel {
-                            Style::new()
-                                .bg(theme.selection_bg)
-                                .fg(theme.selection_fg)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::new().fg(fg).add_modifier(Modifier::BOLD)
-                        },
-                    ),
-                    Span::styled(
-                        format!("#{r:02X}{g:02X}{b:02X}{badge}"),
-                        Style::new().fg(if is_active { theme.success } else { theme.dim }),
-                    ),
-                ]));
-            }
-            let hex_idx = ThemeAccentPreset::ALL.len();
-            let row = |idx: usize, label: &'static str| {
-                let chosen = *selected == idx && !editing_any;
-                let style = if chosen {
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.selection_fg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(theme.muted)
-                };
-                let marker = if chosen { "▸ " } else { "  " };
-                vec![
-                    Span::styled(marker, Style::new().fg(theme.accent)),
-                    Span::styled(label, style),
-                ]
-            };
-            let info = Style::new().fg(theme.info);
-            let custom = parse_hex_rgb(accent).map(|_| *accent);
-            for (offset, label, color) in [
-                (0, "Custom accent: ", custom),
-                (1, "Navigation color: ", Some(*nav_color)),
-                (2, "General background: ", Some(*bg_color)),
-            ] {
-                let mut spans = row(hex_idx + offset, label);
-                if let Some((r, g, b)) = color.and_then(parse_hex_rgb) {
-                    spans.push(Span::styled("██ ", Style::new().fg(Color::Rgb(r, g, b))));
-                }
-                let text = color.map_or("Enter to pick a color".to_string(), |c| {
-                    format!("{c}  (Enter to pick)")
-                });
-                spans.push(Span::styled(text, info));
-                lines.push(Line::from(spans));
-            }
-            let mut spans = row(hex_idx + 3, "Reset theme: ");
-            spans.push(Span::styled("back to the original colors", info));
-            lines.push(Line::from(spans));
-            let auto_idx = hex_idx + 4;
-            let auto_sel = *selected == auto_idx && !editing_any;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if auto_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "Auto mode: ",
-                    if auto_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-                Span::styled(
-                    if *auto_mode {
-                        "[x] ON  — auto-approve normal work; ask on home/root delete, push/prod; ReadOnly stays read-only"
-                    } else {
-                        "[ ] OFF — ask user when policy requires approval"
-                    },
-                    Style::new()
-                        .fg(if *auto_mode { theme.success } else { theme.warning })
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            let system_idx = auto_idx + 1;
-            let system_sel = *selected == system_idx && !editing_any;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if system_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "System stats: ",
-                    if system_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-                Span::styled(
-                    if *show_system_stats {
-                        "[x] ON  — show CPU / RAM / GPU totals and task process stats"
-                    } else {
-                        "[ ] OFF — hide system stats"
-                    },
-                    Style::new()
-                        .fg(if *show_system_stats {
-                            theme.success
-                        } else {
-                            theme.warning
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            let usage_idx = system_idx + 1;
-            let usage_sel = *selected == usage_idx && !editing_any;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if usage_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "Usage button: ",
-                    if usage_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-                Span::styled(
-                    if *show_usage_button {
-                        "[x] ON  — show Usage at the far right of the Action Ribbon"
-                    } else {
-                        "[ ] OFF — hide Usage button from the Action Ribbon"
-                    },
-                    Style::new()
-                        .fg(if *show_usage_button {
-                            theme.success
-                        } else {
-                            theme.warning
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            lines.push(Line::default());
-            let (srv_dot, srv_status, srv_color) = match mcp_active_url {
-                Some(url) => ("● ", url.to_string(), theme.success),
-                None => ("○ ", "stopped".to_string(), theme.dim),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "MCP & Hooks Server  ",
-                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(srv_dot, Style::new().fg(srv_color)),
-                Span::styled(ellipsize(&srv_status, 46), Style::new().fg(srv_color)),
-            ]));
-            let mcp_toggle_idx = hex_idx + 7;
-            let mcp_toggle_sel = *selected == mcp_toggle_idx && !editing_any;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if mcp_toggle_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "Server Status: ",
-                    if mcp_toggle_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-                Span::styled(
-                    if *mcp_enabled {
-                        "[x] Enabled  (Enter/Space to stop)"
-                    } else {
-                        "[ ] Disabled (Enter/Space to start)"
-                    },
-                    Style::new().fg(if *mcp_enabled {
-                        theme.success
-                    } else {
-                        theme.warning
-                    }),
-                ),
-            ]));
-            let mcp_port_idx = hex_idx + 8;
-            let mcp_port_sel = (*selected == mcp_port_idx && !editing_any) || *editing_port;
-            let mut port_spans = vec![
-                Span::styled(
-                    if mcp_port_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    "MCP Port:      ",
-                    if mcp_port_sel {
-                        Style::new()
-                            .bg(theme.selection_bg)
-                            .fg(theme.selection_fg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(theme.muted)
-                    },
-                ),
-            ];
-            if *editing_port {
-                port_spans.extend(input_spans(
-                    mcp_port_input,
-                    *mcp_port_cursor,
-                    16,
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.bright)
-                        .add_modifier(Modifier::BOLD),
-                    input_cursor_style(theme),
-                    Style::new().fg(theme.dim),
-                ));
-            } else {
-                port_spans.push(Span::styled(
-                    format!("{mcp_port_input}  ({mcp_host} · Enter to edit & restart)"),
-                    Style::new().fg(theme.info),
-                ));
-            }
-            lines.push(Line::from(port_spans));
-            lines.push(Line::default());
-            let plug_idx = hex_idx + 9;
-            let plug_sel = *selected == plug_idx && !editing_any;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if plug_sel { "▸ " } else { "  " },
-                    Style::new().fg(theme.accent),
-                ),
-                Span::styled(
-                    format!(" ACP Plugins ({plugins_installed}/{plugins_total} installed) — Open Manager "),
-                    if plug_sel {
-                        Style::new()
-                            .bg(theme.accent)
-                            .fg(theme.terminal_bg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new()
-                            .bg(theme.surface_alt)
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD)
-                    },
-                ),
-            ]));
-            lines.push(Line::default());
-            lines.push(plain_line(
-                "Agents & worktrees",
-                Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
-            ));
-            for (i, (label, on, text)) in switches.iter().enumerate() {
-                let sel = *selected == plug_idx + 1 + i && !editing_any;
-                let label_style = if sel {
-                    Style::new()
-                        .bg(theme.selection_bg)
-                        .fg(theme.selection_fg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(theme.muted)
-                };
-                let (mark, color) = if *on {
-                    ("[x] ON  — ", theme.success)
-                } else {
-                    ("[ ] OFF — ", theme.warning)
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(if sel { "▸ " } else { "  " }, Style::new().fg(theme.accent)),
-                    Span::styled(format!("{label}:"), label_style),
-                    Span::raw(" ".repeat(17usize.saturating_sub(str_width(label)))),
-                    Span::styled(
-                        format!("{mark}{text}"),
-                        Style::new().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-            }
-            if let Some(err) = error {
-                lines.push(plain_line(
-                    format!("✗ {err}"),
-                    Style::new().fg(theme.danger),
-                ));
-            }
-            lines.push(Line::default());
-            lines.push(plain_line(
-                "↑↓/scroll choose · Enter edit/apply · Esc close  (Cmd+Shift+P / Ctrl+Shift+P / Ctrl+B ,)",
-                Style::new().fg(theme.dim),
-            ));
-            ("Settings", 78, lines)
+        OverlayModel::Settings(view) => {
+            let width = crate::settings::WIDTH;
+            let inner = width.min(area.width.saturating_sub(4)).saturating_sub(4);
+            ("Settings", width, view.lines(usize::from(inner), theme))
         }
         OverlayModel::FolderPicker {
             current_dir,
@@ -5858,9 +5564,9 @@ fn render_overlay(
             let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
             overlay_scroll.min(max_scroll)
         }
-        OverlayModel::Settings { selected, .. } => {
+        OverlayModel::Settings(view) => {
             let max_scroll = body.len().saturating_sub(padded.height as usize) as u16;
-            let focus_row = settings_selected_row(*selected, ThemeAccentPreset::ALL.len());
+            let focus_row = view.focus();
             focus_follow_scroll(
                 overlay_scroll,
                 focus_row,
@@ -6165,99 +5871,7 @@ fn render_overlay(
                 }
             }
         }
-        OverlayModel::Settings { switches, .. } => {
-            let visible_y = |row: u16| -> Option<u16> {
-                row.checked_sub(scroll_y)
-                    .filter(|r| *r < padded.height)
-                    .map(|r| padded.y + r)
-            };
-            for i in 0..ThemeAccentPreset::ALL.len() {
-                let row = (3 + i) as u16;
-                if let Some(y) = visible_y(row) {
-                    overlay_hits.push((
-                        Rect::new(padded.x, y, padded.width, 1),
-                        format!("@settings:accent:{i}"),
-                    ));
-                }
-            }
-            let hex_row = (3 + ThemeAccentPreset::ALL.len()) as u16;
-            if let Some(y) = visible_y(hex_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:hex".into(),
-                ));
-            }
-            let nav_row = hex_row + 1;
-            if let Some(y) = visible_y(nav_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:nav-color".into(),
-                ));
-            }
-            let bg_row = hex_row + 2;
-            if let Some(y) = visible_y(bg_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:bg-color".into(),
-                ));
-            }
-            if let Some(y) = visible_y(hex_row + 3) {
-                let row = Rect::new(padded.x, y, padded.width, 1);
-                overlay_hits.push((row, "@settings:reset-theme".into()));
-            }
-            // hex_row +4 Auto, +5 System stats, +6 Usage button, +7 blank,
-            // +8 MCP header, +9 toggle, +10 port, +11 blank, +12 plugins.
-            let auto_row = hex_row + 4;
-            if let Some(y) = visible_y(auto_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:auto-mode".into(),
-                ));
-            }
-            let system_row = hex_row + 5;
-            if let Some(y) = visible_y(system_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:system-stats".into(),
-                ));
-            }
-            let usage_row = hex_row + 6;
-            if let Some(y) = visible_y(usage_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:usage-button".into(),
-                ));
-            }
-            let mcp_toggle_row = hex_row + 9;
-            if let Some(y) = visible_y(mcp_toggle_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:mcp-toggle".into(),
-                ));
-            }
-            let mcp_port_row = hex_row + 10;
-            if let Some(y) = visible_y(mcp_port_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:mcp-port".into(),
-                ));
-            }
-            let plug_row = hex_row + 12;
-            if let Some(y) = visible_y(plug_row) {
-                overlay_hits.push((
-                    Rect::new(padded.x, y, padded.width, 1),
-                    "@settings:plugins".into(),
-                ));
-            }
-            for i in 0..switches.len() {
-                if let Some(y) = visible_y(plug_row + 3 + i as u16) {
-                    overlay_hits.push((
-                        Rect::new(padded.x, y, padded.width, 1),
-                        format!("@settings:feature:{i}"),
-                    ));
-                }
-            }
-        }
+        OverlayModel::Settings(view) => overlay_hits = view.hits(padded, scroll_y),
         OverlayModel::FolderPicker {
             current_dir,
             entries,
@@ -6797,6 +6411,7 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
             "Search tabs, tasks, past conversations and commands",
         ),
         ("Ctrl+B  /  /  k", "Search this tab / list its links"),
+        ("Ctrl+B  Y", "Clipboard history"),
         ("Ctrl+click", "Open the link under the mouse"),
         (
             "Ctrl+B  i  /  W",
@@ -6943,6 +6558,7 @@ mod tests {
                 title: "API",
                 program: "opencode [acp]",
                 handle: None,
+                grip: Default::default(),
                 transcript: Some(AcpTranscriptView {
                     pinned_top: None,
                     entries: &entries,

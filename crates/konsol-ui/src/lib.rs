@@ -10,6 +10,7 @@ pub mod model;
 pub mod palette;
 pub mod panel_lines;
 pub mod render;
+pub mod settings;
 pub mod terminal;
 pub mod text;
 pub mod theme;

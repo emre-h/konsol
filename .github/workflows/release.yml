@@ -101,3 +101,20 @@ jobs:
           cd assets
           sha256sum *.tar.gz *.deb > SHA256SUMS
           gh release create "$tag" ./* --target "$GITHUB_SHA" --title "Konsol $tag" --generate-notes --latest
+      - name: Update the Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --json tagName --jq .tagName)
+          git fetch origin main
+          git checkout -B main origin/main
+          mkdir -p Formula
+          packaging/brew.sh "$tag" assets/SHA256SUMS > konsol.rb
+          mv konsol.rb Formula/konsol.rb
+          git add Formula/konsol.rb
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # A push with this token does not start another release.
+          git commit -m "chore: Homebrew formula for $tag"
+          git push origin main

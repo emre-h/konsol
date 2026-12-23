@@ -124,6 +124,7 @@ impl App {
                 acp_input: String::new(),
                 acp_input_cursor: 0,
                 acp_files: Vec::new(),
+                wheel: Default::default(),
                 acp_session_id: session,
                 task_id: meta.task.clone(),
             },
