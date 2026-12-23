@@ -34,20 +34,30 @@ jobs:
           # An older Ubuntu, so that the binary also runs on older systems.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-15, target: x86_64-apple-darwin }
+          # One machine for both, as GitHub often has no free Mac.
+          - { os: macos-15-intel, target: aarch64-apple-darwin x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
-      - run: cargo build --release --locked -p konsol --target "$TARGET"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: |
+          for target in $TARGET; do
+            rustup target add "$target"
+            cargo build --release --locked -p konsol --target "$target"
+          done
       - name: Pack
         run: |
           mkdir -p dist
-          cp "target/$TARGET/release/konsol" README.md dist/
-          tar -czf "konsol-$TARGET.tar.gz" -C dist konsol README.md
+          for target in $TARGET; do
+            cp "target/$target/release/konsol" README.md dist/
+            tar -czf "konsol-$target.tar.gz" -C dist konsol README.md
+          done
+      - name: Check the signature that Macs ask for
+        if: runner.os == 'macOS'
+        run: codesign --verify --verbose target/aarch64-apple-darwin/release/konsol
       - name: Debian package
         if: runner.os == 'Linux'
         env:
@@ -62,7 +72,7 @@ jobs:
         with:
           name: konsol-${{ matrix.target }}
           path: |
-            konsol-${{ matrix.target }}.tar.gz
+            konsol-*.tar.gz
             konsol-*.deb
           if-no-files-found: error
 
