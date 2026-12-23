@@ -19,6 +19,9 @@ use crate::text::{ellipsize, plain_line, str_width, wrap_plain};
 use crate::theme::Theme;
 use crate::transcript::Row;
 
+/// Question of the quit dialog.
+const REOPEN_TABS: &str = "Reopen tabs at the next start";
+
 fn agent_color_rgb(color: AgentColor) -> Option<Color> {
     color.rgb().map(|(r, g, b)| Color::Rgb(r, g, b))
 }
@@ -5477,6 +5480,7 @@ fn render_overlay(
         }
         OverlayModel::ConfirmQuit {
             selected,
+            reopen,
             open_tabs,
             running_processes,
         } => {
@@ -5514,7 +5518,7 @@ fn render_overlay(
                 Span::raw("    "),
                 Span::styled(" Cancel ", cancel_style),
             ]);
-            let lines = vec![
+            let mut lines = vec![
                 plain_line(
                     "Do you want to close Konsol?",
                     Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
@@ -5522,14 +5526,22 @@ fn render_overlay(
                 Line::default(),
                 plain_line(detail, Style::new().fg(theme.muted)),
                 Line::default(),
+            ];
+            let mut keys = "←→ / Tab switch · Enter confirm · y/n · Esc cancel";
+            if let Some(reopen) = reopen {
+                lines.push(plain_line(
+                    format!("{} {REOPEN_TABS}", if *reopen { "[x]" } else { "[ ]" }),
+                    Style::new().fg(theme.text),
+                ));
+                lines.push(Line::default());
+                keys = "Space reopen tabs · ←→ switch · Enter confirm · Esc cancel";
+            }
+            lines.extend([
                 buttons,
                 Line::default(),
-                plain_line(
-                    "←→ / Tab switch · Enter confirm · y/n · Esc cancel",
-                    Style::new().fg(theme.dim),
-                ),
-            ];
-            ("Quit Konsol?", 58, lines)
+                plain_line(keys, Style::new().fg(theme.dim)),
+            ]);
+            ("Quit Konsol?", 62, lines)
         }
     };
 
@@ -5873,9 +5885,20 @@ fn render_overlay(
                 }
             }
         }
-        OverlayModel::ConfirmQuit { .. } => {
-            // Button line is at index 4: "      " (6) + "   OK   " (8) + "    " (4) + " Cancel " (8).
-            let row = 4u16;
+        OverlayModel::ConfirmQuit { reopen, .. } => {
+            // The question about the tabs is at index 4 and moves the buttons down.
+            let mut row = 4u16;
+            if reopen.is_some() {
+                if row < padded.height {
+                    let width = (4 + REOPEN_TABS.len() as u16).min(padded.width);
+                    overlay_hits.push((
+                        Rect::new(padded.x, padded.y + row, width, 1),
+                        "@quit:reopen".into(),
+                    ));
+                }
+                row += 2;
+            }
+            // "      " (6) + "   OK   " (8) + "    " (4) + " Cancel " (8).
             if row < padded.height {
                 let ok_x = padded.x + 6;
                 let cancel_x = ok_x + 8 + 4;

@@ -709,6 +709,8 @@ pub enum OverlayModel<'a> {
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
+        /// Whether the tabs open again at the next start, if that is asked.
+        reopen: Option<bool>,
         open_tabs: usize,
         running_processes: usize,
     },

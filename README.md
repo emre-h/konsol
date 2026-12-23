@@ -141,7 +141,7 @@ Agents that you start in Konsol get it by themselves, also when you type `claude
 
 ## Good to know
 
-- Quitting Konsol ends its shells. Agents continue their conversation at the next start.
+- Quitting Konsol ends its shells. The quit dialog asks whether the tabs open again at the next start; agents then continue their conversation.
 - Terminals that lost their Konsol end after 24 hours.
 - Undo skips ignored files and files over 10 MB, and goes back 30 days.
 - Full-screen programs do not say how far they are scrolled, so the place of the scrollbar is an estimate there.
