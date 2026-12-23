@@ -34,6 +34,11 @@ pub enum TerminalEvent {
     CwdChanged { terminal_id: String, cwd: PathBuf },
     /// The child process requested copying text to the clipboard via OSC 52.
     ClipboardCopy { terminal_id: String, text: String },
+    /// A command that Konsol started in a shell began, or ended with a code.
+    CommandState {
+        terminal_id: String,
+        ended: Option<i32>,
+    },
     /// The child process exited.
     Exited {
         terminal_id: String,
@@ -239,6 +244,17 @@ impl Callbacks for TerminalCallbacks {
                 let _ = self.events.send(TerminalEvent::CwdChanged {
                     terminal_id: self.terminal_id.clone(),
                     cwd,
+                });
+            }
+            return;
+        }
+        if params.len() == 2 && params[0] == b"7337" {
+            let text = String::from_utf8_lossy(params[1]);
+            let ended = text.parse().ok();
+            if ended.is_some() || text == "start" {
+                let _ = self.events.send(TerminalEvent::CommandState {
+                    terminal_id: self.terminal_id.clone(),
+                    ended,
                 });
             }
             return;

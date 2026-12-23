@@ -375,6 +375,7 @@ impl Config {
             fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let mut cfg: Config = toml::from_str(&text)
             .with_context(|| format!("invalid config at {}", path.display()))?;
+        WRITTEN.note(&path, serde_json::to_value(&cfg)?);
         cfg.hydrate_builtin_agent_defaults();
         Ok((cfg, path))
     }
@@ -412,9 +413,18 @@ impl Config {
             fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(self)?;
-        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(())
+        // Another running Konsol may have changed other settings.
+        let read = || {
+            let text = fs::read_to_string(path).ok()?;
+            let config: Config = toml::from_str(&text).ok()?;
+            serde_json::to_value(config).ok()
+        };
+        WRITTEN.commit(path, serde_json::to_value(self)?, read, |merged| {
+            // In the order of the fields.
+            let merged: Config = serde_json::from_value(merged.clone())?;
+            let text = toml::to_string_pretty(&merged)?;
+            fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+        })
     }
 
     pub fn shell(&self) -> String {
@@ -433,6 +443,10 @@ impl Config {
         }
     }
 }
+
+/// Settings as this process last read or wrote them.
+static WRITTEN: std::sync::LazyLock<crate::shared::Shared> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Universal user home data directory (`~/.konsol`, overridable via `KONSOL_HOME`).
 /// Holds persistent cross-directory assets such as saved Orchestrations and git worktrees.

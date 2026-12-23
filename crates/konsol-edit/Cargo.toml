@@ -1,0 +1,9 @@
+[package]
+name = "konsol-edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+unicode-segmentation.workspace = true
+unicode-width.workspace = true

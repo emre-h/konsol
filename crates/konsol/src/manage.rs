@@ -446,7 +446,12 @@ impl App {
     pub(crate) fn load_project_env(&mut self, path: PathBuf) {
         match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(env) => self.project_env = env,
+                Ok(env) => {
+                    self.project_env = env;
+                    if let Ok(value) = serde_json::to_value(&self.project_env) {
+                        self.env_written.note(&path, value);
+                    }
+                }
                 Err(err) => {
                     // Do not overwrite what the user may still repair.
                     let text = format!("{} is damaged: {err}", display_path(&path));
@@ -454,7 +459,9 @@ impl App {
                     return;
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.env_written.note(&path, serde_json::json!({}));
+            }
             Err(err) => {
                 self.toast(
                     format!("Cannot read {}: {err}", display_path(&path)),
@@ -473,10 +480,14 @@ impl App {
             }
             return Err("The variables file could not be read, so it is not changed".into());
         };
-        let text = serde_json::to_string_pretty(&self.project_env).map_err(|e| e.to_string())?;
-        let new = path.with_extension("json.new");
-        crate::agent_link::write_private(&new, &text)
-            .and_then(|()| std::fs::rename(&new, path))
+        let ours = serde_json::to_value(&self.project_env).map_err(|e| e.to_string())?;
+        let read = || serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok();
+        self.env_written
+            .commit(path, ours, read, |merged| {
+                let new = path.with_extension("json.new");
+                crate::agent_link::write_private(&new, &format!("{merged:#}"))
+                    .and_then(|()| std::fs::rename(&new, path))
+            })
             .map_err(|err| format!("Not saved: {err}"))
     }
 

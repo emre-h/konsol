@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget as _};
 
-use crate::model::{NavModel, NavShell, PanelData, PanelModel, UiHits};
+use crate::model::{NavFile, NavModel, NavShell, PanelData, PanelModel, UiHits};
 use crate::text::{ellipsize, fit, plain_line, str_width, to_line, wrap_plain, wrap_styled};
 use crate::theme::Theme;
 
@@ -23,6 +23,8 @@ pub struct BuiltPanel {
     pub close_positions: Vec<(u16, String)>,
     /// (line index, target id) for rows that show a hide "-" button to the left of "×".
     pub hide_positions: Vec<(u16, String)>,
+    /// Everything in `action_order`.
+    known: std::collections::HashSet<String>,
 }
 
 impl BuiltPanel {
@@ -33,11 +35,12 @@ impl BuiltPanel {
             action_order: Vec::new(),
             close_positions: Vec::new(),
             hide_positions: Vec::new(),
+            known: Default::default(),
         }
     }
 
     fn record(&mut self, line: u16, id: String) {
-        if !self.action_order.contains(&id) {
+        if self.known.insert(id.clone()) {
             self.action_order.push(id.clone());
         }
         self.action_positions.push((line, id));
@@ -243,6 +246,44 @@ pub fn build_panel_with_nav(
         render_body(&widget.body, width, data, selected, theme, &mut out);
     }
     out
+}
+
+fn file_row(
+    out: &mut BuiltPanel,
+    file: &NavFile<'_>,
+    width: usize,
+    selected: Option<&str>,
+    theme: &Theme,
+) {
+    // Deep folders must not push the names out of a narrow panel.
+    let indent = " ".repeat((6 + file.depth).min(width / 2));
+    let lead = match file.folder {
+        Some(true) => "▾ ",
+        Some(false) => "▸ ",
+        None => "  ",
+    };
+    let mark = if file.dirty { " ●" } else { "" };
+    let room = width.saturating_sub(indent.len() + 2 + str_width(mark));
+    let name = ellipsize(file.name, room.max(1));
+    let style = if file.id.is_empty() {
+        Style::new().fg(theme.dim)
+    } else if selected == Some(file.id.as_str()) {
+        Style::new()
+            .bg(theme.selection_bg)
+            .fg(theme.selection_fg)
+            .add_modifier(Modifier::BOLD)
+    } else if file.active {
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+    } else if file.folder.is_some() {
+        Style::new().fg(theme.info)
+    } else {
+        Style::new().fg(theme.text)
+    };
+    if !file.id.is_empty() {
+        out.record(out.lines.len() as u16, file.id.clone());
+    }
+    let text = fit(&format!("{indent}{lead}{name}{mark}"), width);
+    out.lines.push(Line::from(Span::styled(text, style)));
 }
 
 /// Left-panel navigation: user shells + orchestration task tree + "+ New".
@@ -613,6 +654,19 @@ fn render_nav(
             }
             let id = format!("@project-shell:{}", proj.project_id);
             action_row(out, "    + New shell", &id, theme.muted);
+        }
+        if let Some(files) = &proj.files {
+            let arrow = if files.open { "▾" } else { "▸" };
+            let id = format!("@files:{}", proj.project_id);
+            action_row(out, &format!("  {arrow} Files"), &id, theme.muted);
+            if files.open {
+                let mark = if files.hidden { "●" } else { "○" };
+                let label = format!("    {mark} Hidden files");
+                action_row(out, &label, "@hidden-files", theme.dim);
+            }
+            for file in &files.rows {
+                file_row(out, file, width, selected, theme);
+            }
         }
     }
     for orch in &nav.orchestrations {

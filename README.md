@@ -28,6 +28,10 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **Worktree setup** — New worktrees get the project's untracked `.env*` files and can run a setup command that you approve per project (search for "Worktree setup command").
 - **Terminals that survive** — On Linux and macOS every terminal runs in a small process of its own. After a crash or a closed window the next Konsol takes over the running shells and agents. Quitting Konsol normally ends them. Other tabs are opened again and agents continue their conversation.
 - **Shells of a project** — A button in the action bar runs its command in a new shell, listed under its project in "Shells". The shell stays when the command ends or is stopped with `Ctrl+C`, and the button uses it again: a run that is still going is restarted. Other shells are in "General".
+- **State of a button** — A button shows `●` while its command runs, then `✓` or `✗`. Right-click it to restart or stop the command, or to show its shell.
+- **Files** — Every project has a "Files" list: folders unfold in place, "Hidden files" shows names that start with a dot, and right-click (or `m`) creates, renames and deletes. A text file opens in the editor, others can be opened with their own program. Settings → File manager hides the lists.
+- **Editor** — Works like a graphical editor: click, drag, double-click, `Shift`+arrows, `Ctrl+S`, `Ctrl+Z`, `Ctrl+X/C/V`, find and replace with patterns, colors for about 30 languages and several open files. Text that is not saved survives a crash or restart, and a file that another program changed is not overwritten without asking. There are no multiple cursors and no line wrap.
+- **Two windows** — Several Konsols can run at once: each keeps the changes that the others save. Only the first one saves its open tabs.
 - **Search and links in a tab** — `Ctrl+B /` searches the whole history of a tab, `Ctrl+B k` lists its web links and `Ctrl+click` opens one.
 - **Waiting prompts** — `Ctrl+B i` shows the prompts that wait for a busy agent; send one now or drop it.
 - **Worktree cleanup** — `Ctrl+B W` lists worktrees with their state and removes all finished ones at once. Those with uncommitted files are only removed one by one after a warning; branches with commits of their own are kept.
@@ -38,7 +42,7 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **GitHub** — `Ctrl+B g` lists pull requests and issues through the `gh` program, starts a task from an issue, sends failed checks to the agent and opens pull requests.
 - **Keep awake** — The computer does not go to sleep while an agent works.
 - **ACP Plugins installer** — Inspect and install ACP adapters (`opencode`, `claude-agent-acp`, `codex-acp`, `agy`) from Settings → ACP Plugins or `Ctrl+B P`.
-- **Persistence** — Tasks, worktrees, messages, permissions, ACP session IDs, dialogs, remotes, projects, and toolbars persist atomically to `~/.local/state/konsol/state.json` + `events.jsonl`; orchestrations persist separately under `~/.konsol/orchestrations/`.
+- **Persistence** — Tasks, worktrees, messages, permissions, ACP session IDs, dialogs, remotes, projects, and toolbars persist atomically to `~/.local/state/konsol/state.json` + `events.jsonl` (text of the editor that is not saved in `unsaved/` next to it); orchestrations persist separately under `~/.konsol/orchestrations/`.
 
 ## Installation
 
@@ -51,7 +55,7 @@ cargo build --release
 cargo install --path crates/konsol
 ```
 
-Every push to `main` is tested and published as a GitHub release with binaries for Linux and macOS (x86_64 and arm64), see `.github/workflows/release.yml`. macOS binaries are not notarized: run `xattr -d com.apple.quarantine konsol` once after a download with the browser.
+Every push to `main` is tested and published as a GitHub release with binaries for Linux and macOS (x86_64 and arm64), see `.github/workflows/release.yml`. Pushes to `development` and pull requests are tested on Linux and macOS (`ci.yml`). macOS binaries are not notarized: run `xattr -d com.apple.quarantine konsol` once after a download with the browser.
 
 Config locations: macOS `~/Library/Application Support/konsol/config.toml`; Linux `~/.config/konsol/config.toml`. Use `konsol config` to print the path, `konsol config show` for defaults, and `konsol doctor` for diagnostics.
 
@@ -84,6 +88,10 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 | `Ctrl+B` `c` / `o` (or `a`) / `t` | New shell / agent picker / quick task wizard |
 | `Ctrl+B` `/` / `k` / `Ctrl+click` | Search this tab / list its links / open a link |
 | `Ctrl+B` `i` / `W` | Waiting prompts / clean up worktrees |
+| `Ctrl+B` `v` | Editor (`Ctrl+P` there opens a file) |
+| Editor: `Ctrl+S` · `Ctrl+F` / `Ctrl+R` · `Ctrl+G` · `Ctrl+Z` / `Ctrl+Y` · `Ctrl+W` · `Ctrl+PgUp/PgDn` | Save · find / replace · go to line · undo / redo · close · other file |
+| Editor: `Alt+↑↓` · `Shift+Alt+↑↓` · `Ctrl+Shift+K` · `Ctrl+/` · `Ctrl+D` · `Ctrl+L` | Move line · copy line · delete line · comment · select word or its next place · select line |
+| Files list: `Enter` / `←→` · `.` · `m` | Open, fold · hidden files · menu |
 | `Ctrl+B` `x` / `r` | Close active tab / rename tab |
 | `Ctrl+B` `h` / `l` / `Tab` | Focus left / right / cycle panels |
 | `Ctrl+B` `z` | Zoom center pane |

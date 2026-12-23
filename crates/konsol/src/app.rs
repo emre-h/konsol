@@ -788,6 +788,10 @@ pub struct App {
     /// Agent-defined custom dialogs registered over MCP.
     pub custom_dialogs: HashMap<String, CustomDialog>,
     pub active_project: Option<String>,
+    pub(crate) editor: crate::editor::Editor,
+    pub(crate) tree: crate::files::Tree,
+    /// Editor of the last session until it is opened again.
+    pub(crate) unopened_editor: Option<crate::editor::SavedEditor>,
     pub project_scroll: HashMap<String, usize>,
     pub global_toolbar: Vec<ToolbarButton>,
     pub orch_selected_agent: HashMap<String, usize>,
@@ -913,6 +917,7 @@ pub struct App {
     pub(crate) find: Option<crate::find::Find>,
     pub(crate) project_env: crate::manage::ProjectEnv,
     pub(crate) project_env_path: Option<PathBuf>,
+    pub(crate) env_written: crate::shared::Shared,
     /// Number of the last list filled in the background.
     pub(crate) list_request: u64,
     /// Folders without checkpoints for a while, after one failed.
@@ -961,6 +966,9 @@ impl App {
             remotes: Vec::new(),
             custom_dialogs: HashMap::new(),
             active_project: None,
+            editor: Default::default(),
+            tree: Default::default(),
+            unopened_editor: None,
             project_scroll: HashMap::new(),
             global_toolbar: Vec::new(),
             orch_selected_agent: HashMap::new(),
@@ -1054,6 +1062,7 @@ impl App {
             find: None,
             project_env: Default::default(),
             project_env_path: None,
+            env_written: Default::default(),
             list_request: 0,
             checkpoint_pause: HashMap::new(),
             schedules: Vec::new(),
@@ -1069,6 +1078,7 @@ impl App {
     /// Returns the tabs that were open, for [`App::restore_tabs`].
     pub fn restore_persisted_state(&mut self) -> Vec<crate::extras::SavedTab> {
         let mut open_tabs = Vec::new();
+        let mut saved_editor = crate::editor::SavedEditor::default();
         let Some(store) = self.store.clone() else {
             return open_tabs;
         };
@@ -1087,6 +1097,7 @@ impl App {
                     self.activity = state.activity;
                     self.permissions = state.permissions;
                     open_tabs = state.open_tabs;
+                    saved_editor = state.editor;
                 }
                 self.orchestrations = state.orchestrations;
                 self.projects = state.projects;
@@ -1131,6 +1142,12 @@ impl App {
                 store.set_aside_snapshot();
             }
         }
+        // The tabs are not open yet, but they are known.
+        let mut loaded = self.state_to_save();
+        loaded.open_tabs.clone_from(&open_tabs);
+        loaded.editor = saved_editor.clone();
+        store.note_loaded(&loaded);
+        self.unopened_editor = Some(saved_editor);
         open_tabs
     }
 
@@ -1162,7 +1179,17 @@ impl App {
         if !self.cfg.persist_state {
             return;
         }
-        let snap = PersistedState {
+        let snap = self.state_to_save();
+        if let Err(err) = store.save_snapshot_only(&snap) {
+            tracing::warn!("failed to save state snapshot: {err:#}");
+        }
+        if let Some(kind) = event_kind {
+            let _ = store.append_event(kind, payload.unwrap_or(Value::Null));
+        }
+    }
+
+    fn state_to_save(&self) -> PersistedState {
+        PersistedState {
             version: PersistedState::CURRENT_VERSION,
             saved_at: chrono::Local::now().to_rfc3339(),
             counters: self.counters.clone(),
@@ -1177,12 +1204,7 @@ impl App {
             custom_dialogs: self.custom_dialogs.values().cloned().collect(),
             global_toolbar: self.global_toolbar.clone(),
             open_tabs: self.saved_tabs(),
-        };
-        if let Err(err) = store.save_snapshot_only(&snap) {
-            tracing::warn!("failed to save state snapshot: {err:#}");
-        }
-        if let Some(kind) = event_kind {
-            let _ = store.append_event(kind, payload.unwrap_or(Value::Null));
+            editor: self.saved_editor(),
         }
     }
 
@@ -1245,7 +1267,10 @@ impl App {
 
     pub fn next_id(&mut self, prefix: &str) -> String {
         let counter = self.counters.entry(prefix.to_string()).or_insert(0);
-        *counter += 1;
+        *counter = match &self.store {
+            Some(store) => store.next_number(prefix, *counter),
+            None => *counter + 1,
+        };
         format!("{prefix}-{}", *counter)
     }
 
@@ -1480,6 +1505,20 @@ impl App {
             && let Some(orch) = self.orchestrations.iter().find(|o| &o.id == oid)
         {
             return PathBuf::from(&orch.cwd);
+        }
+        if self.editor_in_front()
+            && let Some(file) = self.editor.files.get(self.editor.at)
+        {
+            let project = self
+                .projects
+                .iter()
+                .filter(|p| file.path.starts_with(&p.path))
+                .max_by_key(|p| p.path.len());
+            let folder = file.path.parent().map(Path::to_path_buf);
+            return project
+                .map(|p| PathBuf::from(&p.path))
+                .or(folder)
+                .unwrap_or_else(|| self.cwd.clone());
         }
         self.tabs
             .get(self.active)
@@ -2275,6 +2314,7 @@ impl App {
             if activate {
                 self.active_orchestration = None;
                 self.active_project = None;
+                self.editor.front = false;
             }
         }
         self.log_activity(
@@ -2307,6 +2347,7 @@ impl App {
         }
         self.active_orchestration = None;
         self.active_project = None;
+        self.editor.front = false;
         self.toolbar_general = false;
         self.toolbar_scope_project = None;
         if idx == self.active {
@@ -2397,6 +2438,9 @@ impl App {
         }
         if let Some(acp) = &acp {
             acp.kill();
+        }
+        if let Some(run) = &self.tabs[idx].run {
+            run.clean_up();
         }
         self.tabs.remove(idx);
         self.state_dirty = true;
@@ -2899,6 +2943,9 @@ impl App {
     /// "+ New shell", "+ New" orchestration). Returns true when `id` was a
     /// navigation id.
     fn activate_nav_pseudo(&mut self, id: &str) -> bool {
+        if self.activate_file_row(id) {
+            return true;
+        }
         if let Some(orch_id) = id.strip_prefix("@orch:") {
             self.select_orchestration(orch_id);
             return true;
@@ -3727,8 +3774,7 @@ impl App {
 
     /// Whether the center pane currently shows this terminal.
     fn shows_terminal(&self, terminal_id: &str) -> bool {
-        self.active_orchestration.is_none()
-            && self.active_project.is_none()
+        self.tab_in_front()
             && self
                 .tabs
                 .get(self.active)
@@ -4703,6 +4749,9 @@ impl App {
                     }
                 }
             }
+            TerminalEvent::CommandState { terminal_id, ended } => {
+                self.command_state(&terminal_id, ended);
+            }
             TerminalEvent::ClipboardCopy { text, .. } => {
                 self.copy_text_to_clipboard(&text);
             }
@@ -5066,6 +5115,7 @@ impl App {
         }
         self.attention_tick();
         self.tick_extras();
+        changed |= self.tick_editor();
         changed |= !self.pending_commands.is_empty();
         changed |= std::mem::take(&mut self.background_dirty);
         let working = self.cfg.features.keep_awake && self.agents_working();
@@ -5814,6 +5864,8 @@ impl App {
             format!("orch:{id}:{:?}", self.orch_tab.get(id))
         } else if let Some(id) = &self.active_project {
             format!("project:{id}")
+        } else if self.editor_in_front() {
+            "editor".to_string()
         } else {
             let tab = self.tabs.get(self.active);
             format!("tab:{}", tab.map_or("", |t| t.id.as_str()))
@@ -5821,7 +5873,7 @@ impl App {
         format!("{view}:{width}")
     }
 
-    fn clear_selection(&mut self) {
+    pub(crate) fn clear_selection(&mut self) {
         self.selection = None;
         self.selecting_mouse = false;
         self.drag_pos = None;
@@ -5914,6 +5966,9 @@ impl App {
     /// Rows to scroll per step while a selection is dragged past the top
     /// (negative) or bottom edge of the pane; faster further away.
     pub fn autoscroll_step(&self) -> i32 {
+        if self.editor_in_front() && self.overlay.is_none() {
+            return self.editor_autoscroll();
+        }
         if !self.selecting_mouse || self.overlay.is_some() {
             return 0;
         }
@@ -5937,6 +5992,9 @@ impl App {
 
     pub fn autoscroll_selection(&mut self) {
         let step = self.autoscroll_step();
+        if self.editor_in_front() {
+            return self.editor_scroll(step);
+        }
         if step != 0 && self.scroll_center(step) {
             self.selection_follows_bottom = false;
             self.update_selection_end();
@@ -5988,6 +6046,9 @@ impl App {
 
     /// Copy the active drag selection if any, or the entire visible center pane.
     pub fn copy_selection_or_visible(&mut self) {
+        if self.editor_in_front() {
+            return self.editor_copy(false);
+        }
         if let Some(sel) = self.selection.take().filter(|s| s.is_non_empty()) {
             let text = self.extract_selection_text(sel);
             if !text.is_empty() {
@@ -6073,6 +6134,9 @@ impl App {
         for tab in tabs {
             let handle = tab.terminal.handle.as_ref();
             agent_link::remove_link_dir(&tab.id, handle.and_then(|h| h.kept_name()));
+            if let Some(run) = &tab.run {
+                run.clean_up();
+            }
             if let Some(handle) = tab.terminal.handle {
                 handle.kill();
                 drop(handle);
@@ -6121,6 +6185,11 @@ impl App {
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
             && self.embedded_input_has_focus()
         {
+            if self.overlay.is_none() && self.editor_in_front() {
+                self.prefix = false;
+                self.editor_paste_clipboard();
+                return;
+            }
             if let Some(text) = crate::clipboard::read_from_system_clipboard()
                 && !text.is_empty()
             {
@@ -6134,8 +6203,7 @@ impl App {
         }
         if key.code == KeyCode::Esc && self.toolbar_edit_mode {
             let center_terminal_alive = self.focus == Focus::Center
-                && self.active_project.is_none()
-                && self.active_orchestration.is_none()
+                && self.tab_in_front()
                 && self
                     .tabs
                     .get(self.active)
@@ -6191,6 +6259,9 @@ impl App {
         if self.active_project.is_some() {
             return false;
         }
+        if self.editor_in_front() {
+            return true;
+        }
         self.tabs
             .get(self.active)
             .is_some_and(|t| t.terminal.is_acp())
@@ -6203,6 +6274,10 @@ impl App {
         }
         if self.active_project.is_some() {
             self.handle_project_key(key);
+            return;
+        }
+        if self.editor_in_front() {
+            self.editor_key(key);
             return;
         }
         let is_acp = self
@@ -6312,6 +6387,10 @@ impl App {
             return;
         }
         if self.overlay.is_none() && self.find_paste(&clean_single_line(text)) {
+            return;
+        }
+        if self.overlay.is_none() && self.focus == Focus::Center && self.editor_in_front() {
+            self.editor_paste(text);
             return;
         }
         let custom_field_count = match &self.overlay {
@@ -8657,6 +8736,7 @@ impl App {
                 'f' => self.open_search(),
                 '/' => self.open_find(),
                 'k' => self.open_links(),
+                'v' => self.show_editor(),
                 'i' => self.open_waiting_prompts(),
                 'u' => self.run_action(crate::extras::Action::Turns),
                 'g' => self.run_action(crate::extras::Action::GitHub),
@@ -8697,6 +8777,9 @@ impl App {
     }
 
     fn handle_panel_key(&mut self, side: Side, key: KeyEvent) {
+        if side == Side::Left && self.file_row_key(key.code) {
+            return;
+        }
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.move_panel_selection(side, -1),
             KeyCode::Down | KeyCode::Char('j') => self.move_panel_selection(side, 1),
@@ -8830,7 +8913,7 @@ impl App {
     }
 
     fn forward_mouse_to_pty(&self, mouse: MouseEvent) -> bool {
-        if self.active_orchestration.is_some() || self.active_project.is_some() {
+        if !self.tab_in_front() {
             return false;
         }
         let Some(rect) = self.hits.center_rect else {
@@ -8936,8 +9019,19 @@ impl App {
             }
             return;
         }
+        if self.editor_mouse(mouse) {
+            return;
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Right) => {
+                let button = self.hits.toolbar_hits.iter().find(|(r, _)| r.contains(pos));
+                if let Some((scope, id)) = button
+                    .and_then(|(_, token)| token.strip_prefix("@tb:")?.split_once(':'))
+                    .and_then(|(scope, id)| Some((ToolbarScope::parse(scope)?, id.to_string())))
+                {
+                    self.open_button_menu(scope, &id);
+                    return;
+                }
                 // Right-click on top bar tab -> rename tab
                 if let Some((_, id)) = self.hits.tabs.iter().find(|(rect, _)| rect.contains(pos)) {
                     let id = id.clone();
@@ -8950,6 +9044,10 @@ impl App {
                     .action_at(Side::Left, mouse.column, mouse.row)
                     .map(str::to_string)
                 {
+                    if self.open_file_menu(&action_id) {
+                        self.panel_selected[0] = Some(action_id);
+                        return;
+                    }
                     if let Some(tab_id) = action_id.strip_prefix("@tab:") {
                         self.open_rename_tab(tab_id);
                         return;
@@ -10418,6 +10516,7 @@ impl App {
             "active_tab": self.tabs.get(self.active).map(|t| t.id.clone()),
             "active_orchestration": self.active_orchestration,
             "active_project": self.active_project,
+            "editor": self.editor_json(),
             "projects": self.projects,
             "remotes": self.remotes,
             "custom_dialogs": self.custom_dialogs.values().collect::<Vec<_>>(),
@@ -10482,7 +10581,9 @@ impl App {
                 id: t.id.as_str(),
                 title: t.title.as_str(),
                 alive: t.terminal.is_alive(),
-                active: self.active_orchestration.is_none() && i == self.active,
+                active: self.active_orchestration.is_none()
+                    && !self.editor_in_front()
+                    && i == self.active,
                 attention: self.attention.get(&t.id).map(|a| a.kind.tone()),
             })
             .collect();
@@ -10590,7 +10691,24 @@ impl App {
             self.build_active_project_view(&mut proj_path_storage, &mut proj_branch_storage);
         let mut status_text = String::new();
         let mut status_tone = Tone::Muted;
-        let center = if let Some(orch) = orch_view {
+        let editor_title = self.editor_title();
+        let center = if let Some((status, view)) = self.editor_view() {
+            status_text = status;
+            status_tone = Tone::Accent;
+            Some(CenterModel {
+                title: &editor_title,
+                program: "Editor",
+                handle: None,
+                transcript: None,
+                orchestration: None,
+                project: None,
+                editor: Some(view),
+                error: None,
+                focused: self.focus == Focus::Center,
+                status_text: &status_text,
+                status_tone,
+            })
+        } else if let Some(orch) = orch_view {
             let active_count = orch.stats.running + orch.stats.waiting;
             status_text = format!("{}/{} active", active_count, orch.stats.total_agents);
             status_tone = if orch.stats.failed > 0 {
@@ -10608,6 +10726,7 @@ impl App {
                 transcript: None,
                 orchestration: Some(orch),
                 project: None,
+                editor: None,
                 error: None,
                 focused: self.focus == Focus::Center,
                 status_text: &status_text,
@@ -10628,6 +10747,7 @@ impl App {
                 transcript: None,
                 orchestration: None,
                 project: Some(proj),
+                editor: None,
                 error: None,
                 focused: self.focus == Focus::Center,
                 status_text: &status_text,
@@ -10727,6 +10847,7 @@ impl App {
                     transcript,
                     orchestration: None,
                     project: None,
+                    editor: None,
                     error: None,
                     focused: self.focus == Focus::Center,
                     status_text: &status_text,
@@ -11611,6 +11732,9 @@ impl App {
                     "Type a hex value or use arrows / mouse · Tab next · Enter use · Esc cancel"
                 }
                 Some(Overlay::Form(_)) => "↑↓/Tab field · Enter next · Esc cancel",
+                Some(Overlay::ConfirmQuit { .. }) if self.editor.unsaved() > 0 => {
+                    "Files that are not saved open again with their changes at the next start"
+                }
                 Some(Overlay::ConfirmQuit { .. }) => {
                     "←→ / Tab choose OK or Cancel · Enter confirm · Esc cancel"
                 }
@@ -11638,6 +11762,9 @@ impl App {
         };
 
         let special_hint = self.find_hint().or_else(|| {
+            if self.editor_in_front() {
+                return self.editor_hint().map(str::to_string);
+            }
             let waiting = self.waiting_here();
             (waiting > 0 && self.focus == Focus::Center && self.active_orchestration.is_none())
                 .then(|| format!("{waiting} prompt(s) wait for this agent · Ctrl+B i show"))
@@ -11740,7 +11867,12 @@ impl App {
                 .find(|(_, id)| id == "@nav:toggle")
                 .map(|(rect, _)| *rect);
         }
+        let resized =
+            hits.editor_text.map(|r| r.as_size()) != self.hits.editor_text.map(|r| r.as_size());
         self.hits = hits;
+        if resized && self.editor_in_front() {
+            self.editor_resized();
+        }
         self.sync_center_scroll();
         if self.selecting_mouse {
             self.capture_selected_rows();
@@ -11784,6 +11916,7 @@ impl App {
             self.clear_selection();
         }
         self.update_find();
+        self.prepare_editor();
         self.preview_color();
         self.background_dirty = false;
         self.shown_busy = self.active_terminal_busy();

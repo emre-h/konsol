@@ -11,8 +11,10 @@ mod commands;
 mod config;
 mod conversations;
 mod desktop_notify;
+mod editor;
 mod extras;
 mod features;
+mod files;
 mod find;
 mod github;
 mod kept;
@@ -25,6 +27,7 @@ mod projects;
 mod remotes;
 mod run_shells;
 mod schedules;
+mod shared;
 mod store;
 mod sysmon;
 mod text_input;
@@ -565,11 +568,15 @@ async fn run_tui(cli: Cli) -> Result<()> {
     }
     let kept = app.kept_terminals();
     std::thread::spawn(move || agent_link::sweep_stale_links(&kept));
+    let other_instance = other_instance || app.store.as_ref().is_some_and(|s| !s.own_session());
     let restored = if other_instance {
         0
     } else {
         app.restore_tabs(saved_tabs)
     };
+    if !other_instance {
+        app.restore_editor();
+    }
     if restored == 0 || initial.is_some() {
         app.open_initial(initial);
     }
@@ -846,6 +853,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     }
 
     // --- Shut down cleanly ---------------------------------------------
+    app.back_up();
     app.persist_state_now(Some("shutdown"), None);
     app.shutdown_all().await;
     restore_terminal();

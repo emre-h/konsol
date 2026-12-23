@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use konsol_core::{
@@ -16,6 +17,8 @@ use konsol_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::shared::{FileLock, Shared};
 
 /// Note of tasks that were open when Konsol ended.
 pub(crate) const SESSION_ENDED: &str = "previous konsol session ended";
@@ -48,6 +51,8 @@ pub struct PersistedState {
     pub custom_dialogs: Vec<CustomDialog>,
     #[serde(default)]
     pub open_tabs: Vec<crate::extras::SavedTab>,
+    #[serde(default)]
+    pub editor: crate::editor::SavedEditor,
 }
 
 impl PersistedState {
@@ -74,6 +79,25 @@ pub(crate) fn random_token() -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}{:016x}", nanos as u64 ^ 0x9e3779b97f4a7c15)
+}
+
+/// An absent value and `null` mean the same in all files.
+fn without_nulls(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                *v = without_nulls(v.take());
+            }
+        }
+        Value::Array(list) => {
+            for v in list {
+                *v = without_nulls(v.take());
+            }
+        }
+        _ => {}
+    }
+    value
 }
 
 /// Open for writing so that only the user can read the file.
@@ -104,6 +128,9 @@ pub struct StateStore {
     projects_dir: PathBuf,
     remotes_dir: PathBuf,
     global_toolbar_path: PathBuf,
+    shared: Shared,
+    /// Held by the Konsol whose tabs open again at the next start.
+    session: Arc<Mutex<Option<FileLock>>>,
 }
 
 impl StateStore {
@@ -116,6 +143,8 @@ impl StateStore {
             projects_dir: dir.join("projects"),
             remotes_dir: dir.join("remotes"),
             global_toolbar_path: dir.join("toolbar.json"),
+            shared: Shared::default(),
+            session: Arc::default(),
         }
     }
 
@@ -131,6 +160,8 @@ impl StateStore {
             projects_dir: base.join("projects"),
             remotes_dir: base.join("remotes"),
             global_toolbar_path: base.join("toolbar.json"),
+            shared: Shared::default(),
+            session: Arc::default(),
         }
     }
 
@@ -164,23 +195,13 @@ impl StateStore {
     /// Atomically save a single orchestration definition to
     /// `<orchestrations_dir>/<id>.json` (default `~/.konsol/orchestrations/`).
     pub fn save_orchestration(&self, orch: &Orchestration) -> Result<()> {
-        fs::create_dir_all(&self.orchestrations_dir).with_context(|| {
-            format!(
-                "cannot create orchestrations dir {}",
-                self.orchestrations_dir.display()
-            )
-        })?;
-        let path = self.orchestration_file(&orch.id);
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(orch)?;
-        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
-        Ok(())
+        self.commit(&self.orchestration_file(&orch.id), orch, None)
     }
 
     #[allow(dead_code)]
     pub fn delete_orchestration(&self, orch_id: &str) -> Result<()> {
         let path = self.orchestration_file(orch_id);
+        self.shared.forget(&path);
         if path.exists() {
             fs::remove_file(&path)?;
         }
@@ -246,19 +267,12 @@ impl StateStore {
 
     /// Atomically save a single project record to `<projects_dir>/<id>.json`.
     pub fn save_project(&self, project: &Project) -> Result<()> {
-        fs::create_dir_all(&self.projects_dir).with_context(|| {
-            format!("cannot create projects dir {}", self.projects_dir.display())
-        })?;
-        let path = self.project_file(&project.id);
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(project)?;
-        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
-        Ok(())
+        self.commit(&self.project_file(&project.id), project, None)
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<()> {
         let path = self.project_file(project_id);
+        self.shared.forget(&path);
         if path.exists() {
             fs::remove_file(&path)?;
         }
@@ -313,18 +327,12 @@ impl StateStore {
 
     /// Atomically save a single Remote connection to `<remotes_dir>/<id>.json`.
     pub fn save_remote(&self, remote: &RemoteConnection) -> Result<()> {
-        fs::create_dir_all(&self.remotes_dir)
-            .with_context(|| format!("cannot create remotes dir {}", self.remotes_dir.display()))?;
-        let path = self.remote_file(&remote.id);
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(remote)?;
-        fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &path).with_context(|| format!("failed to commit {}", path.display()))?;
-        Ok(())
+        self.commit(&self.remote_file(&remote.id), remote, None)
     }
 
     pub fn delete_remote(&self, remote_id: &str) -> Result<()> {
         let path = self.remote_file(remote_id);
+        self.shared.forget(&path);
         if path.exists() {
             fs::remove_file(&path)?;
         }
@@ -371,14 +379,7 @@ impl StateStore {
 
     /// Atomically save the universal Action Ribbon buttons to `<konsol_home>/toolbar.json`.
     pub fn save_global_toolbar(&self, buttons: &[ToolbarButton]) -> Result<()> {
-        if let Some(parent) = self.global_toolbar_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = self.global_toolbar_path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(buttons)?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &self.global_toolbar_path)?;
-        Ok(())
+        self.commit(&self.global_toolbar_path, buttons, None)
     }
 
     /// Load the universal Action Ribbon file. Returns `Ok(None)` when the file
@@ -405,18 +406,105 @@ impl StateStore {
 
     /// Atomically write only `state.json` without re-writing per-orchestration JSON files.
     pub fn save_snapshot_only(&self, state: &PersistedState) -> Result<()> {
-        if let Some(parent) = self.snapshot_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create state dir {}", parent.display()))?;
+        let last = (!self.own_session()).then(|| self.shared.last(&self.snapshot_path));
+        self.commit(&self.snapshot_path, state, last)
+    }
+
+    /// Whether the tabs and files of this Konsol are the ones to open again.
+    pub fn own_session(&self) -> bool {
+        let mut held = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let path = self.snapshot_path.with_file_name("session.lock");
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            match FileLock::try_new(&path) {
+                Ok(lock) => *held = lock,
+                // Where nothing can be locked everyone is alone.
+                Err(_) => return true,
+            }
         }
-        let tmp = self.snapshot_path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(state)?;
-        private_file(&tmp, false)
-            .and_then(|mut file| file.write_all(&bytes))
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &self.snapshot_path)
-            .with_context(|| format!("failed to commit {}", self.snapshot_path.display()))?;
-        Ok(())
+        held.is_some()
+    }
+
+    /// Next number for ids with this prefix, that no other Konsol uses.
+    pub fn next_number(&self, prefix: &str, used: u64) -> u64 {
+        let path = self.snapshot_path.with_file_name("ids.json");
+        Shared::locked(&path, || {
+            let mut ids: HashMap<String, u64> = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let last = ids.entry(prefix.to_string()).or_default();
+            *last = used.max(*last) + 1;
+            let next = *last;
+            let saved = serde_json::to_vec(&ids).map_err(std::io::Error::from);
+            if let Err(err) = saved.and_then(|bytes| fs::write(&path, bytes)) {
+                tracing::warn!("cannot write {}: {err}", path.display());
+            }
+            next
+        })
+    }
+
+    /// `state` is what was loaded; only changes from here on are written.
+    pub fn note_loaded(&self, state: &PersistedState) {
+        let note = |path: &Path, value: serde_json::Result<Value>| {
+            if let Ok(value) = value.map(without_nulls)
+                && path.exists()
+            {
+                self.shared.note(path, value);
+            }
+        };
+        for orch in &state.orchestrations {
+            note(
+                &self.orchestration_file(&orch.id),
+                serde_json::to_value(orch),
+            );
+        }
+        for project in &state.projects {
+            note(
+                &self.project_file(&project.id),
+                serde_json::to_value(project),
+            );
+        }
+        for remote in &state.remotes {
+            note(&self.remote_file(&remote.id), serde_json::to_value(remote));
+        }
+        let toolbar = serde_json::to_value(&state.global_toolbar);
+        note(&self.global_toolbar_path, toolbar);
+        note(&self.snapshot_path, serde_json::to_value(state));
+    }
+
+    /// Write our changes to one file. `session` is given by a Konsol whose tabs
+    /// are not to be saved: the last known content.
+    fn commit<T: Serialize + ?Sized>(
+        &self,
+        path: &Path,
+        value: &T,
+        session: Option<Option<Value>>,
+    ) -> Result<()> {
+        let mut ours = without_nulls(serde_json::to_value(value)?);
+        if let Some(last) = session {
+            for key in ["open_tabs", "editor"] {
+                let was = last.as_ref().and_then(|l| l.get(key));
+                ours[key] = was.cloned().unwrap_or_else(|| match key {
+                    "open_tabs" => json!([]),
+                    _ => json!({}),
+                });
+            }
+        }
+        let read = || {
+            let text = fs::read_to_string(path).ok()?;
+            serde_json::from_str(&text).ok()
+        };
+        self.shared.commit(path, ours, read, |merged| {
+            let tmp = path.with_extension("json.tmp");
+            let bytes = serde_json::to_vec_pretty(merged)?;
+            private_file(&tmp, false)
+                .and_then(|mut file| file.write_all(&bytes))
+                .with_context(|| format!("failed to write {}", tmp.display()))?;
+            fs::rename(&tmp, path).with_context(|| format!("failed to commit {}", path.display()))
+        })
     }
 
     /// Append a single structured JSONL event to `events.jsonl`.
@@ -484,6 +572,7 @@ impl StateStore {
                 remotes: Vec::new(),
                 custom_dialogs: Vec::new(),
                 open_tabs: Vec::new(),
+                editor: Default::default(),
             }
         } else {
             return Ok(None);
@@ -643,6 +732,7 @@ mod tests {
         counters.insert("task".into(), 3);
         let state = PersistedState {
             open_tabs: Vec::new(),
+            editor: Default::default(),
             version: PersistedState::CURRENT_VERSION,
             saved_at: "2026-12-19T10:00:00Z".into(),
             counters,
@@ -714,6 +804,82 @@ mod tests {
     }
 
     #[test]
+    fn two_konsols_keep_the_changes_of_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = StateStore::in_dir(tmp.path());
+        let second = StateStore::in_dir(tmp.path());
+        assert!(first.own_session());
+        assert!(!second.own_session());
+
+        let message = |id: &str| json!({ "id": id, "from": "a", "to": "b", "text": id, "at": "1", "read": false });
+        let state = |ids: &[&str], tab: &str| -> PersistedState {
+            serde_json::from_value(json!({
+                "version": PersistedState::CURRENT_VERSION,
+                "saved_at": "now",
+                "remotes": ids.iter().map(|id| json!({
+                    "id": id, "name": id, "host": "h", "created_at": "1", "updated_at": "1",
+                })).collect::<Vec<_>>(),
+                "editor": { "files": [{ "path": tab }] },
+                "messages": ids.iter().map(|id| message(id)).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        first
+            .save_snapshot_only(&state(&["r-1"], "/first"))
+            .unwrap();
+        for store in [&first, &second] {
+            store.note_loaded(&state(&["r-1"], "/first"));
+        }
+        // Both add one, then the first removes the old one.
+        first
+            .save_snapshot_only(&state(&["r-1", "r-2"], "/first"))
+            .unwrap();
+        second
+            .save_snapshot_only(&state(&["r-1", "r-3"], "/second"))
+            .unwrap();
+        first.save_snapshot_only(&state(&["r-2"], "/new")).unwrap();
+        second
+            .save_snapshot_only(&state(&["r-1", "r-3", "r-4"], "/second"))
+            .unwrap();
+        let text = fs::read_to_string(first.snapshot_path()).unwrap();
+        let saved: Value = serde_json::from_str(&text).unwrap();
+        let mut ids: Vec<&str> = saved["remotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["r-2", "r-3", "r-4"]);
+        // The open files are those of the one that owns the session.
+        assert_eq!(saved["editor"]["files"][0]["path"], "/new");
+
+        // Numbers are never given out twice, not even at the same time.
+        let numbers: Vec<u64> = std::thread::scope(|scope| {
+            let work = |store| {
+                scope.spawn(move || {
+                    let next = |_| StateStore::next_number(store, "task", 3);
+                    (0..20).map(next).collect::<Vec<u64>>()
+                })
+            };
+            let both = [work(&first), work(&second)];
+            both.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let different: std::collections::HashSet<_> = numbers.iter().collect();
+        assert_eq!(different.len(), 40);
+        assert!(numbers.iter().all(|n| *n > 3));
+
+        drop(first);
+        // Programs that other tests are starting right now may still hold the
+        // lock for a moment.
+        let free = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            second.own_session()
+        });
+        assert!(free, "free again after the first one ended");
+    }
+
+    #[test]
     fn orchestration_files_persist_and_advance_counters_without_state_json() {
         use konsol_core::{AgentAssignment, EffortLevel, OrchestrationAgent};
 
@@ -772,6 +938,7 @@ mod tests {
         .unwrap();
         let state = PersistedState {
             open_tabs: Vec::new(),
+            editor: Default::default(),
             version: PersistedState::CURRENT_VERSION,
             saved_at: String::new(),
             counters: HashMap::new(),
@@ -812,6 +979,7 @@ mod tests {
         };
         let state = PersistedState {
             open_tabs: Vec::new(),
+            editor: Default::default(),
             version: PersistedState::CURRENT_VERSION,
             saved_at: "now".into(),
             counters: HashMap::new(),
