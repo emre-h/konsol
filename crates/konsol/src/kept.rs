@@ -123,6 +123,7 @@ impl App {
                 transcript: Default::default(),
                 acp_input: String::new(),
                 acp_input_cursor: 0,
+                acp_files: Vec::new(),
                 acp_session_id: session,
                 task_id: meta.task.clone(),
             },

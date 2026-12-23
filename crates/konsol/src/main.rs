@@ -11,6 +11,7 @@ mod commands;
 mod config;
 mod conversations;
 mod desktop_notify;
+mod drops;
 mod editor;
 mod extras;
 mod features;
@@ -28,6 +29,7 @@ mod remotes;
 mod run_shells;
 mod schedules;
 mod shared;
+mod shell_link;
 mod store;
 mod sysmon;
 mod text_input;
@@ -792,8 +794,10 @@ async fn run_tui(cli: Cli) -> Result<()> {
                             crossterm::event::Event::Mouse(m) => Some(m.kind),
                             _ => None,
                         };
-                        app.handle_event(event);
-                        app.drain_pending().await;
+                        for event in drops::gather(event, &mut events).await {
+                            app.handle_event(event);
+                            app.drain_pending().await;
+                        }
                         // A click also heals a possibly stale screen, by writing
                         // every cell again without clearing first.
                         repaint |= matches!(mouse, Some(crossterm::event::MouseEventKind::Down(_)));

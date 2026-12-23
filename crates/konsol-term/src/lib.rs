@@ -1176,6 +1176,23 @@ impl TerminalHandle {
         }
     }
 
+    /// Whether the running program wants to know what was pasted.
+    pub fn takes_pastes(&self) -> bool {
+        self.with_screen(|s| s.bracketed_paste())
+    }
+
+    /// Enter what the user pasted. Unlike with [`Self::write_text`] a program
+    /// that can tell pasted from typed text always learns that it was pasted.
+    pub fn paste(&self, text: &str) -> std::io::Result<()> {
+        if !self.takes_pastes() {
+            return self.write_text(text, false);
+        }
+        let mut plain = text.replace("\r\n", "\r").replace('\n', "\r");
+        // The text must not be able to end the paste early.
+        plain.retain(|c| !c.is_control() || matches!(c, '\r' | '\t'));
+        self.write(format!("\x1b[200~{plain}\x1b[201~").as_bytes())
+    }
+
     /// Type text, handling multi-line input via bracketed paste when the
     /// running program enabled it, then optionally press Enter.
     pub fn write_text(&self, text: &str, submit: bool) -> std::io::Result<()> {

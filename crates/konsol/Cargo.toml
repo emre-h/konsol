@@ -10,6 +10,8 @@ name = "konsol"
 path = "src/main.rs"
 
 [dependencies]
+arboard.workspace = true
+png.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

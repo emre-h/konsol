@@ -66,6 +66,9 @@ features! {
     FileManager file_manager "File manager"
         "projects have a Files list in the navigation"
         "projects have no Files list",
+    ShellTools shell_tools "Tools in shells"
+        "claude, opencode, codex and agy typed in a shell know Konsol"
+        "only agents that Konsol starts know it",
     Schedules schedules "Schedules"
         "run scheduled tasks while Konsol is open"
         "scheduled tasks are paused",

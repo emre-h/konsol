@@ -18791,4 +18791,55 @@ esac"#,
         assert!(alive, "its shell stays");
         h.app.shutdown_all().await;
     }
+
+    #[tokio::test]
+    async fn dropped_files_reach_the_program_as_a_paste() {
+        use crossterm::event::Event::Paste;
+        let tmp = tempfile::tempdir().unwrap();
+        let picture = tmp.path().join("my picture.png");
+        std::fs::write(&picture, "x").unwrap();
+        let mut h = harness();
+        let tab = h.app.active;
+        let read = |h: &Harness| {
+            let text = h.app.terminal_read_value(tab, true, 50).unwrap();
+            text["text"].as_str().unwrap().replace('\n', "")
+        };
+        // Shows what arrives, with the marks of a paste.
+        h.app
+            .write_terminal(tab, "printf '\\033[?2004h'; stty -icanon; cat -v", true)
+            .unwrap();
+        let ready = |h: &Harness| {
+            let handle = h.app.tabs[tab].terminal.handle.as_ref().unwrap();
+            handle.takes_pastes() && handle.foreground_program().is_some()
+        };
+        assert!(run_until(&mut h, 5000, ready).await, "{}", read(&h));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let uri = konsol_core::file_uri(&picture);
+        h.app.handle_event(Paste(uri));
+        let shell = format!("^[[200~'{}'^[[201~", picture.display());
+        assert!(
+            run_until(&mut h, 5000, |h| read(h).contains(&shell)).await,
+            "{}",
+            read(&h)
+        );
+        // An agent gets the form that it takes for an attachment.
+        h.app.tabs[tab].terminal.agent = Some("claude".into());
+        h.app
+            .handle_event(Paste(format!("'{}' ", picture.display())));
+        let agent = picture.display().to_string().replace(' ', "\\ ");
+        let agent = format!("^[[200~{agent}^[[201~");
+        assert!(
+            run_until(&mut h, 5000, |h| read(h).contains(&agent)).await,
+            "{agent} {}",
+            read(&h)
+        );
+        // Other text is a paste as well, unchanged.
+        h.app.handle_event(Paste("plain 'text".into()));
+        assert!(
+            run_until(&mut h, 5000, |h| read(h)
+                .contains("^[[200~plain 'text^[[201~"))
+            .await
+        );
+        h.app.shutdown_all().await;
+    }
 }

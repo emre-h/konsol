@@ -22,6 +22,7 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **Remote SSH/SFTP** — Save named connections (`~/.konsol/remotes/<id>.json`), edit them from the sidebar or right-click, open interactive `ssh`/`sftp` tabs, and keep failed tabs readable with preserved titles. SFTP IPv6 hosts and optional `-i` identity files are supported.
 - **Projects & folder picker** — Recent projects with nested orchestrations, Project Overview screen, hide/delete controls that never touch workspace files, and a macOS-safe `$HOME` folder picker (arrow keys and `Enter` walk through folders, click `Choose` to take the open one, `+ New Folder`, hidden files).
 - **Terminal & clipboard** — `vt100` PTY emulation with scrollback, bracketed paste, wheel scrolling, synchronized-output frame coalescing, OSC 0/2 title sync, OSC 52 clipboard forwarding, and drag-to-select copy (native clipboard + OSC 52).
+- **Files and pictures** — Drag files or pictures from the desktop onto a shell, an agent (Claude Code, OpenCode, …) or an ACP chat: shells get quoted paths, agents get attachments. `Ctrl+V` hands a copied picture to the agent in front. When Konsol runs over SSH, files and pictures of your own computer cannot be reached.
 - **Waiting agents** — A tab whose agent finished, failed or asks something gets a `!`; `Ctrl+B w` jumps to the next one. While the Konsol window is not focused you also get a desktop notification (a terminal notification over SSH).
 - **Search** — `Ctrl+B f` finds tabs, tasks, projects, commands and past Claude Code and Codex conversations, and continues them.
 - **Undo a turn** — Konsol records the files of a Git repository before and after each agent turn in private refs (`refs/konsol/checkpoints/`). `Ctrl+B u` shows what would change and puts them back. Commits and the staging area are not touched.
@@ -130,6 +131,8 @@ Konsol runs in any terminal on Linux and macOS and sends only colors that it can
 ## MCP & Agent Integration
 
 Konsol serves Streamable HTTP MCP at `http://127.0.0.1:7777/mcp` and provider webhooks at `/hooks/event`. Every tab receives `KONSOL=1`, `KONSOL_MCP_URL`, `KONSOL_HOOK_URL`, `KONSOL_TASK_TOKEN`, `KONSOL_TAB_ID`, `KONSOL_TERMINAL_ID`, and `KONSOL_TASK_ID` (when applicable). ACP tasks get `mcpServers` injected in `session/new`; PTY tasks receive provider-specific MCP injection (`--mcp-config`, Codex `-c`, `OPENCODE_CONFIG_CONTENT`, or a per-tab `--add-dir` folder for Antigravity).
+
+`claude`, `opencode`, `codex` and `agy` typed by hand in a local fish, bash or zsh tab get Konsol's MCP server as well, for that session only; no agent configuration is edited. Switch it off with **Settings → Tools in shells**. Terminals that were already open keep the way they were started.
 
 What Konsol sets up for each agent it starts in a terminal. Everything applies to that tab only; your own agent configuration is not edited:
 
