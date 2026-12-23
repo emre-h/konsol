@@ -15,6 +15,7 @@ pub mod terminal;
 pub mod text;
 pub mod theme;
 pub mod transcript;
+pub mod update;
 
 pub use model::*;
 pub use render::draw;

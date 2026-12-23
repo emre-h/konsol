@@ -47,7 +47,7 @@ main() {
     from=${KONSOL_DOWNLOAD:-$from}
     bin=${KONSOL_BIN:-$HOME/.local/bin}
 
-    tmp=$(mktemp -d)
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/konsol.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     echo "Downloading $file"
     fetch "$from/$file" "$tmp/$file" || fail "cannot download $from/$file"

@@ -271,6 +271,10 @@ pub enum Overlay {
     Palette(Box<crate::palette::Palette>),
     Color(Box<crate::color_picker::ColorPicker>),
     Form(Box<crate::palette::Form>),
+    Update {
+        selected: usize,
+        opened: Instant,
+    },
     Help,
     AgentPicker {
         selected: usize,
@@ -796,6 +800,7 @@ pub struct App {
     /// The scrollbar is being dragged.
     pub(crate) bar_drag: Option<BarDrag>,
     pub(crate) turns: crate::wheel::Turns,
+    pub(crate) updates: crate::updates::Updates,
     pub(crate) copied: Vec<crate::copied::Copied>,
     pub prefix: bool,
     pub overlay: Option<Overlay>,
@@ -981,6 +986,7 @@ impl App {
             resizing_left: None,
             bar_drag: None,
             turns: Default::default(),
+            updates: Default::default(),
             copied: Vec::new(),
             prefix: false,
             overlay: None,
@@ -4907,6 +4913,7 @@ impl App {
     pub fn on_tick(&mut self) -> bool {
         self.tick_run_shells();
         self.settle_wheel();
+        self.tick_updates();
         let now = Instant::now();
         if matches!(self.overlay, Some(Overlay::Usage))
             && !self.usage_loading
@@ -6163,6 +6170,9 @@ impl App {
     // ------------------------------------------------------------------
 
     pub fn handle_event(&mut self, event: Event) {
+        if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            self.updates.typed();
+        }
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.handle_key(key);
@@ -6789,7 +6799,7 @@ impl App {
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
-        if self.palette_key(key) || self.color_key(key) {
+        if self.palette_key(key) || self.color_key(key) || self.update_key(key) {
             return;
         }
         let Some(mut overlay) = self.overlay.take() else {
@@ -6877,8 +6887,9 @@ impl App {
                 }
                 _ => {}
             },
-            // Handled by `palette_key` and `color_key`.
-            Overlay::Palette(_) | Overlay::Form(_) | Overlay::Color(_) => {}
+            // Handled by `palette_key`, `color_key` and `update_key`.
+            Overlay::Palette(_) | Overlay::Form(_) | Overlay::Color(_) | Overlay::Update { .. } => {
+            }
             Overlay::ConfirmQuit { selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -9330,6 +9341,10 @@ impl App {
                     self.open_agent_picker();
                     return;
                 }
+                if self.hits.update.is_some_and(|rect| rect.contains(pos)) {
+                    self.open_updates();
+                    return;
+                }
                 if self.hits.settings.is_some_and(|rect| rect.contains(pos)) {
                     self.open_settings();
                     return;
@@ -9682,7 +9697,10 @@ impl App {
         else {
             return;
         };
-        if self.palette_click(&token) || self.color_click(&token, rect, pos) {
+        if self.palette_click(&token)
+            || self.color_click(&token, rect, pos)
+            || self.update_click(&token)
+        {
             return;
         }
         if token == "@quit:ok" {
@@ -10482,6 +10500,7 @@ impl App {
             Some(Overlay::McpInfo) => json!("mcp_info"),
             Some(Overlay::Palette(p)) => json!({ "kind": "list", "title": p.title }),
             Some(Overlay::Color(_)) => json!("color_picker"),
+            Some(Overlay::Update { .. }) => json!("update"),
             Some(Overlay::Form(f)) => json!({ "kind": "form", "title": f.title }),
             Some(Overlay::ConfirmQuit { selected }) => json!({
                 "kind": "confirm_quit",
@@ -11356,6 +11375,9 @@ impl App {
                 Some(OverlayModel::Color(p.view(&self.cfg.ui.custom_colors)))
             }
             Some(Overlay::Form(f)) => Some(OverlayModel::Form(f.view())),
+            Some(Overlay::Update { selected, .. }) => {
+                Some(OverlayModel::Update(self.update_view(*selected)))
+            }
             Some(Overlay::ConfirmQuit { selected }) => {
                 let running_processes = self.tabs.iter().filter(|t| t.terminal.is_alive()).count();
                 Some(OverlayModel::ConfirmQuit {
@@ -11957,6 +11979,7 @@ impl App {
                 Some(Overlay::Color(_)) => {
                     "Type a hex value or use arrows / mouse · Tab next · Enter use · Esc cancel"
                 }
+                Some(Overlay::Update { .. }) => "←→ choose · Enter use · Esc close",
                 Some(Overlay::Form(_)) => "↑↓/Tab field · Enter next · Esc cancel",
                 Some(Overlay::ConfirmQuit { .. }) if self.editor.unsaved() > 0 => {
                     "Files that are not saved open again with their changes at the next start"
@@ -12016,10 +12039,12 @@ impl App {
             + spawned_rows_count;
         let toast = self.toasts.last().map(|t| (t.message.as_str(), t.tone));
 
+        let update = self.update_mark();
         let toolbar = self.build_toolbar_view();
         let model = ScreenModel {
             theme: &self.theme,
             brand: "konsol",
+            update: update.as_deref(),
             tabs: chips,
             active_tab: self.active,
             toolbar,

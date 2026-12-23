@@ -19049,6 +19049,77 @@ done"#;
     }
 
     #[tokio::test]
+    async fn a_new_release_is_offered_in_a_dialog() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut h = harness();
+        let mut screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let shown = |s: &Terminal<TestBackend>| -> String {
+            s.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        let dir = std::path::Path::new("/opt/tools");
+        h.app.pretend_update("v0.0.1", Some(dir));
+        h.app.update_time_passes();
+        h.app.draw(&mut screen).unwrap();
+        assert_eq!(h.app.hits.update, None, "an old one is no news");
+        assert!(h.app.overlay.is_none());
+
+        // The dialog waits until nobody types.
+        h.app.pretend_update("v99.0.1", Some(dir));
+        press(&mut h.app, KeyCode::Char('x'));
+        h.app.tick_updates();
+        assert!(h.app.overlay.is_none());
+        h.app.update_time_passes();
+        h.app.draw(&mut screen).unwrap();
+        let text = shown(&screen);
+        assert!(text.contains("Do you want to install") && text.contains("/opt/tools/konsol"));
+        press(&mut h.app, KeyCode::Right);
+        press(&mut h.app, KeyCode::Enter);
+        assert!(h.app.overlay.is_none(), "later");
+        h.app.update_time_passes();
+        assert!(h.app.overlay.is_none(), "it asks once");
+
+        // The button in the top bar opens it again.
+        let button = h.app.hits.update.unwrap();
+        click(&mut h, button.x + 1, button.y);
+        press(&mut h.app, KeyCode::Enter);
+        assert!(
+            h.app.overlay.is_some(),
+            "a key that was meant for the shell"
+        );
+        h.app.pretend_progress(5_000_000, 10_000_000);
+        h.app.draw(&mut screen).unwrap();
+        let text = shown(&screen);
+        assert!(
+            text.contains("5.0 of 10.0 MB") && text.contains(" 47 %"),
+            "{text}"
+        );
+        let blue = ratatui::style::Color::Rgb(59, 130, 246);
+        let cells = &screen.backend().buffer().content;
+        let full = cells.iter().filter(|c| c.symbol() == "█" && c.fg == blue);
+        assert!((24..30).contains(&full.count()));
+
+        h.app.pretend_installed("v99.0.1", Some("no space"));
+        h.app.draw(&mut screen).unwrap();
+        let text = shown(&screen);
+        assert!(text.contains("no space") && text.contains("Try again"));
+        h.app.pretend_installed("v99.0.1", None);
+        h.app.draw(&mut screen).unwrap();
+        assert!(shown(&screen).contains("100 %"));
+        h.app.overlay = None;
+
+        h.app.pretend_update("v99.0.2", None);
+        h.app.update_time_passes();
+        h.app.draw(&mut screen).unwrap();
+        assert!(shown(&screen).contains("brew upgrade konsol"));
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn copied_texts_can_be_pasted_again() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut h = harness();
