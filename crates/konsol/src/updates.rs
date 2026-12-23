@@ -251,6 +251,18 @@ async fn watch(dir: &Path, from: &str, progress: &Progress) {
     }
 }
 
+/// Closing the file is not enough: a process that is just being started holds
+/// it, too, for a moment.
+#[cfg(unix)]
+struct Lock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// Replace the program in `dir` with the one whose files are at `from`.
 async fn install(dir: &Path, from: &str, progress: &Progress) -> anyhow::Result<()> {
     // Two Konsols must not write the same file.
@@ -259,7 +271,7 @@ async fn install(dir: &Path, from: &str, progress: &Progress) -> anyhow::Result<
         let lock = std::fs::File::open(dir)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .context("another Konsol is updating")?;
-        lock
+        Lock(lock)
     };
     let tmp = std::env::temp_dir().join(format!("konsol-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -684,6 +696,14 @@ mod tests {
         assert!(done.is_ok(), "{done:?}");
         assert!(now().contains("9.9.9"));
         assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1, "nothing left");
+
+        // Free again at once, also while another process still has the file.
+        let lock = || rustix::fs::FlockOperation::NonBlockingLockExclusive;
+        let held = Lock(std::fs::File::open(&bin).unwrap());
+        rustix::fs::flock(&held.0, lock()).unwrap();
+        let _copy = held.0.try_clone().unwrap();
+        drop(held);
+        rustix::fs::flock(std::fs::File::open(&bin).unwrap(), lock()).unwrap();
 
         // What arrives is measured in the folder that the installer makes.
         let inside = tmp.path().join("tmp/konsol.x");
