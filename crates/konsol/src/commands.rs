@@ -13279,6 +13279,7 @@ for line in sys.stdin:
             gpu_name: Some("Test GPU".into()),
             processes: Vec::new(),
             listening_ports: Vec::new(),
+            listener_owners: Default::default(),
         };
         let created = h
             .app
@@ -14954,6 +14955,7 @@ for line in sys.stdin:
                     started_at: String::new(),
                 },
             ],
+            listener_owners: Default::default(),
             listening_ports: vec![
                 crate::sysmon::ListeningPort {
                     pid: root_pid,
@@ -14981,6 +14983,16 @@ for line in sys.stdin:
                 },
             ],
         };
+
+        // A server that left the process tree is found by its environment.
+        let owner = crate::sysmon::ProcOwner {
+            tab_id: Some(task_tab.clone()),
+            task_id: None,
+        };
+        h.app.sys_stats.listener_owners.insert(unrelated_pid, owner);
+        let rows = h.app.spawned_task_rows();
+        assert!(rows.iter().any(|r| r.pid == unrelated_pid), "{rows:?}");
+        h.app.sys_stats.listener_owners.clear();
 
         let spawned = h.app.spawned_task_rows();
         assert_eq!(

@@ -5414,19 +5414,16 @@ impl App {
 
             // 2. Fallback: detached/daemonized processes (`nohup ... &`, `setsid`)
             // inherit `KONSOL_TAB_ID` / `KONSOL_TASK_ID` even after reparenting to PID 1.
-            if matched.is_none() {
-                if let Some(tab_env) = crate::sysmon::process_env_var(listener.pid, "KONSOL_TAB_ID")
-                    && let Some(ti) = live_tabs.iter().position(|t| t.tab_id == tab_env)
-                {
-                    matched = Some((ti, usize::MAX));
-                } else if let Some(task_env) =
-                    crate::sysmon::process_env_var(listener.pid, "KONSOL_TASK_ID")
-                    && let Some(ti) = live_tabs
-                        .iter()
-                        .position(|t| t.task_id.as_deref() == Some(task_env.as_str()))
-                {
-                    matched = Some((ti, usize::MAX));
-                }
+            if matched.is_none()
+                && let Some(owner) = self.sys_stats.listener_owners.get(&listener.pid)
+            {
+                let by_tab = |t: &LiveTabMeta| Some(&t.tab_id) == owner.tab_id.as_ref();
+                let by_task = |t: &LiveTabMeta| t.task_id.is_some() && t.task_id == owner.task_id;
+                matched = live_tabs
+                    .iter()
+                    .position(by_tab)
+                    .or_else(|| live_tabs.iter().position(by_task))
+                    .map(|ti| (ti, usize::MAX));
             }
 
             let Some((ti, depth)) = matched else {
