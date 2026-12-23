@@ -14,7 +14,7 @@ members = [
 version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT"
+license = "AGPL-3.0-only"
 authors = ["Konsol"]
 
 [workspace.dependencies]

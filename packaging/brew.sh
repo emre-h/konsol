@@ -29,7 +29,7 @@ class Konsol < Formula
   desc "Terminal workspace and orchestrator for coding agents"
   homepage "https://github.com/emre-h/konsol"
   version "$version"
-  license "MIT"
+  license "AGPL-3.0-only"
 
   on_macos do
     on_arm do
