@@ -12,7 +12,7 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **Inputs & full-path folder picker** — Every Konsol input field/dialog supports terminal paste plus `Ctrl+V` / `Cmd+V` from the system clipboard. The Folder Picker has an editable top **Path** field that accepts typed or pasted absolute, `~`-relative, or current-folder-relative paths (`Enter` applies them).
 - **Deployed Tasks manager & system monitor** — Click **`Deployed tasks: N`** in the top bar to inspect active tasks with status, PID, per-task CPU/RAM (including ACP adapter processes and child trees), total CPU/RAM/free RAM/GPU, and **`[Stop]`** to stop a task and close its tab. The count includes only active tasks. Sampling runs in the background (5 s idle, 2 s while open) and is toggleable via **Settings → System stats**.
 - **Agent Usage limits** — A **`Usage`** button sits at the far right of the Action Ribbon by default (hide it from Settings → Usage button, `[ui].show_usage_button`). Opening it shows a scrollable **Agent Usage Limits** dialog for every installed agent preset: Claude (5-hour, weekly, per-model weekly limits, extra usage), Codex (5-hour, weekly, credits) via its local app-server, OpenCode Go local cost estimates plus local session token usage, and a clear status for agents without quota APIs. Usage refreshes in the background (60 s while the dialog is open, `r` to refresh) and shows reset countdowns.
-- **Settings** — `Cmd+Shift+P` / `Ctrl+Shift+P` / `Ctrl+B ,` opens the scrollable Settings overlay: theme accent presets and custom `#RRGGBB`, Navigation color / General background `#RRGGBB`, Auto mode, System stats, Usage button visibility, MCP & Hooks server enable/port controls, and the ACP Plugins manager. All changes persist to `config.toml`.
+- **Settings** — `Cmd+Shift+P` / `Ctrl+Shift+P` / `Ctrl+B ,` opens Settings: pages at the left (Appearance, Window, Agents, Terminals, Projects, MCP server), their settings at the right and an explanation of the chosen one below. `↑↓` choose, `←→` or `Tab` change the page, `Enter` changes the setting. All changes persist to `config.toml`.
 - **Customizable Action Ribbon** — Global and per-project clickable actions with an `i` info icon, `▸ General` / `▸ Project: <name>` scope picker, drag-reorder edit mode, icon-only buttons (`icon_only: true`), 1-line or 3-line TUI-art tiles, and `open_dialog` actions. Managed manually or over MCP with `toolbar_get`, `toolbar_upsert_button`, and `toolbar_remove_button`.
 - **MCP-programmable sidebars & custom dialogs** — Agents add text, lists, tables, key/value cards, progress bars, and clickable action buttons to either sidebar (`ui_add_widget`, `action_invoke`). They can also register modal dialogs (`ui_register_dialog`) with wrapped text, up to 8 fields and 8 action buttons using `{{field_id}}` substitution, then open them with `ui_open_dialog` or a toolbar/sidebar button. Dialog text inputs support paste and placeholders; long dialogs scroll to keep focus visible, and focused buttons show an action preview.
 - **Security model** — Custom dialogs are owned by the creating task/workspace; Read-only tasks cannot manage them, agents cannot edit/remove another agent's dialog, `permission_respond` is forbidden in dialog buttons, and `ui_open_dialog` is refused while another overlay is open or from background tabs. Critical commands (`sudo`, `git push`, production publish/deploy, home/root/system deletion, etc.) require explicit approval; dialog `run_command` actions show a confirmation modal instead of running silently. **Auto mode** auto-approves ordinary work while always asking for critical/out-of-scope operations. Always Allow rules persist only for safe in-bounds non-critical requests; `permission_policy = read_only` is enforced first and can never be bypassed.
@@ -22,6 +22,8 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 - **Remote SSH/SFTP** — Save named connections (`~/.konsol/remotes/<id>.json`), edit them from the sidebar or right-click, open interactive `ssh`/`sftp` tabs, and keep failed tabs readable with preserved titles. SFTP IPv6 hosts and optional `-i` identity files are supported.
 - **Projects & folder picker** — Recent projects with nested orchestrations, Project Overview screen, hide/delete controls that never touch workspace files, and a macOS-safe `$HOME` folder picker (arrow keys and `Enter` walk through folders, click `Choose` to take the open one, `+ New Folder`, hidden files).
 - **Terminal & clipboard** — `vt100` PTY emulation with scrollback, bracketed paste, wheel scrolling, synchronized-output frame coalescing, OSC 0/2 title sync, OSC 52 clipboard forwarding, and drag-to-select copy (native clipboard + OSC 52).
+- **Scrollbar** — The right border of shells, agents and chats is a scrollbar to click and drag. Programs that fill the screen scroll by themselves; they get `▲`, `▼` and a grip that turn the mouse wheel. They do not say where they are, so the place of the grip is an estimate. Hold it at the top to keep scrolling.
+- **Clipboard history** — The **Clipboard** button beside `+` (`Ctrl+B Y`) lists the last 50 copied texts; choosing one pastes it. It is only kept in memory and can be switched off in Settings.
 - **Files and pictures** — Drag files or pictures from the desktop onto a shell, an agent (Claude Code, OpenCode, …) or an ACP chat: shells get quoted paths, agents get attachments. `Ctrl+V` hands a copied picture to the agent in front. When Konsol runs over SSH, files and pictures of your own computer cannot be reached.
 - **Waiting agents** — A tab whose agent finished, failed or asks something gets a `!`; `Ctrl+B w` jumps to the next one. While the Konsol window is not focused you also get a desktop notification (a terminal notification over SSH).
 - **Search** — `Ctrl+B f` finds tabs, tasks, projects, commands and past Claude Code and Codex conversations, and continues them.
@@ -110,6 +112,7 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 | `Ctrl+Esc` / `Ctrl+Q` / `Ctrl+B q` | Quit confirmation |
 | `Ctrl+B` `1..9` / `n` / `p` | Switch tab / next / previous |
 | `Ctrl+B` `c` / `o` (or `a`) / `t` | New shell / agent picker / quick task wizard |
+| `Ctrl+B` `Y` | Clipboard history |
 | `Ctrl+B` `/` / `k` / `Ctrl+click` | Search this tab / list its links / open a link |
 | `Ctrl+B` `i` / `W` | Waiting prompts / clean up worktrees |
 | `Ctrl+B` `v` | Editor (`Ctrl+P` there opens a file) |
@@ -274,7 +277,7 @@ Built-in presets include `shell`, `claude`, `codex`, `opencode`, and `antigravit
 
 ### Agent features
 
-Each of these is on by default and has a switch in Settings under "Agents & worktrees":
+Each of these is on by default and has a switch in Settings:
 
 ```toml
 [features]
@@ -285,6 +288,10 @@ worktree_setup = true
 checkpoints = true
 restore_tabs = true
 schedules = true
+file_manager = true
+keep_terminals = true
+shell_tools = true
+clipboard_history = true
 ```
 
 A profile is a normal agent entry with a `base` and its own environment:

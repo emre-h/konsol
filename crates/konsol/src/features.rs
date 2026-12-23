@@ -1,5 +1,6 @@
 //! Convenience features the user can switch off in Settings. All default on.
 
+use konsol_ui::settings::Page;
 use serde::{Deserialize, Serialize};
 
 macro_rules! features {
@@ -69,9 +70,31 @@ features! {
     ShellTools shell_tools "Tools in shells"
         "claude, opencode, codex and agy typed in a shell know Konsol"
         "only agents that Konsol starts know it",
+    ClipboardHistory clipboard_history "Clipboard history"
+        "copied texts can be pasted again; forgotten at exit"
+        "copied texts are not remembered",
     Schedules schedules "Schedules"
         "run scheduled tasks while Konsol is open"
         "scheduled tasks are paused",
+}
+
+impl Feature {
+    /// Where Settings shows it.
+    pub fn page(self) -> Page {
+        match self {
+            Feature::ClipboardHistory => Page::Window,
+            Feature::Notifications
+            | Feature::KeepAwake
+            | Feature::Checkpoints
+            | Feature::Schedules => Page::Agents,
+            Feature::RestoreTabs | Feature::KeepTerminals | Feature::ShellTools => Page::Terminals,
+            Feature::EnvFiles | Feature::WorktreeSetup | Feature::FileManager => Page::Projects,
+        }
+    }
+
+    pub fn pages() -> Vec<Page> {
+        Self::ALL.iter().map(|f| f.page()).collect()
+    }
 }
 
 #[cfg(test)]

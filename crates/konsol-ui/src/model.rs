@@ -308,6 +308,8 @@ pub struct ToolbarView<'a> {
     pub edit_mode: bool,
     /// Show the far-right Usage button (Settings → Usage button, default ON).
     pub show_usage: bool,
+    /// Show the button that opens the clipboard history.
+    pub show_clipboard: bool,
 }
 
 /// One row in the Action Bar scope picker overlay (General or a project).
@@ -342,6 +344,8 @@ pub struct CenterModel<'a> {
     pub title: &'a str,
     pub program: &'a str,
     pub handle: Option<&'a TerminalHandle>,
+    /// For programs that scroll by themselves.
+    pub grip: Grip,
     pub transcript: Option<AcpTranscriptView<'a>>,
     pub orchestration: Option<OrchestrationView<'a>>,
     pub project: Option<ProjectView<'a>>,
@@ -409,6 +413,73 @@ pub struct ScrollArea {
     pub rect: ratatui::layout::Rect,
     pub top: usize,
     pub max_top: usize,
+}
+
+/// The grip of a program that scrolls by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Grip {
+    /// Its first row while it is held.
+    pub held: Option<u16>,
+    /// Part of the way from the end (0) to the start (1).
+    pub up: f32,
+}
+
+impl Grip {
+    /// Rows it covers between the arrows of `bar`.
+    pub fn rows(&self, bar: ratatui::layout::Rect) -> std::ops::Range<u16> {
+        let len = 3.min(bar.height.saturating_sub(2));
+        let first = bar.y + 1;
+        let last = (bar.bottom() - 1).saturating_sub(len).max(first);
+        let way = f32::from(last - first);
+        let mut start = last - (way * self.up.clamp(0.0, 1.0)).round() as u16;
+        if self.up > 0.0 && last > first {
+            start = start.min(last - 1);
+        }
+        let start = self.held.unwrap_or(start).clamp(first, last);
+        start..start + len
+    }
+
+    /// Part of the way at which the grip starts in row `start`.
+    pub fn part_at(bar: ratatui::layout::Rect, start: u16) -> f32 {
+        let end = Grip::default().rows(bar).start;
+        let way = end - (bar.y + 1);
+        if way == 0 {
+            return 0.0;
+        }
+        f32::from(end.saturating_sub(start).min(way)) / f32::from(way)
+    }
+}
+
+impl ScrollArea {
+    /// First row and height of the scrollbar's handle within `rect`.
+    pub fn handle(&self) -> Option<(u16, u16)> {
+        let height = usize::from(self.rect.height);
+        if self.max_top == 0 || height < 2 {
+            return None;
+        }
+        // Two rows are easier to take than one.
+        let least = if height >= 6 { 2 } else { 1 };
+        let len = (height * height / (height + self.max_top)).clamp(least, height - 1);
+        let free = height - len;
+        let mut start = (self.top * free + self.max_top / 2) / self.max_top;
+        // Only touch an end when there is nothing more in that direction.
+        if self.top > 0 && free > 1 {
+            start = start.max(1);
+        }
+        if self.top < self.max_top && free > 1 {
+            start = start.min(free - 1);
+        }
+        Some((start.min(free) as u16, len as u16))
+    }
+
+    /// Content row to show at the top when the handle is moved to `start`.
+    pub fn top_at(&self, start: u16) -> usize {
+        let Some((_, len)) = self.handle() else {
+            return self.top;
+        };
+        let free = usize::from(self.rect.height - len);
+        (usize::from(start).min(free) * self.max_top + free / 2) / free
+    }
 }
 
 impl TextSelection {
@@ -561,28 +632,7 @@ pub enum OverlayModel<'a> {
         selected: usize,
         items: Vec<PluginItem<'a>>,
     },
-    Settings {
-        version: &'a str,
-        config_path: &'a str,
-        accent: &'a str,
-        nav_color: &'a str,
-        bg_color: &'a str,
-        mcp_enabled: bool,
-        mcp_host: &'a str,
-        mcp_port_input: &'a str,
-        mcp_port_cursor: usize,
-        editing_port: bool,
-        mcp_active_url: Option<&'a str>,
-        auto_mode: bool,
-        show_system_stats: bool,
-        show_usage_button: bool,
-        /// On/off settings shown below the plugins row: label, state, text.
-        switches: Vec<(&'static str, bool, &'static str)>,
-        selected: usize,
-        plugins_installed: usize,
-        plugins_total: usize,
-        error: Option<&'a str>,
-    },
+    Settings(Box<crate::settings::SettingsView<'a>>),
     FolderPicker {
         current_dir: &'a str,
         entries: Vec<FolderEntryView<'a>>,
@@ -783,6 +833,10 @@ pub struct UiHits {
     pub center_inner: Option<Rect>,
     pub center_lines: Vec<String>,
     pub center_scroll: Option<ScrollArea>,
+    /// Scrollbar at the right edge of the center pane.
+    pub scroll_bar: Option<Rect>,
+    /// In its place for programs that scroll by themselves: up and down.
+    pub scroll_arrows: Option<Rect>,
     pub right_rect: Option<Rect>,
     /// Every clickable line in each panel: (absolute line index, action id).
     pub action_positions: [Vec<(u16, String)>; 2],

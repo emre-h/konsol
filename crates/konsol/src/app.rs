@@ -22,6 +22,7 @@ use konsol_core::{
 };
 use konsol_term::{SpawnRequest, TerminalEvent, TerminalHandle, encode};
 use konsol_ui::Theme;
+use konsol_ui::settings::{self, Row};
 
 use crate::color_picker::ColorTarget;
 use konsol_ui::model::{
@@ -122,6 +123,7 @@ pub struct TerminalSlot {
     pub acp_input_cursor: usize,
     /// Files entered into the prompt: how it names them, and their paths.
     pub acp_files: Vec<(String, PathBuf)>,
+    pub(crate) wheel: crate::wheel::Wheel,
     pub acp_session_id: Option<String>,
     pub task_id: Option<String>,
 }
@@ -248,6 +250,20 @@ pub enum DeleteTarget {
     Orchestration(String),
     LegacyTask(String),
     Project(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BarDrag {
+    /// Row of the scrollbar's handle where it was taken.
+    Handle(u16),
+    /// The grip for programs that scroll by themselves: the row of the mouse
+    /// and where the grip was taken.
+    Wheel {
+        row: u16,
+        taken: u16,
+        /// Turns of the wheel that the whole way stands for.
+        whole: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +602,7 @@ enum OverlayAction {
     InstallPlugin(usize),
     RefreshPlugins,
     OpenPluginsFromSettings,
+    TerminalColors,
     ApplyAccent(String),
     Color(ColorTarget),
     AskThemeReset,
@@ -776,6 +793,10 @@ pub struct App {
     pub left_collapsed: bool,
     /// Active mouse drag resizing the left menu: (start column, start width).
     pub resizing_left: Option<(u16, u16)>,
+    /// The scrollbar is being dragged.
+    pub(crate) bar_drag: Option<BarDrag>,
+    pub(crate) turns: crate::wheel::Turns,
+    pub(crate) copied: Vec<crate::copied::Copied>,
     pub prefix: bool,
     pub overlay: Option<Overlay>,
     pub overlay_scroll: u16,
@@ -958,6 +979,9 @@ impl App {
             toolbar_scope_project: None,
             left_collapsed: false,
             resizing_left: None,
+            bar_drag: None,
+            turns: Default::default(),
+            copied: Vec::new(),
             prefix: false,
             overlay: None,
             overlay_scroll: 0,
@@ -2305,6 +2329,7 @@ impl App {
                 acp_input: String::new(),
                 acp_input_cursor: 0,
                 acp_files: Vec::new(),
+                wheel: Default::default(),
                 acp_session_id: launch.resume_session_id.clone(),
                 task_id: task_id.clone(),
             },
@@ -4881,6 +4906,7 @@ impl App {
 
     pub fn on_tick(&mut self) -> bool {
         self.tick_run_shells();
+        self.settle_wheel();
         let now = Instant::now();
         if matches!(self.overlay, Some(Overlay::Usage))
             && !self.usage_loading
@@ -5841,6 +5867,7 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
+        self.remember_copied(trimmed);
         #[cfg(not(test))]
         let native_ok = {
             let ok = crate::clipboard::copy_to_system_clipboard(trimmed);
@@ -5991,6 +6018,12 @@ impl App {
     /// Rows to scroll per step while a selection is dragged past the top
     /// (negative) or bottom edge of the pane; faster further away.
     pub fn autoscroll_step(&self) -> i32 {
+        if self.wheel_turning() && self.hits.scroll_arrows.is_some() {
+            return 1;
+        }
+        if self.bar_drag.is_some() {
+            return self.held_grip();
+        }
         if self.editor_in_front() && self.overlay.is_none() {
             return self.editor_autoscroll();
         }
@@ -6017,6 +6050,9 @@ impl App {
 
     pub fn autoscroll_selection(&mut self) {
         let step = self.autoscroll_step();
+        if self.wheel_turning() || self.bar_drag.is_some() {
+            return self.make_turns(self.held_grip());
+        }
         if self.editor_in_front() {
             return self.editor_scroll(step);
         }
@@ -6268,7 +6304,7 @@ impl App {
         }
     }
 
-    fn embedded_input_has_focus(&self) -> bool {
+    pub(crate) fn embedded_input_has_focus(&self) -> bool {
         if self.overlay.is_some() {
             return true;
         }
@@ -6331,6 +6367,11 @@ impl App {
         if tab.scrollback > 0 {
             tab.scrollback = 0;
             handle.set_scrollback(0);
+        }
+        if key.code == KeyCode::Enter {
+            // Agents show the end when something is sent.
+            tab.terminal.wheel = Default::default();
+            self.turns = Default::default();
         }
         let app_cursor = handle.with_screen(|s| s.application_cursor());
         let bytes = encode::encode_key_with_mode(&key, app_cursor);
@@ -7589,17 +7630,8 @@ impl App {
                 editing_port,
                 error,
             } => {
-                let preset_count = ThemeAccentPreset::ALL.len();
-                let hex_idx = preset_count;
-                let nav_idx = preset_count + 1;
-                let bg_idx = preset_count + 2;
-                let reset_idx = preset_count + 3;
-                let auto_idx = preset_count + 4;
-                let system_idx = preset_count + 5;
-                let usage_idx = preset_count + 6;
-                let mcp_toggle_idx = preset_count + 7;
-                let mcp_port_idx = preset_count + 8;
-                let plugins_idx = preset_count + 9;
+                let pages = Feature::pages();
+                let is = |row: Row| *selected == row as usize;
                 if *editing_port {
                     match key.code {
                         KeyCode::Esc => {
@@ -7638,68 +7670,50 @@ impl App {
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('q') => keep_open = false,
                         KeyCode::Up | KeyCode::Char('k') => {
-                            *selected = selected.saturating_sub(1);
+                            *selected = settings::neighbor(*selected, -1, &pages);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if *selected < plugins_idx + Feature::ALL.len() {
-                                *selected += 1;
-                            }
+                            *selected = settings::neighbor(*selected, 1, &pages);
                         }
-                        KeyCode::Char(' ')
-                            if *selected == auto_idx
-                                || *selected == system_idx
-                                || *selected == usage_idx
-                                || *selected == mcp_toggle_idx =>
-                        {
+                        KeyCode::Left | KeyCode::BackTab | KeyCode::PageUp => {
+                            *selected = settings::neighbor_page(*selected, -1, &pages);
+                        }
+                        KeyCode::Right | KeyCode::Tab | KeyCode::PageDown => {
+                            *selected = settings::neighbor_page(*selected, 1, &pages);
+                        }
+                        KeyCode::Char(' ') | KeyCode::Enter => {
                             *error = None;
-                            action = Some(if *selected == auto_idx {
-                                OverlayAction::ToggleAutoMode
-                            } else if *selected == system_idx {
-                                OverlayAction::ToggleSystemStats
-                            } else if *selected == usage_idx {
-                                OverlayAction::ToggleUsageButton
-                            } else {
-                                OverlayAction::ToggleMcpServer
-                            });
-                        }
-                        KeyCode::Char(' ') | KeyCode::Enter if *selected > plugins_idx => {
-                            *error = None;
-                            if let Some(f) = Feature::ALL.get(*selected - plugins_idx - 1) {
-                                action = Some(OverlayAction::ToggleFeature(*f));
-                            }
-                        }
-                        KeyCode::Enter => {
-                            if *selected < preset_count {
-                                let preset = ThemeAccentPreset::ALL[*selected];
-                                *error = None;
-                                action =
-                                    Some(OverlayAction::ApplyAccent(preset.as_str().to_string()));
-                            } else if *selected == hex_idx {
+                            let feature = selected
+                                .checked_sub(settings::SWITCHES)
+                                .and_then(|i| Feature::ALL.get(i));
+                            if let Some(preset) = ThemeAccentPreset::ALL.get(*selected) {
+                                let name = preset.as_str().to_string();
+                                action = Some(OverlayAction::ApplyAccent(name));
+                            } else if let Some(feature) = feature {
+                                action = Some(OverlayAction::ToggleFeature(*feature));
+                            } else if is(Row::Accent) {
                                 action = Some(OverlayAction::Color(ColorTarget::Accent));
-                            } else if *selected == nav_idx {
+                            } else if is(Row::Navigation) {
                                 action = Some(OverlayAction::Color(ColorTarget::Navigation));
-                            } else if *selected == bg_idx {
+                            } else if is(Row::Background) {
                                 action = Some(OverlayAction::Color(ColorTarget::Background));
-                            } else if *selected == reset_idx {
+                            } else if is(Row::ResetTheme) {
                                 action = Some(OverlayAction::AskThemeReset);
-                            } else if *selected == auto_idx {
-                                *error = None;
+                            } else if is(Row::AutoMode) {
                                 action = Some(OverlayAction::ToggleAutoMode);
-                            } else if *selected == system_idx {
-                                *error = None;
+                            } else if is(Row::SystemStats) {
                                 action = Some(OverlayAction::ToggleSystemStats);
-                            } else if *selected == usage_idx {
-                                *error = None;
+                            } else if is(Row::UsageButton) {
                                 action = Some(OverlayAction::ToggleUsageButton);
-                            } else if *selected == mcp_toggle_idx {
-                                *error = None;
+                            } else if is(Row::Server) {
                                 action = Some(OverlayAction::ToggleMcpServer);
-                            } else if *selected == mcp_port_idx {
+                            } else if is(Row::Port) {
                                 *editing_port = true;
                                 *mcp_port_cursor = mcp_port_input.chars().count();
-                                *error = None;
-                            } else {
+                            } else if is(Row::Plugins) {
                                 action = Some(OverlayAction::OpenPluginsFromSettings);
+                            } else {
+                                action = Some(OverlayAction::TerminalColors);
                             }
                         }
                         _ => {}
@@ -8620,6 +8634,9 @@ impl App {
                 self.refresh_plugins();
                 self.toast("Refreshed ACP adapter availability", Tone::Info);
             }
+            Some(OverlayAction::TerminalColors) => {
+                self.run_action(crate::extras::Action::ColorDepths);
+            }
             Some(OverlayAction::OpenPluginsFromSettings) => {
                 self.open_plugins();
             }
@@ -8652,7 +8669,7 @@ impl App {
                 let next = !self.cfg.auto_mode;
                 self.apply_auto_mode(next);
                 if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
-                    *selected = ThemeAccentPreset::ALL.len() + 4;
+                    *selected = Row::AutoMode as usize;
                 }
             }
             Some(OverlayAction::ToggleSystemStats) => {
@@ -8793,6 +8810,7 @@ impl App {
                     self.open_plugins();
                 }
                 'p' => self.select_relative(-1),
+                'y' if c == 'Y' => self.open_copied(),
                 'y' => self.copy_selection_or_visible(),
                 ',' => self.open_settings(),
                 'z' => self.zoom = !self.zoom,
@@ -8996,9 +9014,134 @@ impl App {
         )
     }
 
+    /// Handles the mouse on the scrollbar; false if it is not about that.
+    fn scroll_bar_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let pos = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.bar_drag = None;
+                if self.hits.scroll_bar.is_some_and(|r| r.contains(pos)) {
+                    let Some(area) = self.hits.center_scroll else {
+                        return false;
+                    };
+                    let Some((start, len)) = area.handle() else {
+                        return false;
+                    };
+                    let row = pos.y - area.rect.y;
+                    let on_handle = (start..start + len).contains(&row);
+                    // Next to the handle, it jumps there first.
+                    let taken = if on_handle { row - start } else { len / 2 };
+                    self.bar_drag = Some(BarDrag::Handle(taken));
+                    if !on_handle {
+                        self.drag_scroll_bar(pos.y);
+                    }
+                } else if let Some(bar) = self.hits.scroll_arrows.filter(|r| r.contains(pos)) {
+                    let Some(wheel) = self.tabs.get(self.active).map(|t| &t.terminal.wheel) else {
+                        return false;
+                    };
+                    let grip = konsol_ui::Grip {
+                        held: None,
+                        up: wheel.part(),
+                    };
+                    let (grip, whole) = (grip.rows(bar), wheel.whole());
+                    if grip.contains(&pos.y) {
+                        self.bar_drag = Some(BarDrag::Wheel {
+                            row: pos.y,
+                            taken: pos.y - grip.start,
+                            whole,
+                        });
+                    } else {
+                        self.turn_wheel(if pos.y < grip.start { -3 } else { 3 });
+                    }
+                } else {
+                    return false;
+                }
+                self.focus = Focus::Center;
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.bar_drag.is_some() => {
+                self.drag_scroll_bar(pos.y);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.bar_drag.take().is_some(),
+            _ => false,
+        }
+    }
+
+    fn drag_scroll_bar(&mut self, y: u16) {
+        match self.bar_drag {
+            Some(BarDrag::Handle(taken)) => {
+                let Some(area) = self.hits.center_scroll else {
+                    return;
+                };
+                let start = y.saturating_sub(area.rect.y).saturating_sub(taken);
+                // The row the handle is on already stands for many rows.
+                if area.handle().is_some_and(|(now, _)| now == start) {
+                    return;
+                }
+                let rows = area.top_at(start) as i64 - area.top as i64;
+                if self.scroll_center(rows as i32) {
+                    self.selection_follows_bottom = false;
+                    self.needs_draw = true;
+                }
+            }
+            Some(BarDrag::Wheel {
+                row, taken, whole, ..
+            }) => {
+                let Some(bar) = self.hits.scroll_arrows.filter(|_| y != row) else {
+                    return;
+                };
+                self.bar_drag = Some(BarDrag::Wheel {
+                    row: y,
+                    taken,
+                    whole,
+                });
+                let part = konsol_ui::Grip::part_at(bar, y.saturating_sub(taken));
+                self.turn_wheel_to(part, whole);
+                self.needs_draw = true;
+            }
+            None => {}
+        }
+    }
+
+    /// Up while the grip is held at the start of its way.
+    fn held_grip(&self) -> i32 {
+        let (Some(BarDrag::Wheel { row, taken, .. }), Some(bar)) =
+            (self.bar_drag, self.hits.scroll_arrows)
+        else {
+            return 0;
+        };
+        let start = row.saturating_sub(taken);
+        let end = konsol_ui::Grip::default().rows(bar).start;
+        if start <= bar.y + 1 && start < end {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Turn the mouse wheel once over the program in front.
+    pub(crate) fn wheel_event(&mut self, up: bool) {
+        let Some(inner) = self.hits.center_inner else {
+            return;
+        };
+        let event = MouseEvent {
+            kind: if up {
+                MouseEventKind::ScrollUp
+            } else {
+                MouseEventKind::ScrollDown
+            },
+            column: inner.x + inner.width / 2,
+            row: inner.y + inner.height / 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        self.mouse_scroll(event, up);
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         let pos = Position::new(mouse.column, mouse.row);
         if self.overlay.is_some() {
+            self.bar_drag = None;
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => self.handle_overlay_click(pos),
                 MouseEventKind::ScrollUp => self.handle_overlay_scroll(true),
@@ -9066,7 +9209,7 @@ impl App {
             }
             return;
         }
-        if self.editor_mouse(mouse) {
+        if self.scroll_bar_mouse(mouse) || self.editor_mouse(mouse) {
             return;
         }
         match mouse.kind {
@@ -9212,6 +9355,8 @@ impl App {
                     let tok = tok.clone();
                     if tok == "@tb:usage" {
                         self.open_usage_dialog();
+                    } else if tok == "@tb:clipboard" {
+                        self.open_copied();
                     } else if tok == "@tb:info" {
                         self.overlay = Some(Overlay::ToolbarInfo);
                     } else if tok == "@tb:context" {
@@ -9433,12 +9578,8 @@ impl App {
                 editing_port,
                 ..
             } if !*editing_port => {
-                let max_idx = ThemeAccentPreset::ALL.len() + 9 + Feature::ALL.len();
-                if up {
-                    *selected = selected.saturating_sub(1);
-                } else {
-                    *selected = (*selected + 1).min(max_idx);
-                }
+                let step = if up { -1 } else { 1 };
+                *selected = settings::neighbor(*selected, step, &Feature::pages());
             }
             Overlay::FolderPicker {
                 entries,
@@ -9820,7 +9961,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 5;
+                *selected = Row::SystemStats as usize;
                 *editing_port = false;
                 *error = None;
             }
@@ -9833,7 +9974,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 6;
+                *selected = Row::UsageButton as usize;
                 *editing_port = false;
                 *error = None;
             }
@@ -9848,7 +9989,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 7;
+                *selected = Row::Server as usize;
                 *editing_port = false;
                 *error = None;
             }
@@ -9866,7 +10007,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 4;
+                *selected = Row::AutoMode as usize;
                 *editing_port = false;
                 *error = None;
             }
@@ -9881,7 +10022,7 @@ impl App {
                 ..
             }) = self.overlay.as_mut()
             {
-                *selected = ThemeAccentPreset::ALL.len() + 8;
+                *selected = Row::Port as usize;
                 *editing_port = true;
                 *mcp_port_cursor = mcp_port_input.chars().count();
                 *error = None;
@@ -9892,9 +10033,29 @@ impl App {
             .and_then(|i| Some((i, *Feature::ALL.get(i)?)))
         {
             if let Some(Overlay::Settings { selected, .. }) = self.overlay.as_mut() {
-                *selected = ThemeAccentPreset::ALL.len() + 10 + i;
+                *selected = settings::SWITCHES + i;
             }
             self.toggle_feature(feature);
+        } else if let Some(page) = token
+            .strip_prefix("@settings:page:")
+            .and_then(|s| settings::Page::ALL.get(s.parse::<usize>().ok()?))
+        {
+            let port = self.cfg.mcp.port.to_string();
+            if let Some(Overlay::Settings {
+                selected,
+                editing_port,
+                mcp_port_input,
+                error,
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *selected = settings::rows(*page, &Feature::pages())[0];
+                *editing_port = false;
+                *mcp_port_input = port;
+                *error = None;
+            }
+        } else if token == "@settings:terminal-colors" {
+            self.run_action(crate::extras::Action::ColorDepths);
         } else if token == "@settings:plugins" {
             self.open_plugins();
         } else if token == "@fp:path" {
@@ -10184,6 +10345,9 @@ impl App {
             if self.active_orchestration.is_some() || self.active_project.is_some() {
                 self.scroll_center(rows);
                 return;
+            }
+            if self.tab_in_front() {
+                self.count_wheel(up);
             }
             if self.forward_mouse_to_pty(mouse) {
                 return;
@@ -10746,6 +10910,7 @@ impl App {
                 title: &editor_title,
                 program: "Editor",
                 handle: None,
+                grip: Default::default(),
                 transcript: None,
                 orchestration: None,
                 project: None,
@@ -10770,6 +10935,7 @@ impl App {
                 title,
                 program: "Orchestration",
                 handle: None,
+                grip: Default::default(),
                 transcript: None,
                 orchestration: Some(orch),
                 project: None,
@@ -10791,6 +10957,7 @@ impl App {
                 title,
                 program: "Project",
                 handle: None,
+                grip: Default::default(),
                 transcript: None,
                 orchestration: None,
                 project: Some(proj),
@@ -10891,6 +11058,15 @@ impl App {
                     title: &tab.title,
                     program: &tab.terminal.program_label,
                     handle: tab.terminal.handle.as_ref(),
+                    grip: konsol_ui::Grip {
+                        held: match self.bar_drag {
+                            Some(BarDrag::Wheel { row, taken, .. }) => {
+                                Some(row.saturating_sub(taken))
+                            }
+                            _ => None,
+                        },
+                        up: tab.terminal.wheel.part(),
+                    },
                     transcript,
                     orchestration: None,
                     project: None,
@@ -11369,12 +11545,13 @@ impl App {
                 mcp_port_cursor,
                 editing_port,
                 error,
-            }) => Some(OverlayModel::Settings {
+            }) => Some(OverlayModel::Settings(Box::new(settings::SettingsView {
                 version: env!("CARGO_PKG_VERSION"),
                 config_path: settings_cfg_path_owned.as_str(),
                 accent: self.cfg.ui.accent.as_str(),
                 nav_color: self.cfg.ui.nav_color.as_str(),
                 bg_color: self.cfg.ui.bg_color.as_str(),
+                terminal_colors: self.cfg.ui.colors.as_str(),
                 mcp_enabled: self.cfg.mcp.enabled,
                 mcp_host: self.cfg.mcp.host.as_str(),
                 mcp_port_input: mcp_port_input.as_str(),
@@ -11386,16 +11563,18 @@ impl App {
                 show_usage_button: self.cfg.ui.show_usage_button,
                 switches: Feature::ALL
                     .iter()
-                    .map(|f| {
-                        let on = self.cfg.features.get(*f);
-                        (f.label(), on, f.describe(on))
+                    .map(|f| settings::Switch {
+                        label: f.label(),
+                        page: f.page(),
+                        on: self.cfg.features.get(*f),
+                        text: [f.describe(true), f.describe(false)],
                     })
                     .collect(),
                 selected: *selected,
                 plugins_installed,
                 plugins_total,
                 error: error.as_deref(),
-            }),
+            }))),
             Some(Overlay::FolderPicker {
                 entries,
                 selected,
@@ -11731,7 +11910,7 @@ impl App {
                     "↑↓ choose adapter · Enter / click Install · r refresh · Esc close"
                 }
                 Some(Overlay::Settings { .. }) => {
-                    "↑↓ choose · Enter/Space toggle or apply · Esc close"
+                    "↑↓ choose · ←→ or Tab other page · Enter/Space change · Esc close"
                 }
                 Some(Overlay::FolderPicker { .. }) => {
                     "↑↓ select · Enter/→ open · ← back · click Choose (or c) · n New Folder · Esc"

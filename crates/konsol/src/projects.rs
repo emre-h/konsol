@@ -1018,6 +1018,7 @@ impl App {
             multiline,
             edit_mode: self.toolbar_edit_mode,
             show_usage: self.cfg.ui.show_usage_button,
+            show_clipboard: self.cfg.features.clipboard_history,
         }
     }
 

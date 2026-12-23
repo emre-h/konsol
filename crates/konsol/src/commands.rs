@@ -8670,6 +8670,7 @@ time.sleep(2)
         assert_eq!(h.app.theme.border_focus, Color::Rgb(0xFF, 0x55, 0x00));
 
         // Edit MCP server port in Settings -> queues live server restart with new port.
+        choose_setting(&mut h, konsol_ui::settings::Row::Port as usize);
         h.app.draw(&mut terminal).unwrap();
         let port_rect = h
             .app
@@ -8717,6 +8718,7 @@ time.sleep(2)
         assert_eq!(h.app.mcp_url.as_deref(), Some("http://127.0.0.1:8901/mcp"));
 
         // Toggle MCP server off in Settings -> queues stop request.
+        choose_setting(&mut h, konsol_ui::settings::Row::Server as usize);
         h.app.draw(&mut terminal).unwrap();
         let toggle_rect = h
             .app
@@ -8739,6 +8741,7 @@ time.sleep(2)
         );
 
         // Clicking ACP Plugins inside Settings opens Overlay::Plugins.
+        choose_setting(&mut h, konsol_ui::settings::Row::Plugins as usize);
         h.app.draw(&mut terminal).unwrap();
         let plug_rect = h
             .app
@@ -11146,6 +11149,7 @@ for line in sys.stdin:
         assert!(h.app.cfg.auto_mode, "Auto mode defaults to ON");
         let mut terminal = Terminal::new(TestBackend::new(130, 34)).unwrap();
         h.app.open_settings();
+        choose_setting(&mut h, konsol_ui::settings::Row::AutoMode as usize);
         h.app.draw(&mut terminal).unwrap();
         let row = h
             .app
@@ -11162,6 +11166,7 @@ for line in sys.stdin:
             modifiers: KeyModifiers::NONE,
         }));
         assert!(!h.app.cfg.auto_mode, "clicking Auto mode toggles it OFF");
+        choose_setting(&mut h, konsol_ui::settings::Row::AutoMode as usize);
         h.app.draw(&mut terminal).unwrap();
         let row = h
             .app
@@ -13359,6 +13364,7 @@ for line in sys.stdin:
 
         // Settings exposes the default-ON system stats row and toggles it.
         h.app.open_settings();
+        choose_setting(&mut h, konsol_ui::settings::Row::SystemStats as usize);
         h.app.draw(&mut terminal).unwrap();
         let row = h
             .app
@@ -14095,6 +14101,7 @@ for line in sys.stdin:
         if let Some(Overlay::Settings { selected, .. }) = h.app.overlay.as_mut() {
             *selected = konsol_core::ThemeAccentPreset::ALL.len() + 9;
         }
+        choose_setting(&mut h, konsol_ui::settings::Row::Plugins as usize);
         h.app.draw(&mut terminal).unwrap();
         let text: String = {
             let buf = terminal.backend().buffer();
@@ -14752,6 +14759,7 @@ for line in sys.stdin:
         let mut h = harness_with(fast_cfg(), tmp.path().to_path_buf());
         let mut terminal = Terminal::new(TestBackend::new(130, 36)).unwrap();
         h.app.open_settings();
+        choose_setting(&mut h, konsol_ui::settings::Row::UsageButton as usize);
         h.app.draw(&mut terminal).unwrap();
         let row = h
             .app
@@ -14784,6 +14792,7 @@ for line in sys.stdin:
         );
         // Toggle it back on and confirm the far-right Usage button returns.
         h.app.open_settings();
+        choose_setting(&mut h, konsol_ui::settings::Row::UsageButton as usize);
         h.app.draw(&mut terminal).unwrap();
         let row = h
             .app
@@ -17505,32 +17514,85 @@ time.sleep(5)
     }
 
     #[test]
-    fn settings_switch_features_by_key_and_click() {
+    fn settings_have_pages_that_keys_and_clicks_reach() {
         use crate::features::Feature;
-        use konsol_core::ThemeAccentPreset;
+        use crossterm::event::KeyCode;
+        use konsol_ui::settings::{Page, SWITCHES, neighbor, page_of, rows};
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         let mut h = harness();
-        h.app.open_settings();
-        for _ in 0..ThemeAccentPreset::ALL.len() + 40 {
-            press(&mut h.app, crossterm::event::KeyCode::Down);
-        }
-        press(&mut h.app, crossterm::event::KeyCode::Char(' '));
-        assert!(!h.app.cfg.features.get(*Feature::ALL.last().unwrap()));
-        let backend = ratatui::backend::TestBackend::new(120, 50);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        h.app.draw(&mut terminal).unwrap();
-        let hit = |i: usize| {
-            let token = format!("@settings:feature:{i}");
-            let hits = &h.app.hits.overlay_hits;
-            let hit = hits.iter().find(|(_, t)| *t == token);
-            hit.unwrap_or_else(|| panic!("{token} not in {hits:?}")).0
+        let pages = Feature::pages();
+        // Every setting is on one page.
+        let mut all: Vec<usize> = Page::ALL.iter().flat_map(|p| rows(*p, &pages)).collect();
+        let order = all.clone();
+        all.sort();
+        assert_eq!(all, (0..=SWITCHES + Feature::ALL.len()).collect::<Vec<_>>());
+        let chosen = |h: &Harness| match &h.app.overlay {
+            Some(Overlay::Settings { selected, .. }) => *selected,
+            other => panic!("{other:?}"),
         };
-        let rect = hit(1);
-        let row: String = (rect.x..rect.right())
-            .map(|x| terminal.backend().buffer()[(x, rect.y)].symbol())
-            .collect();
-        assert!(row.contains(Feature::ALL[1].label()), "{row}");
+        h.app.open_settings();
+        for _ in 0..60 {
+            press(&mut h.app, KeyCode::Down);
+        }
+        assert_eq!(chosen(&h), *order.last().unwrap());
+        for _ in 0..60 {
+            press(&mut h.app, KeyCode::Up);
+        }
+        assert_eq!(chosen(&h), 0);
+        press(&mut h.app, KeyCode::Tab);
+        assert_eq!(page_of(chosen(&h), &pages), Page::Window);
+        press(&mut h.app, KeyCode::Left);
+        press(&mut h.app, KeyCode::Left);
+        assert_eq!(page_of(chosen(&h), &pages), Page::Server);
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let text = |t: &ratatui::Terminal<ratatui::backend::TestBackend>,
+                    r: ratatui::layout::Rect| {
+            (r.x..r.right())
+                .map(|x| t.backend().buffer()[(x, r.y)].symbol())
+                .collect::<String>()
+        };
+        let mut heights = Vec::new();
+        for (p, page) in Page::ALL.iter().enumerate() {
+            h.app.draw(&mut terminal).unwrap();
+            let hits = h.app.hits.overlay_hits.clone();
+            let find = |token: String| hits.iter().find(|(_, t)| *t == token).unwrap().0;
+            let r = find(format!("@settings:page:{p}"));
+            click(&mut h, r.x + 1, r.y);
+            assert_eq!(page_of(chosen(&h), &pages), *page);
+            h.app.draw(&mut terminal).unwrap();
+            let screen = terminal.backend().buffer().clone();
+            heights.push((0..24).filter(|y| screen[(0, *y)].symbol() == "╰").count());
+            let hits = h.app.hits.overlay_hits.clone();
+            assert_eq!(hits.len(), Page::ALL.len() + rows(*page, &pages).len());
+            for (i, f) in Feature::ALL
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.page() == *page)
+            {
+                let token = format!("@settings:feature:{i}");
+                let r = hits.iter().find(|(_, t)| *t == token).unwrap().0;
+                let row = text(&terminal, r);
+                assert!(row.contains(f.label()) && row.contains("● On"), "{row}");
+                click(&mut h, r.x + 4, r.y);
+                assert!(!h.app.cfg.features.get(*f));
+                h.app.draw(&mut terminal).unwrap();
+                assert!(text(&terminal, r).contains("○ Off"));
+                press(&mut h.app, KeyCode::Char(' '));
+                assert!(h.app.cfg.features.get(*f));
+                h.app.draw(&mut terminal).unwrap();
+                // Both meanings are explained in full.
+                let all: String = (0..24)
+                    .map(|y| text(&terminal, ratatui::layout::Rect::new(0, y, 80, 1)))
+                    .collect();
+                assert!(all.contains(f.describe(true)), "{all}");
+                assert!(all.contains(f.describe(false)), "{all}");
+            }
+        }
+        assert_eq!(neighbor(0, -1, &pages), 0);
+        assert!(heights.windows(2).all(|w| w[0] == w[1]));
     }
 
     fn list_titles(h: &Harness) -> Vec<String> {
@@ -18566,6 +18628,14 @@ esac"#,
         }
     }
 
+    /// Choose a setting, which also opens its page.
+    fn choose_setting(h: &mut Harness, row: usize) {
+        match h.app.overlay.as_mut() {
+            Some(Overlay::Settings { selected, .. }) => *selected = row,
+            other => panic!("settings are not open: {other:?}"),
+        }
+    }
+
     fn mouse(h: &mut Harness, kind: crossterm::event::MouseEventKind, x: u16, y: u16) {
         h.app.handle_event(crossterm::event::Event::Mouse(
             crossterm::event::MouseEvent {
@@ -18852,6 +18922,178 @@ esac"#,
                 .contains("^[[200~plain 'text^[[201~"))
             .await
         );
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn the_scrollbar_moves_a_shell_through_its_history() {
+        use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut h = harness();
+        let mut screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        h.app.draw(&mut screen).unwrap();
+        assert!(h.app.hits.scroll_bar.is_none(), "nothing to scroll yet");
+        let tab = h.app.active;
+        h.app.write_terminal(tab, "seq 1 400", true).unwrap();
+        let handle = h.app.tabs[tab].terminal.handle.clone().unwrap();
+        assert!(run_until(&mut h, 5000, |_| handle.scrollback_len() > 370).await);
+        h.app.draw(&mut screen).unwrap();
+        let bar = h.app.hits.scroll_bar.unwrap();
+        let area = h.app.hits.center_scroll.unwrap();
+        let (start, len) = area.handle().unwrap();
+        assert_eq!(start + len, bar.height, "at the end");
+        let cell =
+            |s: &Terminal<TestBackend>, y| s.backend().buffer()[(bar.x, y)].symbol().to_string();
+        assert_eq!(cell(&screen, bar.bottom() - 1), "█");
+        assert_eq!(cell(&screen, bar.y), "│");
+
+        // Taking the handle does not move it; the first row is the start.
+        mouse(&mut h, Down(Left), bar.x, bar.bottom() - 1);
+        assert_eq!(handle.scrollback(), 0);
+        mouse(&mut h, Drag(Left), bar.x - 9, bar.y);
+        assert_eq!(handle.scrollback(), area.max_top);
+        h.app.draw(&mut screen).unwrap();
+        assert_eq!(cell(&screen, bar.y), "█");
+        assert!(h.app.selection.is_none());
+        mouse(&mut h, Drag(Left), bar.x, bar.bottom() + 5);
+        mouse(&mut h, Up(Left), bar.x, bar.bottom() + 5);
+        assert_eq!((handle.scrollback(), h.app.tabs[tab].scrollback), (0, 0));
+        // A click elsewhere on the bar jumps there.
+        click(&mut h, bar.x, bar.y + bar.height / 2);
+        let middle = handle.scrollback() as i64 - area.max_top as i64 / 2;
+        assert!(middle.abs() < 40, "{middle}");
+        // Any position leads back to itself.
+        for top in 0..=area.max_top {
+            let at = konsol_ui::ScrollArea { top, ..area };
+            let (start, _) = at.handle().unwrap();
+            let again = konsol_ui::ScrollArea {
+                top: at.top_at(start),
+                ..area
+            };
+            assert_eq!(again.handle().unwrap().0, start);
+            assert_eq!(start == 0, top == 0);
+        }
+
+        // A program that scrolls by itself gets the wheel.
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("scroll.sh");
+        let text = r#"stty -icanon -echo; printf '\033[?1049h\033[?1000h\033[?1006h'
+up=0; down=0; s=
+while IFS= read -rsn1 c; do
+    s=$s$c; [ "$c" = M ] || continue
+    case $s in *'<64;'*) up=$((up+1));; *'<65;'*) down=$((down+1));; esac
+    s=; printf '\033[H'; for i in 1 2 3 4 5; do echo "up=$up down=$down."; done
+done"#;
+        std::fs::write(&script, text).unwrap();
+        let run = format!("bash '{}'", script.display());
+        h.app.write_terminal(tab, &run, true).unwrap();
+        assert!(run_until(&mut h, 5000, |_| handle.takes_mouse()).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        h.app.draw(&mut screen).unwrap();
+        assert!(h.app.hits.scroll_bar.is_none());
+        let arrows = h.app.hits.scroll_arrows.unwrap();
+        async fn turn(h: &mut Harness) {
+            for _ in 0..40 {
+                if !h.app.wheel_turning() {
+                    return;
+                }
+                h.app.autoscroll_selection();
+                run_until(h, 65, |_| false).await;
+            }
+            panic!("the wheel does not stop");
+        }
+        click(&mut h, arrows.x, arrows.y);
+        turn(&mut h).await;
+        let read =
+            |h: &Harness| h.app.terminal_read_value(tab, true, 50).unwrap()["text"].to_string();
+        assert!(
+            run_until(&mut h, 5000, |h| read(h).contains("up=3 down=0.")).await,
+            "{}",
+            read(&h)
+        );
+        // The three turns were counted, so the grip is a bit above the end.
+        let end = konsol_ui::Grip::default().rows(arrows);
+        h.app.draw(&mut screen).unwrap();
+        let blocks = |s: &Terminal<TestBackend>| -> Vec<u16> {
+            (arrows.y..arrows.bottom())
+                .filter(|y| cell(s, *y) == "█")
+                .collect()
+        };
+        assert_eq!(blocks(&screen).len(), 3);
+        let start = blocks(&screen)[0];
+        assert!(
+            start < end.start && start + 4 > end.start,
+            "{start} {end:?}"
+        );
+        let up = |h: &Harness| h.app.tabs[tab].terminal.wheel.up();
+        mouse(&mut h, Down(Left), arrows.x, start + 1);
+        assert_eq!(up(&h), 3, "taking it moves nothing");
+        mouse(&mut h, Drag(Left), arrows.x, start - 3);
+        h.app.draw(&mut screen).unwrap();
+        assert_eq!(blocks(&screen)[0], start - 4, "it follows the mouse");
+        turn(&mut h).await;
+        assert!(up(&h) > 5 && up(&h) < 12, "{}", up(&h));
+        assert_eq!(h.app.autoscroll_step(), 0);
+        // Held at the start it goes on.
+        mouse(&mut h, Drag(Left), arrows.x, 0);
+        turn(&mut h).await;
+        assert_eq!((h.app.autoscroll_step(), up(&h)), (-1, 30));
+        mouse(&mut h, Drag(Left), arrows.x, arrows.bottom() + 3);
+        turn(&mut h).await;
+        assert_eq!((h.app.autoscroll_step(), up(&h)), (0, 0));
+        mouse(&mut h, Up(Left), arrows.x, arrows.bottom() + 3);
+        h.app.draw(&mut screen).unwrap();
+        assert_eq!(blocks(&screen)[0], end.start);
+        assert!(run_until(&mut h, 5000, |h| read(h).contains("up=30 down=")).await);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn copied_texts_can_be_pasted_again() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut h = harness();
+        let mut screen = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        for text in ["echo first", "two\nlines", "echo first"] {
+            h.app.copy_text_to_clipboard(text);
+        }
+        h.app.draw(&mut screen).unwrap();
+        let find = |h: &Harness, token: &str| {
+            h.app
+                .hits
+                .toolbar_hits
+                .iter()
+                .find(|(_, t)| t == token)
+                .map(|(r, _)| *r)
+        };
+        let button = find(&h, "@tb:clipboard").unwrap();
+        assert!(find(&h, "@tb:add").unwrap().x < button.x);
+        click(&mut h, button.x + 1, button.y);
+        h.app.draw(&mut screen).unwrap();
+        let shown = format!("{:?}", screen.backend().buffer());
+        assert!(shown.contains("two lines") && shown.contains("2 lines"));
+        assert_eq!(shown.matches("echo first").count(), 1, "no doubles");
+        // The newest text comes first.
+        let key = |h: &mut Harness, code| {
+            h.app
+                .handle_event(crossterm::event::Event::Key(KeyEvent::new(
+                    code,
+                    KeyModifiers::NONE,
+                )));
+        };
+        key(&mut h, KeyCode::Enter);
+        assert!(h.app.overlay.is_none());
+        let tab = h.app.active;
+        let read =
+            |h: &Harness| h.app.terminal_read_value(tab, true, 50).unwrap()["text"].to_string();
+        assert!(run_until(&mut h, 5000, |h| read(h).contains("echo first")).await);
+        h.app.run_action(crate::extras::Action::ClearCopied);
+        assert!(h.app.copied.is_empty());
+
+        h.app.cfg.features.clipboard_history = false;
+        h.app.copy_text_to_clipboard("secret");
+        assert!(h.app.copied.is_empty());
+        h.app.draw(&mut screen).unwrap();
+        assert!(find(&h, "@tb:clipboard").is_none());
         h.app.shutdown_all().await;
     }
 }

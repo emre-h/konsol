@@ -1195,6 +1195,11 @@ impl TerminalHandle {
         }
     }
 
+    /// Whether the running program wants to know about the mouse.
+    pub fn takes_mouse(&self) -> bool {
+        self.with_screen(|s| s.mouse_protocol_mode() != vt100::MouseProtocolMode::None)
+    }
+
     /// Whether the running program wants to know what was pasted.
     pub fn takes_pastes(&self) -> bool {
         self.with_screen(|s| s.bracketed_paste())

@@ -10,6 +10,7 @@ mod color_picker;
 mod commands;
 mod config;
 mod conversations;
+mod copied;
 mod desktop_notify;
 mod drops;
 mod editor;
@@ -34,6 +35,7 @@ mod store;
 mod sysmon;
 mod text_input;
 mod usage;
+mod wheel;
 mod worktree;
 mod worktree_setup;
 
