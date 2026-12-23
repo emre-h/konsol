@@ -60,6 +60,14 @@ curl -fLO "https://github.com/emre-h/konsol/releases/latest/download/konsol-$(dp
 sudo apt install "./konsol-$(dpkg --print-architecture).deb"
 ```
 
+With Homebrew (macOS and Linux):
+
+```bash
+brew tap emre-h/konsol https://github.com/emre-h/konsol
+brew install emre-h/konsol/konsol
+brew upgrade konsol   # later, to update
+```
+
 ### From source
 
 Requirements: Rust (edition 2024, `rustc >= 1.88`) and `git` for worktree orchestration.
