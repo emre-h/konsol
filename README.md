@@ -344,3 +344,9 @@ Coverage includes widget/action validation, PTY I/O and terminal rendering, ACP 
 - ACP `session/load` resume depends on the adapter advertising `loadSession`.
 - Cross-machine agent delegation is out of scope; Konsol focuses on local repository/worktree orchestration.
 - CLI binary and ACP adapter names are configurable in `config.toml`.
+
+## License
+
+Copyright (C) 2026 Emre Harbutoğlu and contributors.
+
+Konsol is free software under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`). It comes without any warranty. Releases up to v0.1.2 were marked as MIT.

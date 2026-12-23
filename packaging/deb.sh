@@ -9,6 +9,7 @@ trap 'rm -rf "$root"' EXIT
 chmod 755 "$root"
 install -Dm755 "$binary" "$root/usr/bin/konsol"
 install -Dm644 README.md "$root/usr/share/doc/konsol/README.md"
+install -Dm644 LICENSE "$root/usr/share/doc/konsol/copyright"
 # The newest version of the C library that the program asks for.
 libc=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
 mkdir "$root/DEBIAN"

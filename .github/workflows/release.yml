@@ -52,8 +52,8 @@ jobs:
         run: |
           mkdir -p dist
           for target in $TARGET; do
-            cp "target/$target/release/konsol" README.md dist/
-            tar -czf "konsol-$target.tar.gz" -C dist konsol README.md
+            cp "target/$target/release/konsol" README.md LICENSE dist/
+            tar -czf "konsol-$target.tar.gz" -C dist konsol README.md LICENSE
           done
       - name: Check the signature that Macs ask for
         if: runner.os == 'macOS'
