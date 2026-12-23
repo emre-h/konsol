@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 konsol-core.workspace = true
+konsol-edit.workspace = true
 konsol-term.workspace = true
 ratatui.workspace = true
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 vt100.workspace = true

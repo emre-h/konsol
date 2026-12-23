@@ -26,7 +26,9 @@ The left panel always starts with a fixed navigation section rendered by Konsol:
 
 - **General**: the terminals the user opened themselves (plus `+ New shell`).
   Those opened for a project, for example by an Action Ribbon button, are in the
-  **Shells** list under that project.
+  **Shells** list under that project. Below it, **Files** lists the files of the
+  project; the user can edit them in Konsol, so a file you change may be open
+  there. Text that is not saved is kept, and the user is asked.
 - **Orchestration**: the task tree (delegated children are indented under their
   parent) plus **`+ New`**, a dialog that asks for a name, an agent preset and an
   optional prompt + git-worktree toggle.

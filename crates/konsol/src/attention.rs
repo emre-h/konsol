@@ -49,8 +49,7 @@ pub(crate) struct Alert {
 impl App {
     fn tab_in_view(&self, tab_id: &str) -> bool {
         self.window_focused
-            && self.active_orchestration.is_none()
-            && self.active_project.is_none()
+            && self.tab_in_front()
             && self.tabs.get(self.active).is_some_and(|t| t.id == tab_id)
     }
 

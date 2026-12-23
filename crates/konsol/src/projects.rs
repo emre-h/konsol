@@ -530,6 +530,7 @@ impl App {
         self.sort_projects_by_recent();
         self.active_orchestration = None;
         self.active_project = Some(project_id.to_string());
+        self.editor.front = false;
         self.toolbar_general = false;
         self.toolbar_scope_project = None;
         self.focus = Focus::Center;
@@ -704,7 +705,7 @@ impl App {
         &self,
         wanted: impl Fn(Option<&str>) -> bool,
     ) -> Vec<konsol_ui::NavShell<'_>> {
-        let in_front = self.active_orchestration.is_none() && self.active_project.is_none();
+        let in_front = self.tab_in_front();
         self.tabs
             .iter()
             .enumerate()
@@ -766,6 +767,7 @@ impl App {
                     && self.active_project.as_deref() == Some(proj.id.as_str()),
                 orchestrations: proj_orchs,
                 shells: self.nav_shells(|project| project == Some(proj.id.as_str())),
+                files: self.nav_files(&proj.id, &proj.path),
             });
         }
 
@@ -847,6 +849,7 @@ impl App {
                 description: b.description.as_deref(),
                 tone: b.tone,
                 icon_only: b.icon_only,
+                mark: None,
             })
             .collect();
         let global_toolbar = self
@@ -860,6 +863,7 @@ impl App {
                 description: b.description.as_deref(),
                 tone: b.tone,
                 icon_only: b.icon_only,
+                mark: None,
             })
             .collect();
 
@@ -991,6 +995,7 @@ impl App {
                     description: b.description.as_deref(),
                     tone: b.tone,
                     icon_only: b.icon_only,
+                    mark: self.button_mark(ToolbarScope::Project, &b.id),
                 });
             }
         }
@@ -1003,6 +1008,7 @@ impl App {
                 description: b.description.as_deref(),
                 tone: b.tone,
                 icon_only: b.icon_only,
+                mark: self.button_mark(ToolbarScope::Global, &b.id),
             });
         }
         let multiline = buttons.iter().any(|b| b.icon.len() >= 2);

@@ -466,6 +466,11 @@ fn render_center(
     );
 
     hits.center_inner = Some(inner);
+    if let Some(view) = &center.editor {
+        crate::editor::render_editor(frame, area, inner, view, center.focused, hits, theme);
+        hits.center_lines.clear();
+        return;
+    }
     if let Some(proj) = &center.project {
         hits.center_scroll =
             render_project_screen(frame, inner, proj, &mut hits.center_hits, theme);
@@ -748,13 +753,17 @@ fn render_toolbar(
     if !toolbar.multiline || area.height < 3 {
         for btn in &toolbar.buttons {
             let glyph = btn.icon.first().map(String::as_str).unwrap_or("");
-            let base_text = if btn.icon_only && !glyph.is_empty() {
+            let mut base_text = if btn.icon_only && !glyph.is_empty() {
                 format!(" {glyph} ")
             } else if glyph.is_empty() {
                 format!(" {} ", btn.label)
             } else {
                 format!(" {glyph} {} ", btn.label)
             };
+            let mark = btn.mark.filter(|_| !toolbar.edit_mode);
+            if let Some((symbol, _)) = mark {
+                base_text = format!("{base_text}{symbol} ");
+            }
             let avail = limit_x.saturating_sub(x);
             let (text, w) = if toolbar.edit_mode {
                 let prefix = "⠿";
@@ -801,6 +810,10 @@ fn render_toolbar(
                 )),
                 w,
             );
+            if let Some((_, tone)) = mark.filter(|_| usize::from(w) >= str_width(&text)) {
+                let at = Rect::new(rect.right() - 2, area.y, 1, 1);
+                buf.set_style(at, Style::new().fg(theme.tone(tone)));
+            }
             let main_w = if toolbar.edit_mode {
                 w.saturating_sub(2).max(1)
             } else {
@@ -904,6 +917,10 @@ fn render_toolbar(
                     )),
                     label_w as u16,
                 );
+            }
+            if let Some((symbol, tone)) = btn.mark.filter(|_| !toolbar.edit_mode) {
+                let style = Style::new().fg(theme.tone(tone)).bg(bg);
+                buf.set_string(rect.right() - 1, area.y, symbol, style);
             }
             if toolbar.edit_mode {
                 let close_x = x + tile_w.saturating_sub(2);
@@ -6787,6 +6804,27 @@ fn help_lines(theme: &Theme, width: usize) -> Vec<Line<'static>> {
         ),
         ("Ctrl+B  w", "Go to the next agent that waits for you"),
         ("Ctrl+B  u", "Undo a turn: put the files back as they were"),
+        ("Ctrl+B  v", "Editor; Ctrl+P there opens a file"),
+        (
+            "Editor",
+            "Ctrl+S save, Ctrl+F find, Ctrl+R replace, Ctrl+G line",
+        ),
+        (
+            "Editor",
+            "Ctrl+Z / Y undo / redo, Ctrl+X / C / V, Ctrl+W close",
+        ),
+        (
+            "Editor",
+            "Alt+Up/Down move lines, Ctrl+/ comment, Ctrl+D select word",
+        ),
+        (
+            "Files list",
+            "Enter open, . hidden files, m or right-click menu",
+        ),
+        (
+            "Action button",
+            "right-click: stop, restart, show its shell",
+        ),
         (
             "Ctrl+B  g / s",
             "GitHub pull requests and issues / scheduled tasks",
@@ -6916,6 +6954,7 @@ mod tests {
                 }),
                 orchestration: None,
                 project: None,
+                editor: None,
                 error: None,
                 focused: true,
                 status_text: "acp ready",

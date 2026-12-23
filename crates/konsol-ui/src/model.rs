@@ -77,9 +77,31 @@ pub struct NavProject<'a> {
     pub orchestrations: Vec<NavOrch<'a>>,
     /// Terminals opened for this project.
     pub shells: Vec<NavShell<'a>>,
+    /// `None` if the file manager is off.
+    pub files: Option<NavFiles<'a>>,
 }
 
 /// One saved Remote SSH/SFTP connection shown under `Remote` in the left nav.
+/// The "Files" list of a project.
+#[derive(Default)]
+pub struct NavFiles<'a> {
+    pub open: bool,
+    /// Whether names that start with a dot are shown.
+    pub hidden: bool,
+    pub rows: Vec<NavFile<'a>>,
+}
+
+pub struct NavFile<'a> {
+    /// Empty for a remark.
+    pub id: String,
+    pub name: &'a str,
+    pub depth: usize,
+    /// Whether it is unfolded, if it is a folder.
+    pub folder: Option<bool>,
+    pub active: bool,
+    pub dirty: bool,
+}
+
 pub struct NavRemote<'a> {
     pub remote_id: &'a str,
     pub name: &'a str,
@@ -271,6 +293,8 @@ pub struct ToolbarButtonView<'a> {
     pub description: Option<&'a str>,
     pub tone: Tone,
     pub icon_only: bool,
+    /// How its last command goes: symbol and tone.
+    pub mark: Option<(&'static str, Tone)>,
 }
 
 /// View model for the customizable Action Ribbon between the top tab bar and
@@ -321,6 +345,7 @@ pub struct CenterModel<'a> {
     pub transcript: Option<AcpTranscriptView<'a>>,
     pub orchestration: Option<OrchestrationView<'a>>,
     pub project: Option<ProjectView<'a>>,
+    pub editor: Option<crate::editor::EditorView<'a>>,
     pub error: Option<&'a str>,
     pub focused: bool,
     pub status_text: &'a str,
@@ -773,6 +798,10 @@ pub struct UiHits {
     pub close_tab_rects: Vec<(Rect, String)>,
     /// Clickable rows/buttons inside overlays.
     pub overlay_hits: Vec<(Rect, String)>,
+    /// Text of the editor, its line numbers and its scroll bar.
+    pub editor_text: Option<Rect>,
+    pub editor_gutter: Option<Rect>,
+    pub editor_bar: Option<Rect>,
     /// Clickable buttons/badges inside the center Orchestration UI.
     pub center_hits: Vec<(Rect, String)>,
 }

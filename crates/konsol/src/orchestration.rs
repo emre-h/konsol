@@ -53,6 +53,7 @@ impl App {
         };
         self.orchestrations.push(orch);
         self.active_project = None;
+        self.editor.front = false;
         self.active_orchestration = Some(id.clone());
         self.orch_selected_agent.insert(id.clone(), 0);
         self.orch_scroll.insert(id.clone(), 0);
@@ -487,6 +488,7 @@ impl App {
     pub fn select_orchestration(&mut self, orch_id: &str) {
         if self.orchestrations.iter().any(|o| o.id == orch_id) {
             self.active_project = None;
+            self.editor.front = false;
             self.active_orchestration = Some(orch_id.to_string());
             self.toolbar_general = false;
             self.toolbar_scope_project = None;

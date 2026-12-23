@@ -150,7 +150,7 @@ impl App {
     }
 
     pub(crate) fn open_find(&mut self) {
-        if self.active_orchestration.is_some() || self.active_project.is_some() {
+        if !self.tab_in_front() {
             self.toast("Only tabs can be searched", Tone::Info);
             return;
         }
@@ -168,7 +168,7 @@ impl App {
     pub(crate) fn update_find(&mut self) {
         let Some(find) = &self.find else { return };
         let tab = self.tabs.get(self.active);
-        let elsewhere = self.active_orchestration.is_some() || self.active_project.is_some();
+        let elsewhere = !self.tab_in_front();
         let Some(tab) = tab.filter(|t| t.id == find.tab && !elsewhere) else {
             self.find = None;
             return;
@@ -354,7 +354,7 @@ impl App {
         let handle = self
             .tabs
             .get(self.active)
-            .filter(|_| self.active_orchestration.is_none() && self.active_project.is_none())
+            .filter(|_| self.tab_in_front())
             .and_then(|t| t.terminal.handle.as_ref());
         let wrapped = handle.map(|h| h.wrapped_rows()).unwrap_or_default();
         let rows: Vec<HistoryRow> = self

@@ -18525,4 +18525,270 @@ esac"#,
         }
         h.app.shutdown_all().await;
     }
+
+    /// Draws the app and returns its rows.
+    fn screen(h: &mut Harness) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(120, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        // Twice, because the first frame tells how large the text is.
+        h.app.draw(&mut terminal).unwrap();
+        h.app.draw(&mut terminal).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row = |y| (0..120).map(|x| buffer[(x, y)].symbol()).collect();
+        (0..36).map(row).collect()
+    }
+
+    fn press_key(h: &mut Harness, code: KeyCode, modifiers: KeyModifiers) {
+        h.app.handle_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(code, modifiers),
+        ));
+    }
+
+    fn ctrl(h: &mut Harness, c: char) {
+        press_key(h, KeyCode::Char(c), KeyModifiers::CONTROL);
+    }
+
+    fn enter(h: &mut Harness, text: &str) {
+        for c in text.chars() {
+            press_key(h, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    fn mouse(h: &mut Harness, kind: crossterm::event::MouseEventKind, x: u16, y: u16) {
+        h.app.handle_event(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind,
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+        ));
+    }
+
+    fn click(h: &mut Harness, x: u16, y: u16) {
+        use crossterm::event::{
+            MouseButton::Left,
+            MouseEventKind::{Down, Up},
+        };
+        mouse(h, Down(Left), x, y);
+        mouse(h, Up(Left), x, y);
+    }
+
+    #[tokio::test]
+    async fn the_files_list_opens_the_editor_that_saves() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut h) = repo_harness(tmp.path());
+        let repo = std::fs::canonicalize(repo).unwrap();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "fn main() {\r\n    one();\r\n}\r\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("picture.png"), [0u8, 1, 2]).unwrap();
+        let project = h.app.ensure_project_for_path(&repo, true);
+        let row = |h: &mut Harness, text: &str| {
+            screen(h)
+                .iter()
+                .position(|r| r.chars().take(26).collect::<String>().contains(text))
+        };
+
+        // The list is folded first; hidden files are asked for.
+        let header = row(&mut h, "▸ Files").unwrap() as u16;
+        assert_eq!(row(&mut h, "base.txt"), None);
+        click(&mut h, 4, header);
+        assert!(row(&mut h, "▾ Files").is_some());
+        assert!(row(&mut h, "base.txt") > row(&mut h, "▸ src"));
+        assert_eq!(row(&mut h, ".git"), None);
+        let hidden = row(&mut h, "Hidden files").unwrap() as u16;
+        click(&mut h, 6, hidden);
+        assert!(row(&mut h, ".git").is_some());
+        click(&mut h, 6, hidden);
+        let src = row(&mut h, "▸ src").unwrap() as u16;
+        click(&mut h, 8, src);
+        assert!(row(&mut h, "▸ deep").is_some());
+        let main = row(&mut h, "main.rs").unwrap() as u16;
+        click(&mut h, 10, main);
+        assert!(h.app.editor_in_front());
+        let shown = screen(&mut h);
+        assert!(shown.iter().any(|r| r.contains("one();")), "{shown:#?}");
+        assert!(
+            shown.iter().any(|r| r.contains("CRLF · Rust")),
+            "{shown:#?}"
+        );
+
+        // Type at a clicked place, with undo.
+        let text = h.app.hits.editor_text.unwrap();
+        click(&mut h, text.x + 7, text.y + 1);
+        enter(&mut h, "X");
+        let line = |h: &mut Harness| h.app.editor.current().unwrap().doc.lines()[1].clone();
+        assert_eq!(line(&mut h), "    oneX();");
+        ctrl(&mut h, 'z');
+        assert_eq!(line(&mut h), "    one();");
+        ctrl(&mut h, 'y');
+        assert_eq!(h.app.editor.unsaved(), 1);
+
+        // Drag over a word, cut it and paste it twice.
+        let (left, y) = (MouseButton::Left, text.y + 1);
+        mouse(&mut h, MouseEventKind::Down(left), text.x + 4, y);
+        mouse(&mut h, MouseEventKind::Drag(left), text.x + 8, y);
+        mouse(&mut h, MouseEventKind::Up(left), text.x + 8, y);
+        ctrl(&mut h, 'x');
+        ctrl(&mut h, 'v');
+        ctrl(&mut h, 'v');
+        assert_eq!(line(&mut h), "    oneXoneX();");
+        ctrl(&mut h, 's');
+        let path = repo.join("src/main.rs");
+        let saved = "fn main() {\r\n    oneXoneX();\r\n}\r\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        assert_eq!(h.app.editor.unsaved(), 0);
+
+        // Replace everywhere.
+        ctrl(&mut h, 'r');
+        enter(&mut h, "onex");
+        press_key(&mut h, KeyCode::Tab, KeyModifiers::NONE);
+        enter(&mut h, "two");
+        press_key(&mut h, KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(line(&mut h), "    twotwo();");
+        press_key(&mut h, KeyCode::Esc, KeyModifiers::NONE);
+
+        // Another program changes the file: nothing is overwritten silently.
+        std::fs::write(&path, "other\n").unwrap();
+        ctrl(&mut h, 's');
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other\n");
+        assert!(h.app.overlay.is_some(), "asks what to do");
+        press_key(&mut h, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            screen(&mut h)
+                .iter()
+                .any(|r| r.contains("Another program changed"))
+        );
+        h.app
+            .run_editor(crate::editor::EditorAction::Reload(path.clone()));
+        assert_eq!(h.app.editor.current().unwrap().doc.text(), "other\n");
+
+        // Without own changes it follows by itself.
+        std::fs::write(&path, "third version\n").unwrap();
+        let text = |h: &Harness| h.app.editor.files[h.app.editor.at].doc.text();
+        assert!(run_until(&mut h, 5000, |h| text(h) == "third version\n").await);
+
+        // Closing asks if something is not saved.
+        enter(&mut h, "z");
+        ctrl(&mut h, 'w');
+        assert_eq!(h.app.editor.files.len(), 1);
+        press_key(&mut h, KeyCode::Esc, KeyModifiers::NONE);
+        ctrl(&mut h, 'z');
+        ctrl(&mut h, 'w');
+        assert!(h.app.editor.files.is_empty() && !h.app.editor_in_front());
+
+        // Not text: say so.
+        let picture = row(&mut h, "picture.png").unwrap() as u16;
+        click(&mut h, 10, picture);
+        assert!(h.app.editor.files.is_empty() && h.app.overlay.is_some());
+        h.app.overlay = None;
+
+        // New, renamed and deleted.
+        h.app.create_path(&repo, "docs/a.md", false).unwrap();
+        assert!(row(&mut h, "a.md").is_some());
+        assert!(h.app.create_path(&repo, "../x", false).is_err());
+        assert!(h.app.create_path(&repo, "base.txt", false).is_err());
+        let docs = repo.join("docs");
+        assert!(h.app.rename_path(&docs, "src").is_err());
+        h.app.rename_path(&docs, "texts").unwrap();
+        assert_eq!(h.app.editor.files[0].path, repo.join("texts/a.md"));
+        h.app.delete_path(&repo.join("src"));
+        assert!(repo.join("src/main.rs").exists(), "full folders stay");
+
+        // Switched off in the settings.
+        h.app.cfg.features.file_manager = false;
+        assert_eq!(row(&mut h, "Files"), None);
+        assert!(!project.is_empty());
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn text_that_was_not_saved_comes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut h) = repo_harness(tmp.path());
+        let repo = std::fs::canonicalize(repo).unwrap();
+        let state = tmp.path().join("state");
+        h.app.store = Some(crate::store::StateStore::in_dir(&state));
+        let path = repo.join("base.txt");
+        h.app.open_file(&path, false);
+        enter(&mut h, "new ");
+        h.app.back_up();
+        let saved = h.app.saved_editor();
+        // The process is gone without saving.
+        let mut again = harness_with(fast_cfg(), repo.clone());
+        again.app.store = Some(crate::store::StateStore::in_dir(&state));
+        again.app.unopened_editor = Some(saved);
+        again.app.restore_editor();
+        assert!(again.app.editor_in_front());
+        assert_eq!(again.app.editor.current().unwrap().doc.text(), "new base\n");
+        assert_eq!(again.app.editor.unsaved(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base\n");
+        ctrl(&mut again, 's');
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new base\n");
+        let left = std::fs::read_dir(state.join("unsaved")).unwrap().count();
+        assert_eq!(left, 0);
+        h.app.shutdown_all().await;
+        again.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn buttons_show_how_their_command_goes() {
+        use crate::run_shells::ButtonAction;
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut h) = repo_harness(tmp.path());
+        let project = h.app.ensure_project_for_path(&repo, true);
+        h.app.apply_toolbar_scope(Some(project));
+        // Waits for a file, then ends with the code in it.
+        let command = "echo it\\'s; while [ ! -s code ]; do sleep 0.05; done; exit $(cat code)";
+        h.app
+            .save_toolbar_editor(
+                None,
+                ToolbarScope::Project,
+                "Run".into(),
+                "▶".into(),
+                command.into(),
+                Tone::Accent,
+                false,
+                None,
+            )
+            .unwrap();
+        let id = h.app.projects[0].toolbar[0].id.clone();
+        let of = id.clone();
+        let mark = move |h: &Harness| {
+            let mark = h.app.button_mark(ToolbarScope::Project, &of);
+            mark.map_or("", |m| m.0)
+        };
+        let code = repo.join("code");
+        assert_eq!(mark(&h), "");
+        h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+        assert!(run_until(&mut h, 5000, |h| mark(h) == "●").await);
+        assert!(screen(&mut h).iter().any(|r| r.contains("▶ Run ●")));
+        std::fs::write(&code, "3").unwrap();
+        assert!(run_until(&mut h, 5000, |h| mark(h) == "✗").await);
+        // Again in the same shell, now successful.
+        std::fs::write(&code, "0").unwrap();
+        h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+        assert!(run_until(&mut h, 8000, |h| mark(h) == "✓").await);
+        // Stopped from the menu.
+        std::fs::remove_file(&code).unwrap();
+        h.app.invoke_toolbar_button(ToolbarScope::Project, &id);
+        assert!(run_until(&mut h, 8000, |h| mark(h) == "●").await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        h.app.on_tick();
+        h.app.open_button_menu(ToolbarScope::Project, &id);
+        assert!(screen(&mut h).iter().any(|r| r.contains("It is running.")));
+        h.app.overlay = None;
+        h.app
+            .run_button_action(ButtonAction::Stop, ToolbarScope::Project, &id);
+        assert!(run_until(&mut h, 5000, |h| mark(h).is_empty()).await);
+        let tab = h.app.active;
+        let alive = h.app.tabs[tab].terminal.is_alive();
+        assert!(alive, "its shell stays");
+        h.app.shutdown_all().await;
+    }
 }

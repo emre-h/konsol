@@ -20,6 +20,7 @@ use crate::conversations::{self, Source};
 use crate::github::{self, Issue, Pull};
 use crate::manage::{Waiting, WorktreeInfo};
 use crate::palette::{Field, Form, Item, Palette};
+use crate::run_shells::RunShell;
 use crate::schedules::{self, Due, Schedule, When};
 
 /// Claude Code waits at most 5 seconds for a hook's answer.
@@ -76,6 +77,12 @@ pub enum Action {
     Settings,
     AskThemeReset,
     ColorDepths,
+    Editor(crate::editor::EditorAction),
+    Button(
+        crate::run_shells::ButtonAction,
+        konsol_core::ToolbarScope,
+        String,
+    ),
     ColorDepth(&'static str),
     ResetTheme,
     Prompts,
@@ -112,6 +119,9 @@ pub enum FormKind {
     Schedule { dir: PathBuf },
     Profile,
     Env { project: String, old: String },
+    GoTo,
+    NewPath { dir: PathBuf, folder: bool },
+    RenameFile { path: PathBuf },
 }
 
 /// Work to do on the event loop once a background job is finished.
@@ -319,6 +329,8 @@ impl App {
             Action::CopyText(text) => self.copy_text_to_clipboard(&text),
             Action::Settings => self.open_settings(),
             Action::ColorDepths => self.open_color_depths(),
+            Action::Editor(action) => self.run_editor(action),
+            Action::Button(action, scope, id) => self.run_button_action(action, scope, &id),
             Action::ColorDepth(value) => self.set_color_depth(value),
             Action::AskThemeReset => self.confirm_theme_reset(),
             Action::ResetTheme => self.reset_theme(),
@@ -361,6 +373,11 @@ impl App {
 
     pub(crate) fn apply_form(&mut self, form: &Form) -> Result<(), String> {
         match form.kind.clone() {
+            FormKind::GoTo => return self.go_to_line(&form.value(0)),
+            FormKind::NewPath { dir, folder } => {
+                return self.create_path(&dir, &form.value(0), folder);
+            }
+            FormKind::RenameFile { path } => return self.rename_path(&path, &form.value(0)),
             FormKind::Setup { project } => {
                 let command = form.value(0);
                 let Some(p) = self.projects.iter_mut().find(|p| p.id == project) else {
@@ -522,6 +539,12 @@ impl App {
             Item::new("Go to the next waiting agent", "Ctrl+B w", Action::Key('w')),
             Item::new("Search the text of this tab", "Ctrl+B /", Action::Key('/')),
             Item::new("Links in this tab", "Ctrl+B k", Action::Key('k')),
+            Item::new("Editor", "Ctrl+B v", Action::Key('v')),
+            Item::new(
+                "Open a file in the editor",
+                "Ctrl+B v, Ctrl+P",
+                Action::Editor(crate::editor::EditorAction::QuickOpen),
+            ),
             Item::new("Waiting prompts", "Ctrl+B i", Action::Prompts),
             Item::new("Clean up worktrees", "Ctrl+B W", Action::Worktrees),
             Item::new("Project variables", "environment", Action::EnvProjects),
@@ -1506,7 +1529,7 @@ impl App {
                 };
             self.tabs[index].custom_title = tab.custom_title;
             self.tabs[index].project = tab.project.clone();
-            self.tabs[index].run = tab.run.clone();
+            self.tabs[index].run = tab.run.clone().map(RunShell::in_new_shell);
             if tab.active {
                 active = Some(index);
             }

@@ -5,6 +5,7 @@
 
 pub mod color;
 pub mod depth;
+pub mod editor;
 pub mod model;
 pub mod palette;
 pub mod panel_lines;

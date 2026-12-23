@@ -4,6 +4,7 @@ members = [
     "crates/konsol-core",
     "crates/konsol-term",
     "crates/konsol-acp",
+    "crates/konsol-edit",
     "crates/konsol-mcp",
     "crates/konsol-ui",
     "crates/konsol",
@@ -20,6 +21,7 @@ authors = ["Konsol"]
 konsol-core = { path = "crates/konsol-core" }
 konsol-term = { path = "crates/konsol-term" }
 konsol-acp = { path = "crates/konsol-acp" }
+konsol-edit = { path = "crates/konsol-edit" }
 konsol-mcp = { path = "crates/konsol-mcp" }
 konsol-ui = { path = "crates/konsol-ui" }
 
@@ -33,7 +35,7 @@ futures = "0.3"
 http-body-util = "0.1"
 portable-pty = "0.9"
 ratatui = "0.30"
-rustix = { version = "1.1", features = ["process", "stdio"] }
+rustix = { version = "1.1", features = ["fs", "process", "stdio"] }
 regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -44,6 +46,7 @@ toml = "1.2"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.12"
 unicode-width = "0.2"
 vt100 = "0.18"
 
