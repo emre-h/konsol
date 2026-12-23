@@ -2,28 +2,28 @@
 class Konsol < Formula
   desc "Terminal workspace and orchestrator for coding agents"
   homepage "https://github.com/emre-h/konsol"
-  version "0.1.1"
+  version "0.1.2"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/emre-h/konsol/releases/download/v0.1.1/konsol-aarch64-apple-darwin.tar.gz"
-      sha256 "52bf4ef68e481dffa073428c5dd63e1370be53df6e6334130ae3dcce814a3696"
+      url "https://github.com/emre-h/konsol/releases/download/v0.1.2/konsol-aarch64-apple-darwin.tar.gz"
+      sha256 "bec015956ed94aaed70beb8534896790aa301a41efe1ff78499d1b4d0e2fcbc9"
     end
     on_intel do
-      url "https://github.com/emre-h/konsol/releases/download/v0.1.1/konsol-x86_64-apple-darwin.tar.gz"
-      sha256 "a021e2326c395d3fa933c2a943f9313b2ffc8fa454e2497362ad173f4224e08b"
+      url "https://github.com/emre-h/konsol/releases/download/v0.1.2/konsol-x86_64-apple-darwin.tar.gz"
+      sha256 "d21cf00dda6a83a735fa1708885d1f83f62000199483a77efb0eb7988e7b8e09"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/emre-h/konsol/releases/download/v0.1.1/konsol-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "314ba2d64fbd191e761ec73a3733907815b30be42084c8cbddabf169af4958df"
+      url "https://github.com/emre-h/konsol/releases/download/v0.1.2/konsol-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "d1f6081bfe55990df3a5d8ab5ebc53e241eda75ad5c49ee708f8b2cc95353849"
     end
     on_intel do
-      url "https://github.com/emre-h/konsol/releases/download/v0.1.1/konsol-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "f186fa59a782dec8753d0d27f4dab2d83affa115f948a0861dc58e75e5b7b097"
+      url "https://github.com/emre-h/konsol/releases/download/v0.1.2/konsol-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "5bd515ae5cdf0903af852176df351284f17897654a639f83a7faadf4c4c3c251"
     end
   end
 
