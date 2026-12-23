@@ -193,7 +193,7 @@ fn yes(text: &str) -> bool {
 
 impl App {
     /// Run `work` without blocking the screen, then `then` with its result.
-    fn in_background<T: Send + 'static>(
+    pub(crate) fn in_background<T: Send + 'static>(
         &self,
         work: impl Future<Output = T> + Send + 'static,
         then: impl FnOnce(&mut App, T) + Send + 'static,

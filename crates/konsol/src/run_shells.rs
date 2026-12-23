@@ -22,14 +22,20 @@ const SCRIPT: &str = "trap '' TSTP; trap : INT; set -m; \
 
 /// What `$KONSOL_RUN` contains: the command, and reports of its state.
 fn script(shell: &str, cwd: &Path, command: &str) -> String {
-    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    use crate::shell_link::quote;
     let cwd = quote(&cwd.to_string_lossy());
+    let fish = Path::new(shell).file_name().is_some_and(|n| n == "fish");
+    let first = if fish {
+        format!("-C {} ", quote(crate::shell_link::FISH))
+    } else {
+        String::new()
+    };
     let (shell, command) = (quote(shell), quote(command));
     format!(
         "# Written by Konsol for a button of the action bar.\n\
          trap : INT\n\
          printf '\\033]7337;start\\033\\\\\\033[1m$ %s\\033[0m\\n' {command}\n\
-         cd {cwd} && {shell} -c {command}\n\
+         cd {cwd} && {shell} {first}-c {command}\n\
          code=$?\n\
          printf '\\033]7337;%s\\033\\\\' \"$code\"\n\
          exit \"$code\"\n"
@@ -134,7 +140,8 @@ impl App {
         let mut file = None;
         if let Some((command, _)) = &spec.run {
             let path = self
-                .run_dir()
+                .state_dir()
+                .join("run")
                 .join(format!("{}.sh", &crate::store::random_token()[..12]));
             let text = script(&self.cfg.shell(), &launch.cwd, command);
             crate::agent_link::write_private(&path, &text)
@@ -165,14 +172,13 @@ impl App {
         Ok(())
     }
 
-    fn run_dir(&self) -> PathBuf {
+    /// Private folder for files of the running session.
+    pub(crate) fn state_dir(&self) -> PathBuf {
         let state = self
             .store
             .as_ref()
             .and_then(|s| s.snapshot_path().parent().map(Path::to_path_buf));
-        let base = state
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("konsol-{}", std::process::id())));
-        base.join("run")
+        state.unwrap_or_else(|| std::env::temp_dir().join(format!("konsol-{}", std::process::id())))
     }
 
     pub fn open_project_shell(&mut self, project_id: &str) {

@@ -5,9 +5,11 @@
 //! do" and "how it is driven" explicit.
 
 pub mod command;
+pub mod encode;
 pub mod ids;
 pub mod model;
 
 pub use command::*;
+pub use encode::*;
 pub use ids::*;
 pub use model::*;

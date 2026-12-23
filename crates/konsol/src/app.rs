@@ -120,6 +120,8 @@ pub struct TerminalSlot {
     pub transcript: konsol_ui::Transcript,
     pub acp_input: String,
     pub acp_input_cursor: usize,
+    /// Files entered into the prompt: how it names them, and their paths.
+    pub acp_files: Vec<(String, PathBuf)>,
     pub acp_session_id: Option<String>,
     pub task_id: Option<String>,
 }
@@ -2205,6 +2207,24 @@ impl App {
             if let (Some(kind), Some(id)) = (kind, launch.resume_session_id.as_deref()) {
                 resumed = agent_link::add_resume_args(kind, id, &mut args);
             }
+            if let Some(url) = &per_task_mcp
+                && launch.label == "shell"
+                && !launch.remote
+                && self.cfg.features.shell_tools
+            {
+                let shell = self.cfg.shell();
+                extra_env.extend(
+                    logged(crate::shell_link::prepare(
+                        &link_dir,
+                        url,
+                        auto,
+                        &shell,
+                        &launch.program,
+                        &mut args,
+                    ))
+                    .unwrap_or_default(),
+                );
+            }
             let interactive_shell = konsol_term::is_interactive_shell(&launch.program, &args);
             let mut program = launch.program.clone();
             if let Some(setup) = launch.setup.as_deref() {
@@ -2284,6 +2304,7 @@ impl App {
                 transcript: Default::default(),
                 acp_input: String::new(),
                 acp_input_cursor: 0,
+                acp_files: Vec::new(),
                 acp_session_id: launch.resume_session_id.clone(),
                 task_id: task_id.clone(),
             },
@@ -2705,7 +2726,8 @@ impl App {
                     status: None,
                     call_id: None,
                 });
-                acp.send_prompt(text.to_string());
+                let files = Self::take_attached(&mut tab.terminal.acp_files, text);
+                acp.send_prompt_with(text.to_string(), files);
             } else {
                 text_input::insert_str(
                     &mut tab.terminal.acp_input,
@@ -6200,6 +6222,8 @@ impl App {
                 && !text.is_empty()
             {
                 self.handle_paste(&text);
+            } else {
+                self.paste_picture(None);
             }
             return;
         }
@@ -6294,6 +6318,13 @@ impl App {
             self.handle_acp_key(key);
             return;
         }
+        if !self.paste_key(key) {
+            self.send_key(key);
+        }
+    }
+
+    /// Give a key to the program of the active tab.
+    pub(crate) fn send_key(&mut self, key: KeyEvent) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -6377,6 +6408,19 @@ impl App {
         if self.prefix {
             return;
         }
+        if text.is_empty() {
+            // How some terminals paste a picture.
+            return self.paste_picture(None);
+        }
+        if let Some(files) = crate::drops::dropped(text)
+            && self.enter_files(&files, text.ends_with(' '))
+        {
+            return;
+        }
+        self.paste_text(text);
+    }
+
+    pub(crate) fn paste_text(&mut self, text: &str) {
         let clean_single_line = |raw: &str| -> String {
             raw.chars()
                 .map(|c| {
@@ -6703,7 +6747,7 @@ impl App {
             tab.scrollback = 0;
             handle.set_scrollback(0);
         }
-        let _ = handle.write_text(text, false);
+        let _ = handle.paste(text);
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {

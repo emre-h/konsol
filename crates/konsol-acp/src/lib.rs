@@ -261,8 +261,43 @@ struct AcpInner {
     prompt_lock: tokio::sync::Mutex<()>,
     prompts_pending: AtomicUsize,
     /// Prompts whose turn has not started, in the order they will be sent.
-    waiting: Mutex<VecDeque<(u64, String)>>,
+    waiting: Mutex<VecDeque<Waiting>>,
+    /// The agent accepts pictures in prompts.
+    takes_pictures: AtomicBool,
     events: UnboundedSender<AcpEvent>,
+}
+
+#[derive(Debug)]
+struct Waiting {
+    id: u64,
+    text: String,
+    files: Vec<PathBuf>,
+}
+
+/// Larger pictures are only named; agents refuse them.
+const MAX_PICTURE: u64 = 10 * 1024 * 1024;
+
+/// A file as part of a prompt: pictures themselves, others as a link.
+async fn attachment(path: &Path, pictures: bool) -> Value {
+    let ending = path.extension().unwrap_or_default().to_string_lossy();
+    let kind = match ending.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    };
+    let uri = konsol_core::file_uri(path);
+    if let Some(kind) = kind.filter(|_| pictures)
+        && let Ok(meta) = tokio::fs::metadata(path).await
+        && meta.len() <= MAX_PICTURE
+        && let Ok(bytes) = tokio::fs::read(path).await
+    {
+        let data = konsol_core::base64_encode(&bytes);
+        return json!({ "type": "image", "mimeType": kind, "data": data, "uri": uri });
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    json!({ "type": "resource_link", "uri": uri, "name": name.to_string_lossy() })
 }
 
 /// Cloneable handle to a running ACP agent subprocess.
@@ -347,6 +382,7 @@ impl AcpHandle {
             prompt_lock: tokio::sync::Mutex::new(()),
             prompts_pending: AtomicUsize::new(0),
             waiting: Mutex::default(),
+            takes_pictures: AtomicBool::new(false),
             events,
         });
 
@@ -465,10 +501,15 @@ impl AcpHandle {
     /// Send a prompt asynchronously; waits for the session handshake automatically
     /// (no arbitrary sleep needed) and emits `PromptCompleted` / `PromptFailed`.
     pub fn send_prompt(&self, text: String) {
+        self.send_prompt_with(text, Vec::new());
+    }
+
+    /// Like [`Self::send_prompt`], with files that `text` mentions.
+    pub fn send_prompt_with(&self, text: String, files: Vec<PathBuf>) {
         let h = self.clone();
         h.inner.prompts_pending.fetch_add(1, Ordering::SeqCst);
         let id = h.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        h.waiting().push_back((id, text));
+        h.waiting().push_back(Waiting { id, text, files });
         tokio::spawn(async move {
             // Only one `session/prompt` may be in flight per ACP session; extra
             // prompts queue behind the current turn. This also prevents two
@@ -477,7 +518,7 @@ impl AcpHandle {
             let ready = h.wait_ready().await;
             // The first in line, which need not be the one sent with this
             // call. Nothing is left when a prompt was withdrawn.
-            let Some((_, text)) = h.waiting().pop_front() else {
+            let Some(Waiting { text, files, .. }) = h.waiting().pop_front() else {
                 return;
             };
             let sid = match ready {
@@ -492,12 +533,12 @@ impl AcpHandle {
                 }
             };
             h.inner.busy.store(true, Ordering::SeqCst);
-            let params = json!({
-                "sessionId": sid,
-                "prompt": [
-                    { "type": "text", "text": text }
-                ]
-            });
+            let mut prompt = vec![json!({ "type": "text", "text": text })];
+            let pictures = h.inner.takes_pictures.load(Ordering::SeqCst);
+            for file in &files {
+                prompt.push(attachment(file, pictures).await);
+            }
+            let params = json!({ "sessionId": sid, "prompt": prompt });
             let result = h.request("session/prompt", params).await;
             h.inner.busy.store(false, Ordering::SeqCst);
             h.inner.prompts_pending.fetch_sub(1, Ordering::SeqCst);
@@ -523,19 +564,20 @@ impl AcpHandle {
         });
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, String)>> {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, VecDeque<Waiting>> {
         self.inner.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Prompts that wait for the current turn to end.
     pub fn queued(&self) -> Vec<(u64, String)> {
-        self.waiting().iter().cloned().collect()
+        let waiting = self.waiting();
+        waiting.iter().map(|w| (w.id, w.text.clone())).collect()
     }
 
     /// Do not send a waiting prompt. False when its turn has started.
     pub fn withdraw(&self, id: u64) -> bool {
         let mut waiting = self.waiting();
-        let Some(at) = waiting.iter().position(|(i, _)| *i == id) else {
+        let Some(at) = waiting.iter().position(|w| w.id == id) else {
             return false;
         };
         waiting.remove(at);
@@ -546,7 +588,7 @@ impl AcpHandle {
     /// Send a waiting prompt before the others. False when its turn has started.
     pub fn prefer(&self, id: u64) -> bool {
         let mut waiting = self.waiting();
-        let Some(at) = waiting.iter().position(|(i, _)| *i == id) else {
+        let Some(at) = waiting.iter().position(|w| w.id == id) else {
             return false;
         };
         if let Some(prompt) = waiting.remove(at) {
@@ -644,6 +686,12 @@ impl AcpHandle {
             .pointer("/agentInfo/version")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let pictures = init_res
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool);
+        self.inner
+            .takes_pictures
+            .store(pictures == Some(true), Ordering::SeqCst);
         let supports_load = init_res
             .pointer("/agentCapabilities/loadSession")
             .and_then(Value::as_bool)
@@ -1841,5 +1889,23 @@ for line in sys.stdin:
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pictures_are_sent_and_other_files_are_linked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let picture = tmp.path().join("a b.PNG");
+        std::fs::write(&picture, b"hello world").unwrap();
+        let sent = attachment(&picture, true).await;
+        assert_eq!(sent["type"], "image");
+        assert_eq!(sent["mimeType"], "image/png");
+        assert_eq!(sent["data"], "aGVsbG8gd29ybGQ=");
+        // An agent that takes no pictures can still open the file.
+        let link = attachment(&picture, false).await;
+        assert_eq!(link["type"], "resource_link");
+        assert_eq!(link["name"], "a b.PNG");
+        assert!(link["uri"].as_str().unwrap().ends_with("/a%20b.PNG"));
+        let gone = attachment(&tmp.path().join("gone.png"), true).await;
+        assert_eq!(gone["type"], "resource_link");
     }
 }
