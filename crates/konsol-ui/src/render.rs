@@ -245,6 +245,20 @@ fn render_top_bar(buf: &mut Buffer, model: &ScreenModel<'_>, area: Rect, hits: &
         right_edge = settings_x.saturating_sub(1);
     }
 
+    if let Some(label) = model.update {
+        let width = str_width(label) as u16;
+        let left = right_edge.saturating_sub(width);
+        if left > x + 16 {
+            let rect = Rect::new(left, y, width, 1);
+            let style = Style::new().bg(theme.surface_alt).fg(theme.success);
+            buf.set_style(rect, style);
+            let label = Span::styled(label, style.add_modifier(Modifier::BOLD));
+            buf.set_line(left, y, &Line::from(label), width);
+            hits.update = Some(rect);
+            right_edge = left.saturating_sub(1);
+        }
+    }
+
     // Deployed tasks manager chip (replaces the old Plugins / mcp+task text).
     let deployed_label = format!(" Deployed tasks: {} ", model.deployed_tasks);
     let deployed_w = str_width(&deployed_label) as u16;
@@ -3415,6 +3429,10 @@ fn render_overlay(
             let (width, lines) = view.lines(theme);
             ("Choose a color", width, lines)
         }
+        OverlayModel::Update(view) => {
+            let (width, lines) = view.lines(theme);
+            ("Update", width, lines)
+        }
         OverlayModel::Form(view) => {
             let (width, lines) = view.lines(theme);
             (view.title, width, lines)
@@ -5651,6 +5669,7 @@ fn render_overlay(
         OverlayModel::Palette(view) => overlay_hits = view.hits(padded),
         OverlayModel::Color(view) => overlay_hits = view.hits(padded),
         OverlayModel::Form(view) => overlay_hits = view.hits(padded),
+        OverlayModel::Update(view) => overlay_hits = view.hits(padded),
         OverlayModel::AgentPicker { items, .. } => {
             for i in 0..items.len() {
                 let row = i as u16;
@@ -6543,6 +6562,7 @@ mod tests {
         let model = ScreenModel {
             theme: &theme,
             brand: "konsol",
+            update: None,
             tabs: vec![TabChip {
                 id: "tab-1",
                 title: "API",

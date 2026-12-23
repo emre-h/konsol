@@ -526,6 +526,7 @@ pub enum OverlayModel<'a> {
     Palette(crate::palette::PaletteView<'a>),
     Color(crate::color::ColorView<'a>),
     Form(crate::palette::FormView<'a>),
+    Update(crate::update::UpdateView),
     Help,
     AgentPicker {
         selected: usize,
@@ -787,6 +788,8 @@ pub struct TaskManagerView {
 pub struct ScreenModel<'a> {
     pub theme: &'a Theme,
     pub brand: &'a str,
+    /// Button for a new release.
+    pub update: Option<&'a str>,
     pub tabs: Vec<TabChip<'a>>,
     pub active_tab: usize,
     pub toolbar: ToolbarView<'a>,
@@ -819,6 +822,7 @@ pub struct UiHits {
     pub tabs: Vec<(Rect, String)>,
     pub plus: Option<Rect>,
     pub settings: Option<Rect>,
+    pub update: Option<Rect>,
     pub plugins: Option<Rect>,
     /// Top-bar clickable "Deployed tasks: N" chip.
     pub deployed_tasks: Option<Rect>,

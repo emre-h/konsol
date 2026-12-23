@@ -77,6 +77,7 @@ pub enum Action {
     PasteCopied(String),
     ClearCopied,
     ClipboardHistory,
+    Updates,
     Settings,
     AskThemeReset,
     ColorDepths,
@@ -333,6 +334,7 @@ impl App {
             Action::PasteCopied(text) => self.paste_copied(&text),
             Action::ClearCopied => self.clear_copied(),
             Action::ClipboardHistory => self.open_copied(),
+            Action::Updates => self.open_updates(),
             Action::Settings => self.open_settings(),
             Action::ColorDepths => self.open_color_depths(),
             Action::Editor(action) => self.run_editor(action),
@@ -546,6 +548,7 @@ impl App {
             Item::new("Search the text of this tab", "Ctrl+B /", Action::Key('/')),
             Item::new("Links in this tab", "Ctrl+B k", Action::Key('k')),
             Item::new("Clipboard history", "Ctrl+B Y", Action::ClipboardHistory),
+            Item::new("Updates", "new releases of Konsol", Action::Updates),
             Item::new("Editor", "Ctrl+B v", Action::Key('v')),
             Item::new(
                 "Open a file in the editor",

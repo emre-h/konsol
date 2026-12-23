@@ -34,6 +34,7 @@ mod shell_link;
 mod store;
 mod sysmon;
 mod text_input;
+mod updates;
 mod usage;
 mod wheel;
 mod worktree;

@@ -70,6 +70,8 @@ brew install emre-h/konsol/konsol
 brew upgrade konsol   # later, to update
 ```
 
+After the start and every 6 hours Konsol asks GitHub for the latest release and offers to install it. It checks the download and replaces its own program where that is; what runs goes on, and the next start uses the new version. With Homebrew, Debian packages and builds from source it only tells how to update. **`↑ version`** in the top bar opens the dialog again. Settings → Window → Updates switches this off; "Updates" in the search (`Ctrl+B f`) looks at once.
+
 ### From source
 
 Requirements: Rust (edition 2024, `rustc >= 1.88`) and `git` for worktree orchestration.

@@ -73,6 +73,9 @@ features! {
     ClipboardHistory clipboard_history "Clipboard history"
         "copied texts can be pasted again; forgotten at exit"
         "copied texts are not remembered",
+    Updates updates "Updates"
+        "look for new releases on GitHub and offer to install them"
+        "GitHub is not asked for new releases",
     Schedules schedules "Schedules"
         "run scheduled tasks while Konsol is open"
         "scheduled tasks are paused",
@@ -82,7 +85,7 @@ impl Feature {
     /// Where Settings shows it.
     pub fn page(self) -> Page {
         match self {
-            Feature::ClipboardHistory => Page::Window,
+            Feature::ClipboardHistory | Feature::Updates => Page::Window,
             Feature::Notifications
             | Feature::KeepAwake
             | Feature::Checkpoints
