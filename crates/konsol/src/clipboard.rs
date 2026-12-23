@@ -21,11 +21,24 @@ pub fn copy_to_system_clipboard(text: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        if pipe_to_cmd("wl-copy", &[], text)
-            || pipe_to_cmd("xclip", &["-selection", "clipboard"], text)
-            || pipe_to_cmd("xsel", &["--clipboard", "--input"], text)
-        {
-            return true;
+        // Also the selection that the middle mouse button and Shift+Insert
+        // paste, as other terminals do.
+        let tools: [(&str, [&[&str]; 2]); 3] = [
+            ("wl-copy", [&[], &["--primary"]]),
+            (
+                "xclip",
+                [&["-selection", "clipboard"], &["-selection", "primary"]],
+            ),
+            (
+                "xsel",
+                [&["--clipboard", "--input"], &["--primary", "--input"]],
+            ),
+        ];
+        for (program, [clipboard, primary]) in tools {
+            if pipe_to_cmd(program, clipboard, text) {
+                pipe_to_cmd(program, primary, text);
+                return true;
+            }
         }
     }
     false

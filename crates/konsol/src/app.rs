@@ -5834,7 +5834,13 @@ impl App {
         if native_ok {
             self.toast(format!("Copied {chars} chars to clipboard"), Tone::Success);
         } else {
-            self.toast(format!("Copied {chars} chars (OSC 52)"), Tone::Info);
+            // Not every terminal takes it, and none says so.
+            let text = if cfg!(target_os = "linux") && std::env::var_os("SSH_TTY").is_none() {
+                "Not copied unless your terminal helps: install xsel or wl-clipboard".to_string()
+            } else {
+                format!("Sent {chars} chars to your terminal to copy (OSC 52)")
+            };
+            self.toast(text, Tone::Warning);
         }
     }
 
