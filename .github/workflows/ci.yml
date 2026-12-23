@@ -23,7 +23,7 @@ jobs:
       # A failure on one system must not hide the result of the other.
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-14]
+        os: [ubuntu-22.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

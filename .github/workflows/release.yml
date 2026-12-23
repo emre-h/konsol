@@ -34,8 +34,8 @@ jobs:
           # An older Ubuntu, so that the binary also runs on older systems.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-14, target: aarch64-apple-darwin }
-          - { os: macos-14, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -71,7 +71,11 @@ jobs:
           RUN: ${{ github.run_number }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          tag="v$version-build.$RUN"
+          # The first release of a version has its plain name.
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            tag="$tag-build.$RUN"
+          fi
           cd assets
           sha256sum *.tar.gz > SHA256SUMS
           gh release create "$tag" ./* --target "$GITHUB_SHA" --title "Konsol $tag" --generate-notes --latest
