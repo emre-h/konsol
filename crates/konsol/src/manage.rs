@@ -86,6 +86,15 @@ fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// `path` without symbolic links, as Git reports it. The last part may be gone.
+fn real_path(path: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(path).ok().or_else(|| {
+        let parent = std::fs::canonicalize(path.parent()?).ok()?;
+        Some(parent.join(path.file_name()?))
+    });
+    real.unwrap_or_else(|| path.to_path_buf())
+}
+
 impl App {
     // ---- Waiting prompts -----------------------------------------------
 
@@ -265,11 +274,11 @@ impl App {
 
     /// Who still needs the worktree at `path`.
     fn worktree_user(&self, path: &str) -> Option<String> {
-        let dir = Path::new(path);
+        let dir = real_path(Path::new(path));
         let tab = self
             .tabs
             .iter()
-            .find(|t| t.workspace.starts_with(dir) && t.terminal.is_alive());
+            .find(|t| t.terminal.is_alive() && real_path(&t.workspace).starts_with(&dir));
         let task = self.tasks.iter().find(|t| {
             t.worktree.as_ref().is_some_and(|w| w.path == path)
                 && (t.verifying
@@ -288,7 +297,7 @@ impl App {
         repos.extend(self.projects.iter().map(|p| PathBuf::from(&p.path)));
         repos.sort();
         repos.dedup();
-        let root = self.cfg.worktree_root();
+        let root = real_path(&self.cfg.worktree_root());
         let merged: BTreeMap<String, String> = self
             .tasks
             .iter()
@@ -304,8 +313,11 @@ impl App {
                 for repo in repos {
                     for (path, branch) in worktree::list_worktrees(&repo).await {
                         // Also those that Konsol made but no longer remembers.
+                        let path = real_path(&path);
                         let ours = path.starts_with(&root)
-                            && !records.iter().any(|r| Path::new(&r.path) == path);
+                            && !records
+                                .iter()
+                                .any(|r| real_path(Path::new(&r.path)) == path);
                         if let (true, Some(branch)) = (ours, branch) {
                             let name = path.file_name().unwrap_or_default().to_string_lossy();
                             records.push(WorktreeRecord {

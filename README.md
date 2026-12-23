@@ -46,6 +46,21 @@ Konsol is a Rust TUI that combines real terminal tabs (shells and interactive ag
 
 ## Installation
 
+Linux and macOS (x86_64 and arm64), also to update:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/emre-h/konsol/main/install.sh | sh
+```
+
+It checks the download and installs to `~/.local/bin` (`KONSOL_BIN` changes that). Debian and Ubuntu (22.04 or newer) can use the package instead:
+
+```bash
+curl -fLO "https://github.com/emre-h/konsol/releases/latest/download/konsol-$(dpkg --print-architecture).deb"
+sudo apt install "./konsol-$(dpkg --print-architecture).deb"
+```
+
+### From source
+
 Requirements: Rust (edition 2024, `rustc >= 1.88`) and `git` for worktree orchestration.
 
 ```bash

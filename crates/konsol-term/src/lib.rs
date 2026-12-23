@@ -1652,7 +1652,7 @@ mod tests {
             h.submit_text("tial-$((60+4))").unwrap();
             wait(h.clone(), "partial-64").await;
             // Another program in the foreground gets the text unchanged.
-            h.submit_text("cat -A").unwrap();
+            h.submit_text("cat -vet").unwrap();
             for _ in 0..200 {
                 if !h.at_shell_prompt() {
                     break;
