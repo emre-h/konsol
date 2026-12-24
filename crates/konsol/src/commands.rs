@@ -5851,7 +5851,10 @@ mod tests {
             KeyModifiers::CONTROL,
         )));
         assert!(
-            matches!(h.app.overlay, Some(Overlay::ConfirmQuit { selected: 0 })),
+            matches!(
+                h.app.overlay,
+                Some(Overlay::ConfirmQuit { selected: 0, .. })
+            ),
             "Ctrl+Esc opens quit confirmation dialog"
         );
         assert!(!h.app.should_quit, "not quitting before confirmation");
@@ -5860,7 +5863,7 @@ mod tests {
             .handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
         assert!(matches!(
             h.app.overlay,
-            Some(Overlay::ConfirmQuit { selected: 1 })
+            Some(Overlay::ConfirmQuit { selected: 1, .. })
         ));
         h.app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
@@ -5876,7 +5879,7 @@ mod tests {
         )));
         assert!(matches!(
             h.app.overlay,
-            Some(Overlay::ConfirmQuit { selected: 0 })
+            Some(Overlay::ConfirmQuit { selected: 0, .. })
         ));
         h.app.handle_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
@@ -17764,6 +17767,82 @@ time.sleep(5)
         // Nothing in the claimed file until the tick saved the new tabs.
         let saved = store().load_snapshot().unwrap().unwrap().open_tabs;
         assert_eq!(saved.len(), count);
+        h.app.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn the_quit_dialog_asks_whether_tabs_open_again() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            || crate::store::StateStore::with_orchestrations_dir(tmp.path(), &tmp.path().join("o"));
+        let reopen = |h: &Harness| match h.app.overlay {
+            Some(Overlay::ConfirmQuit { reopen, .. }) => reopen,
+            _ => panic!("no quit dialog"),
+        };
+        for keep in [true, false] {
+            let mut h = harness_with(fast_cfg(), std::env::temp_dir());
+            h.app.attach_store(store());
+            h.app.run_action(crate::extras::Action::Key('c'));
+            let count = h.app.saved_tabs().len();
+            assert!(count > 0);
+
+            h.app.request_quit();
+            assert_eq!(reopen(&h), Some(true));
+            press(&mut h.app, KeyCode::Char(' '));
+            assert_eq!(reopen(&h), Some(false));
+            if keep {
+                press(&mut h.app, KeyCode::Char(' '));
+            } else {
+                // Cancel forgets the answer; then the same with the mouse.
+                press(&mut h.app, KeyCode::Esc);
+                assert!(!h.app.forget_tabs);
+                h.app.request_quit();
+                let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+                for token in ["@quit:reopen", "@quit:ok"] {
+                    h.app.draw(&mut terminal).unwrap();
+                    let hits = &h.app.hits.overlay_hits;
+                    let (rect, _) = hits.iter().find(|(_, t)| t == token).unwrap();
+                    let (x, y) = (rect.x, rect.y);
+                    let row: String = (x..rect.right())
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect();
+                    let label = if token == "@quit:ok" {
+                        "OK"
+                    } else {
+                        "[x] Reopen"
+                    };
+                    assert!(row.contains(label), "{row}");
+                    h.app
+                        .handle_event(Event::Mouse(crossterm::event::MouseEvent {
+                            kind: crossterm::event::MouseEventKind::Down(
+                                crossterm::event::MouseButton::Left,
+                            ),
+                            column: x + 1,
+                            row: y,
+                            modifiers: KeyModifiers::NONE,
+                        }));
+                }
+            }
+            if keep {
+                press(&mut h.app, KeyCode::Enter);
+            }
+            assert!(h.app.should_quit);
+            h.app.persist_state_now(Some("shutdown"), None);
+            h.app.shutdown_all().await;
+            let saved = store().load_snapshot().unwrap().unwrap().open_tabs;
+            assert_eq!(saved.len(), if keep { count } else { 0 });
+        }
+
+        // Nothing to ask when tabs never open again.
+        let mut cfg = fast_cfg();
+        cfg.features.restore_tabs = false;
+        let mut h = harness_with(cfg, std::env::temp_dir());
+        h.app.attach_store(store());
+        h.app.request_quit();
+        assert_eq!(reopen(&h), None);
         h.app.shutdown_all().await;
     }
 

@@ -462,6 +462,8 @@ pub enum Overlay {
     ConfirmQuit {
         /// 0 = OK (close Konsol), 1 = Cancel.
         selected: usize,
+        /// Open the tabs again at the next start. `None` when that is off.
+        reopen: Option<bool>,
     },
 }
 
@@ -640,7 +642,9 @@ enum OverlayAction {
         port: String,
         identity_file: String,
     },
-    ConfirmQuit,
+    ConfirmQuit {
+        reopen: Option<bool>,
+    },
 }
 
 pub(crate) struct BoundedShellOutput {
@@ -911,6 +915,8 @@ pub struct App {
     /// One-shot request for a full synchronized redraw (Ctrl+B L).
     pub needs_full_redraw: bool,
     pub should_quit: bool,
+    /// The user does not want the open tabs back at the next start.
+    pub(crate) forget_tabs: bool,
     pub pending_commands: Vec<AppCommand>,
     pub ready_queued_tasks: Vec<String>,
     /// Running verification per task id.
@@ -1071,6 +1077,7 @@ impl App {
             needs_draw: true,
             needs_full_redraw: false,
             should_quit: false,
+            forget_tabs: false,
             pending_commands: Vec::new(),
             ready_queued_tasks: Vec::new(),
             verify_jobs: HashMap::new(),
@@ -1235,7 +1242,11 @@ impl App {
             remotes: self.remotes.clone(),
             custom_dialogs: self.custom_dialogs.values().cloned().collect(),
             global_toolbar: self.global_toolbar.clone(),
-            open_tabs: self.saved_tabs(),
+            open_tabs: if self.forget_tabs {
+                Vec::new()
+            } else {
+                self.saved_tabs()
+            },
             editor: self.saved_editor(),
         }
     }
@@ -6188,7 +6199,20 @@ impl App {
 
     pub fn request_quit(&mut self) {
         self.prefix = false;
-        self.overlay = Some(Overlay::ConfirmQuit { selected: 0 });
+        // Only the first Konsol saves its tabs.
+        let saves = self.cfg.persist_state
+            && self.cfg.features.restore_tabs
+            && self.store.as_ref().is_some_and(|s| s.own_session());
+        self.overlay = Some(Overlay::ConfirmQuit {
+            selected: 0,
+            reopen: saves.then_some(true),
+        });
+    }
+
+    fn quit(&mut self, reopen: Option<bool>) {
+        self.overlay = None;
+        self.forget_tabs = reopen == Some(false);
+        self.should_quit = true;
     }
 
     /// Terminate every running child process (PTY process groups and ACP
@@ -6890,10 +6914,15 @@ impl App {
             // Handled by `palette_key`, `color_key` and `update_key`.
             Overlay::Palette(_) | Overlay::Form(_) | Overlay::Color(_) | Overlay::Update { .. } => {
             }
-            Overlay::ConfirmQuit { selected } => match key.code {
+            Overlay::ConfirmQuit { selected, reopen } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => keep_open = false,
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    action = Some(OverlayAction::ConfirmQuit)
+                    action = Some(OverlayAction::ConfirmQuit { reopen: *reopen })
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(reopen) = reopen {
+                        *reopen = !*reopen;
+                    }
                 }
                 KeyCode::Left
                 | KeyCode::Right
@@ -6905,7 +6934,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if *selected == 0 {
-                        action = Some(OverlayAction::ConfirmQuit);
+                        action = Some(OverlayAction::ConfirmQuit { reopen: *reopen });
                     } else {
                         keep_open = false;
                     }
@@ -8754,10 +8783,7 @@ impl App {
                     self.toast(err, Tone::Danger);
                 }
             }
-            Some(OverlayAction::ConfirmQuit) => {
-                self.overlay = None;
-                self.should_quit = true;
-            }
+            Some(OverlayAction::ConfirmQuit { reopen }) => self.quit(reopen),
             None => {}
         }
     }
@@ -9704,8 +9730,17 @@ impl App {
             return;
         }
         if token == "@quit:ok" {
-            self.overlay = None;
-            self.should_quit = true;
+            if let Some(Overlay::ConfirmQuit { reopen, .. }) = self.overlay {
+                self.quit(reopen);
+            }
+        } else if token == "@quit:reopen" {
+            if let Some(Overlay::ConfirmQuit {
+                reopen: Some(reopen),
+                ..
+            }) = self.overlay.as_mut()
+            {
+                *reopen = !*reopen;
+            }
         } else if token == "@quit:cancel" {
             self.overlay = None;
         } else if token == "@del-orch:confirm" {
@@ -10502,9 +10537,10 @@ impl App {
             Some(Overlay::Color(_)) => json!("color_picker"),
             Some(Overlay::Update { .. }) => json!("update"),
             Some(Overlay::Form(f)) => json!({ "kind": "form", "title": f.title }),
-            Some(Overlay::ConfirmQuit { selected }) => json!({
+            Some(Overlay::ConfirmQuit { selected, reopen }) => json!({
                 "kind": "confirm_quit",
                 "selected": if *selected == 0 { "ok" } else { "cancel" },
+                "reopen_tabs": reopen,
             }),
             Some(Overlay::NewThread(state)) => json!({
                 "kind": "new_thread",
@@ -11378,10 +11414,11 @@ impl App {
             Some(Overlay::Update { selected, .. }) => {
                 Some(OverlayModel::Update(self.update_view(*selected)))
             }
-            Some(Overlay::ConfirmQuit { selected }) => {
+            Some(Overlay::ConfirmQuit { selected, reopen }) => {
                 let running_processes = self.tabs.iter().filter(|t| t.terminal.is_alive()).count();
                 Some(OverlayModel::ConfirmQuit {
                     selected: *selected,
+                    reopen: *reopen,
                     open_tabs: self.tabs.len(),
                     running_processes,
                 })

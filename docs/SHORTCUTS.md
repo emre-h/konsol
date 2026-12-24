@@ -5,7 +5,7 @@ Prefix key: **`Ctrl+B`**. Press `Esc` to cancel a prefix.
 | Key | Action |
 |---|---|
 | `Cmd+Shift+P` / `Ctrl+Shift+P` / `Ctrl+B ,` | Settings overlay |
-| `Ctrl+Esc` / `Ctrl+Q` / `Ctrl+B q` | Quit confirmation |
+| `Ctrl+Esc` / `Ctrl+Q` / `Ctrl+B q` | Quit confirmation; `Space` chooses whether the tabs open again at the next start |
 | `Ctrl+B` `1..9` / `n` / `p` | Switch tab / next / previous |
 | `Ctrl+B` `c` / `o` (or `a`) / `t` | New shell / agent picker / quick task wizard |
 | `Ctrl+B` `Y` | Clipboard history |
